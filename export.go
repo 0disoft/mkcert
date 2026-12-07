@@ -16,7 +16,7 @@ func (m *mkcert) exportCA(stdout io.Writer) error {
 		output = paths[0]
 	}
 
-	found, err := m.loadCA(false, false)
+	found, err := m.loadPublicCA(false)
 	if err != nil {
 		return err
 	}

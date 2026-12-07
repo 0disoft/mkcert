@@ -47,7 +47,7 @@ func init() {
 	}
 }
 
-func (m *mkcert) issueCert(tpl *x509.Certificate, hosts []string, out certificateOutput) error {
+func (m *mkcert) issueCert(tpl *x509.Certificate, hosts []string, out certificateOutput, signer crypto.Signer) error {
 	var privateKey crypto.Signer
 	if tpl.PublicKey == nil {
 		key, err := m.generateKey(false)
@@ -62,7 +62,7 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts []string, out certificat
 		return fmt.Errorf("generate serial number: %w", err)
 	}
 	tpl.SerialNumber = serial
-	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, tpl.PublicKey, m.caKey)
+	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, tpl.PublicKey, signer)
 	if err != nil {
 		return fmt.Errorf("generate certificate: %w", err)
 	}
@@ -164,8 +164,7 @@ func randomSerialNumber() (*big.Int, error) {
 	return rand.Int(rand.Reader, serialNumberLimit)
 }
 
-// loadCA loads a public CA for trust operations and also loads its matching key for issuance.
-func (m *mkcert) loadCA(create, signing bool) (bool, error) {
+func (m *mkcert) loadPublicCA(create bool) (bool, error) {
 	certPath := filepath.Join(m.CAROOT, rootName)
 	certPEM, err := os.ReadFile(certPath)
 	if errors.Is(err, os.ErrNotExist) && create {
@@ -188,51 +187,52 @@ func (m *mkcert) loadCA(create, signing bool) (bool, error) {
 	if !m.caCert.BasicConstraintsValid || !m.caCert.IsCA {
 		return false, fmt.Errorf("%s is not a CA certificate", certPath)
 	}
-	if !signing {
-		return true, nil
-	}
-	if err := m.loadCAKey(); err != nil {
-		return false, err
-	}
 	return true, nil
 }
 
-func (m *mkcert) loadCAKey() error {
+func (m *mkcert) loadSigningCA(create bool) (crypto.Signer, error) {
+	found, err := m.loadPublicCA(create)
+	if err != nil || !found {
+		return nil, err
+	}
+	return m.loadCAKey()
+}
+
+func (m *mkcert) loadCAKey() (crypto.Signer, error) {
 	if m.caCert.KeyUsage != 0 && m.caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
-		return fmt.Errorf("%s key usage does not allow certificate signing", rootName)
+		return nil, fmt.Errorf("%s key usage does not allow certificate signing", rootName)
 	}
 	keyPEM, err := os.ReadFile(filepath.Join(m.CAROOT, rootKeyName))
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
+		return nil, fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
 	}
 	if err != nil {
-		return fmt.Errorf("read the CA key: %w", err)
+		return nil, fmt.Errorf("read the CA key: %w", err)
 	}
 	keyBlock, _ := pem.Decode(keyPEM)
 	if keyBlock == nil || keyBlock.Type != "PRIVATE KEY" {
-		return fmt.Errorf("read the CA key: unexpected content")
+		return nil, fmt.Errorf("read the CA key: unexpected content")
 	}
 	privateKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
 	if err != nil {
-		return fmt.Errorf("parse the CA key: %w", err)
+		return nil, fmt.Errorf("parse the CA key: %w", err)
 	}
 	key, ok := privateKey.(crypto.Signer)
 	if !ok {
-		return fmt.Errorf("the CA private key cannot sign certificates")
+		return nil, fmt.Errorf("the CA private key cannot sign certificates")
 	}
 	certPublicKey, err := x509.MarshalPKIXPublicKey(m.caCert.PublicKey)
 	if err != nil {
-		return fmt.Errorf("encode the CA certificate's public key: %w", err)
+		return nil, fmt.Errorf("encode the CA certificate's public key: %w", err)
 	}
 	keyPublicKey, err := x509.MarshalPKIXPublicKey(key.Public())
 	if err != nil {
-		return fmt.Errorf("encode the CA key's public key: %w", err)
+		return nil, fmt.Errorf("encode the CA key's public key: %w", err)
 	}
 	if !bytes.Equal(certPublicKey, keyPublicKey) {
-		return fmt.Errorf("%s and %s do not match; restore the original pair or use a different CAROOT", rootName, rootKeyName)
+		return nil, fmt.Errorf("%s and %s do not match; restore the original pair or use a different CAROOT", rootName, rootKeyName)
 	}
-	m.caKey = key
-	return nil
+	return key, nil
 }
 
 func (m *mkcert) initializeCA() ([]byte, error) {

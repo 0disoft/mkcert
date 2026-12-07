@@ -211,7 +211,8 @@ func TestEnsureRenewsNearExpiryWithFixedClock(t *testing.T) {
 	caDir := filepath.Join(t.TempDir(), "ca")
 	writePolicyCA(t, caDir, now.AddDate(0, 0, -30), now.AddDate(0, 0, 10))
 	m := &mkcert{CAROOT: caDir, ecdsa: true, days: 7}
-	if _, err := m.loadCA(false, true); err != nil {
+	signer, err := m.loadSigningCA(false)
+	if err != nil {
 		t.Fatal(err)
 	}
 	sign := func(start, end time.Time) *x509.Certificate {
@@ -225,7 +226,7 @@ func TestEnsureRenewsNearExpiryWithFixedClock(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		der, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, key.Public(), m.caKey)
+		der, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, key.Public(), signer)
 		if err != nil {
 			t.Fatal(err)
 		}

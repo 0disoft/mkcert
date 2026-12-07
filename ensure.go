@@ -65,14 +65,15 @@ func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts []string, out ce
 		}
 		report.Action, report.NotAfter = "reused", existing.NotAfter
 	} else {
-		if err := m.loadCAKey(); err != nil {
+		signer, err := m.loadCAKey()
+		if err != nil {
 			return err
 		}
 		if err := m.prepareTrust(selection); err != nil {
 			return err
 		}
 		out.file, out.keyFile = paths[0], paths[1]
-		if err := m.issueCert(tpl, hosts, out); err != nil {
+		if err := m.issueCert(tpl, hosts, out, signer); err != nil {
 			return err
 		}
 		report.Action = "created"
@@ -97,7 +98,7 @@ func (m *mkcert) reusablePair(paths []string, tpl *x509.Certificate, createCA bo
 	if err != nil || (!createCA && existing == nil) {
 		return nil, hadFiles, err
 	}
-	found, err := m.loadCA(createCA, false)
+	found, err := m.loadPublicCA(createCA)
 	if err != nil || !found {
 		return nil, hadFiles, err
 	}

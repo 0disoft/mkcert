@@ -69,7 +69,7 @@ func TestCAInitializationIsSerialized(t *testing.T) {
 	for range requests {
 		workers.Go(func() {
 			m := &mkcert{CAROOT: caroot, ecdsa: true}
-			_, err := m.loadCA(true, true)
+			_, err := m.loadSigningCA(true)
 			if err != nil {
 				results <- result{err: err}
 				return
@@ -90,7 +90,7 @@ func TestCAInitializationIsSerialized(t *testing.T) {
 func TestPartialCAROOTPreservesKey(t *testing.T) {
 	caroot := t.TempDir()
 	m := &mkcert{CAROOT: caroot, ecdsa: true}
-	if _, err := m.loadCA(true, true); err != nil {
+	if _, err := m.loadSigningCA(true); err != nil {
 		t.Fatal(err)
 	}
 	keyPath := filepath.Join(caroot, rootKeyName)
@@ -98,8 +98,8 @@ func TestPartialCAROOTPreservesKey(t *testing.T) {
 	if err := os.Remove(filepath.Join(caroot, rootName)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.loadCA(true, true); err == nil || !strings.Contains(err.Error(), "incomplete CA") {
-		t.Fatalf("loadCA error = %v, want an incomplete-CA error", err)
+	if _, err := m.loadSigningCA(true); err == nil || !strings.Contains(err.Error(), "incomplete CA") {
+		t.Fatalf("loadSigningCA error = %v, want an incomplete-CA error", err)
 	}
 	if !bytes.Equal(readTestFile(t, keyPath), key) {
 		t.Fatal("incomplete CA lost its original key")
@@ -110,7 +110,7 @@ func TestExistingCAKeyIsRequiredOnlyForIssuance(t *testing.T) {
 	m := &mkcert{CAROOT: t.TempDir(), ecdsa: true}
 	other := &mkcert{CAROOT: t.TempDir(), ecdsa: true}
 	for _, ca := range []*mkcert{m, other} {
-		if _, err := ca.loadCA(true, true); err != nil {
+		if _, err := ca.loadSigningCA(true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -118,16 +118,16 @@ func TestExistingCAKeyIsRequiredOnlyForIssuance(t *testing.T) {
 	if err := os.Remove(key); err != nil {
 		t.Fatal(err)
 	}
-	if found, err := m.loadCA(true, false); !found || err != nil {
+	if found, err := m.loadPublicCA(true); !found || err != nil {
 		t.Fatalf("public-only CA is unusable: %v", err)
 	}
-	if _, err := m.loadCA(true, true); err == nil || !strings.Contains(err.Error(), "without "+rootKeyName) {
+	if _, err := m.loadSigningCA(true); err == nil || !strings.Contains(err.Error(), "without "+rootKeyName) {
 		t.Fatalf("error = %v, want a missing-key error", err)
 	}
 	if err := os.WriteFile(key, readTestFile(t, filepath.Join(other.CAROOT, rootKeyName)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.loadCA(true, true); err == nil || !strings.Contains(err.Error(), "do not match") {
+	if _, err := m.loadSigningCA(true); err == nil || !strings.Contains(err.Error(), "do not match") {
 		t.Fatalf("error = %v, want a mismatched-key error", err)
 	}
 }

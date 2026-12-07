@@ -45,7 +45,7 @@ func TestFailedCAPublicationRollsBackNewKey(t *testing.T) {
 	if err := os.Remove(certPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.loadCA(true, true); err != nil {
+	if _, err := m.loadSigningCA(true); err != nil {
 		t.Fatalf("CA initialization could not be retried: %v", err)
 	}
 }

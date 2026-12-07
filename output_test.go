@@ -12,7 +12,7 @@ import (
 
 func TestConcurrentOrdinaryPEMIssuanceKeepsMatchingPair(t *testing.T) {
 	dir, caDir := setupIssuance(t)
-	if _, err := (&mkcert{CAROOT: caDir, ecdsa: true}).loadCA(true, false); err != nil {
+	if _, err := (&mkcert{CAROOT: caDir, ecdsa: true}).loadPublicCA(true); err != nil {
 		t.Fatal(err)
 	}
 	cert := filepath.Join(dir, "cert.pem")

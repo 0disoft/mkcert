@@ -272,7 +272,7 @@ type statusReport struct {
 }
 
 func (m *mkcert) status(w io.Writer, selection trustSelection, jsonOutput bool) error {
-	found, err := m.loadCA(false, false)
+	found, err := m.loadPublicCA(false)
 	report := statusReport{
 		SchemaVersion: 1,
 		CA:            caStatus{Path: filepath.Join(m.CAROOT, rootName), Present: found},

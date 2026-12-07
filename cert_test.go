@@ -18,11 +18,12 @@ func TestIssuanceRejectsCAKeyUsageThatDisallowsSigning(t *testing.T) {
 	now := time.Now()
 	writePolicyCA(t, caDir, now.Add(-time.Hour), now.Add(time.Hour))
 	ca := &mkcert{CAROOT: caDir}
-	if _, err := ca.loadCA(false, true); err != nil {
+	signer, err := ca.loadSigningCA(false)
+	if err != nil {
 		t.Fatal(err)
 	}
 	ca.caCert.KeyUsage = x509.KeyUsageDigitalSignature
-	cert, err := x509.CreateCertificate(rand.Reader, ca.caCert, ca.caCert, ca.caCert.PublicKey, ca.caKey)
+	cert, err := x509.CreateCertificate(rand.Reader, ca.caCert, ca.caCert, ca.caCert.PublicKey, signer)
 	if err != nil {
 		t.Fatal(err)
 	}

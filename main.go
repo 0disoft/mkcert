@@ -6,7 +6,6 @@
 package main
 
 import (
-	"crypto"
 	"crypto/x509"
 	"flag"
 	"fmt"
@@ -232,7 +231,6 @@ type mkcert struct {
 
 	CAROOT string
 	caCert *x509.Certificate
-	caKey  crypto.Signer
 }
 
 func (m *mkcert) run(args []string) error {
@@ -267,7 +265,7 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 	}
 
 	if m.uninstallMode {
-		found, err := m.loadCA(false, false)
+		found, err := m.loadPublicCA(false)
 		if err != nil {
 			return err
 		}
@@ -302,18 +300,23 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 		}
 		return m.ensureCertificate(tpl, hosts, out, selection, stdout)
 	}
-	if _, err := m.loadCA(true, signing); err != nil {
-		return err
-	}
-	if signing {
-		if err := setLeafValidity(tpl, m.caCert, time.Now(), m.days); err != nil {
+	if !signing {
+		if _, err := m.loadPublicCA(true); err != nil {
 			return err
 		}
+		return m.prepareTrust(selection)
 	}
-	if err := m.prepareTrust(selection); err != nil || !signing {
+	signer, err := m.loadSigningCA(true)
+	if err != nil {
 		return err
 	}
-	return m.issueCert(tpl, hosts, out)
+	if err := setLeafValidity(tpl, m.caCert, time.Now(), m.days); err != nil {
+		return err
+	}
+	if err := m.prepareTrust(selection); err != nil {
+		return err
+	}
+	return m.issueCert(tpl, hosts, out, signer)
 }
 
 func (m *mkcert) prepareTrust(selection trustSelection) error {
