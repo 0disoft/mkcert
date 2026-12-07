@@ -5,15 +5,26 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
 )
 
+const maxCSRPEMBytes = 1 << 20
+
 func readCSR(path string) (*x509.Certificate, []string, error) {
-	content, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read CSR: %w", err)
+	}
+	defer file.Close()
+	content, err := io.ReadAll(io.LimitReader(file, maxCSRPEMBytes+1))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read CSR: %w", err)
+	}
+	if len(content) > maxCSRPEMBytes {
+		return nil, nil, fmt.Errorf("read CSR: PEM input exceeds %d bytes", maxCSRPEMBytes)
 	}
 	block, _ := pem.Decode(content)
 	if block == nil || (block.Type != "CERTIFICATE REQUEST" && block.Type != "NEW CERTIFICATE REQUEST") {

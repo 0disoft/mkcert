@@ -218,7 +218,8 @@ CSR issuance accepts DNS, IP, email, and URI subject alternative names and
 server, client, and email-protection extended key usages. CA requests and
 unsupported critical extensions are rejected. A noncritical extension
 outside the supported set is omitted from the issued certificate.
-URI subject alternative names must omit passwords.
+URI subject alternative names must omit passwords. CSR files are limited
+to 1 MiB before PEM decoding.
 
 > **Note:** You _must_ place these options before the domain names list.
 
