@@ -188,7 +188,11 @@ func main() {
 		if *installFlag || *uninstallFlag {
 			log.Fatalln("ERROR: you can't set -[un]install and -CAROOT at the same time")
 		}
-		fmt.Println(getCAROOT())
+		caroot := getCAROOT()
+		if caroot == "" {
+			log.Fatal("ERROR: failed to find the default CA location, set CAROOT")
+		}
+		fmt.Println(caroot)
 		return
 	}
 	if *installFlag && *uninstallFlag {
@@ -329,6 +333,9 @@ func getCAROOT() string {
 	switch {
 	case runtime.GOOS == "windows":
 		dir = os.Getenv("LocalAppData")
+		if dir == "" {
+			return ""
+		}
 	case os.Getenv("XDG_DATA_HOME") != "":
 		dir = os.Getenv("XDG_DATA_HOME")
 	case runtime.GOOS == "darwin":
