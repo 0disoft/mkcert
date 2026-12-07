@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 )
 
 func readCSR(path string) (*x509.Certificate, []string, error) {
@@ -20,6 +21,10 @@ func readCSR(path string) (*x509.Certificate, []string, error) {
 	}
 	csr, err := x509.ParseCertificateRequest(block.Bytes)
 	if err != nil {
+		// x509 includes the source URI when reporting invalid URI SANs.
+		if strings.HasPrefix(err.Error(), "x509: cannot parse URI ") {
+			return nil, nil, fmt.Errorf("parse CSR: invalid URI SAN")
+		}
 		return nil, nil, fmt.Errorf("parse CSR: %w", err)
 	}
 	if err := csr.CheckSignature(); err != nil {
@@ -52,6 +57,9 @@ func readCSR(path string) (*x509.Certificate, []string, error) {
 		hosts = append(hosts, ip.String())
 	}
 	for _, uri := range tpl.URIs {
+		if err := validateURISAN(uri); err != nil {
+			return nil, nil, err
+		}
 		hosts = append(hosts, uri.String())
 	}
 	if len(hosts) == 0 {

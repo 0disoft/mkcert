@@ -8,6 +8,7 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
 	"unicode"
 
@@ -39,8 +40,14 @@ func (m *mkcert) leafTemplate(args []string) (*x509.Certificate, []string, error
 			}
 			tpl.EmailAddresses = append(tpl.EmailAddresses, name)
 		} else if uri, err := url.Parse(name); err == nil && uri.Scheme != "" && uri.Host != "" {
+			if err := validateURISAN(uri); err != nil {
+				return nil, nil, err
+			}
 			tpl.URIs = append(tpl.URIs, uri)
 		} else {
+			if strings.Contains(name, "://") {
+				return nil, nil, fmt.Errorf("invalid URI SAN")
+			}
 			dnsName, err := idna.ToASCII(name)
 			if err != nil {
 				return nil, nil, fmt.Errorf("%q is not a valid hostname, IP, URL or email: %w", name, err)
@@ -60,6 +67,13 @@ func (m *mkcert) leafTemplate(args []string) (*x509.Certificate, []string, error
 		tpl.Subject.CommonName = hosts[0]
 	}
 	return tpl, hosts, nil
+}
+
+func validateURISAN(uri *url.URL) error {
+	if password, ok := uri.User.Password(); ok && password != "" {
+		return fmt.Errorf("URI SAN must not contain a password")
+	}
+	return nil
 }
 
 func applyLeafUsageDefaults(tpl *x509.Certificate, client, defaultServer bool) {
