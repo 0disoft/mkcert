@@ -360,10 +360,28 @@ func (m *mkcert) newCA() ([]byte, error) {
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
+	keyPath := filepath.Join(m.CAROOT, rootKeyName)
 	// Publish the key first so a published certificate always has its key.
-	if err := writeFiles([]outputFile{
-		{filepath.Join(m.CAROOT, rootKeyName), keyPEM, 0600},
+	if err := writeFilesWithRollback([]outputFile{
+		{keyPath, keyPEM, 0600},
 		{filepath.Join(m.CAROOT, rootName), certPEM, 0644},
+	}, func() error {
+		// This runs only if our key was published and publishing the
+		// certificate failed. Leave any independently replaced key alone.
+		current, err := os.ReadFile(keyPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read new CA key for rollback: %w", err)
+		}
+		if !bytes.Equal(current, keyPEM) {
+			return fmt.Errorf("new CA key changed before rollback: %q", keyPath)
+		}
+		if err := os.Remove(keyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("roll back new CA key: %w", err)
+		}
+		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("save CA: %w", err)
 	}
