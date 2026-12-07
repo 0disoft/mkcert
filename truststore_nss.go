@@ -15,12 +15,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
-)
-
-const (
-	trustInspectTimeout = 30 * time.Second
-	trustChangeTimeout  = 90 * time.Second
 )
 
 func discoverCertutil() string {
@@ -213,34 +207,6 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 		return runTrustTool(path, []string{"-D", "-d", profile, "-n", alias}, nil)
 	}
 	return trustTarget{store: "nss", path: profile, verification: "nss_ssl_ca", inspect: inspect, install: install, remove: remove}
-}
-
-// Optional tools and their stores are discovered from the user's environment.
-// Run them with mkcert's current privileges.
-func runTrustTool(path string, args []string, input []byte) error {
-	out, err := runTrustCommand(trustChangeTimeout, input, path, args...)
-	label := filepath.Base(path)
-	if len(args) > 0 {
-		label += " " + args[0]
-	}
-	return commandError(label, out, err)
-}
-
-func runTrustCommand(timeout time.Duration, input []byte, path string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, path, args...)
-	// Bound pipe draining even if a child of the tool still holds a pipe open.
-	cmd.WaitDelay = 2 * time.Second
-	if input != nil {
-		cmd.Stdin = bytes.NewReader(input)
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil && ctx.Err() != nil {
-		err = fmt.Errorf("%w: %w", ctx.Err(), err)
-	}
-	return out, err
 }
 
 func nssDatabasePaths(platform, home, dataHome string, includeInactive bool) []string {

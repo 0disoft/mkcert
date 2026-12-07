@@ -351,13 +351,6 @@ func (m *mkcert) systemTrust(registered bool) (trustState, error) {
 	return s, nil
 }
 
-func commandError(name string, output []byte, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("%s: %w", withTrustDetail(name, strings.TrimSpace(string(output))), err)
-}
-
 func verifySystemTrustInput(r io.Reader, w io.Writer) error {
 	der, err := io.ReadAll(io.LimitReader(r, 1<<20))
 	if err != nil {
