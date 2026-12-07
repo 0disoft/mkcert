@@ -177,6 +177,9 @@ when any selected store fails. Rerun the command after resolving the
 reported failure. An already removed entry is a successful no-op. On
 Windows, mkcert removes only matching entries in the current user's store.
 On macOS, removal clears the matching administrator trust setting.
+NSS and Java helpers run with mkcert's current privileges. For a protected
+NSS database or Java keystore, use the store's administrative procedure
+with the system's trusted tool.
 
 ## Advanced topics
 

@@ -185,37 +185,31 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 			return err
 		}
 		if matches {
-			return runTrustTool(path, []string{"-M", "-d", profile, "-t", "C,,", "-n", alias}, nil, "SEC_ERROR_READ_ONLY")
+			return runTrustTool(path, []string{"-M", "-d", profile, "-t", "C,,", "-n", alias}, nil)
 		}
 		if present {
 			return fmt.Errorf("certutil nickname %q belongs to a different certificate", alias)
 		}
-		return runTrustTool(path, []string{"-A", "-d", profile, "-t", "C,,", "-n", alias}, m.caCert.Raw, "SEC_ERROR_READ_ONLY")
+		return runTrustTool(path, []string{"-A", "-d", profile, "-t", "C,,", "-n", alias}, m.caCert.Raw)
 	}
 	remove := func() error {
 		_, matches, err := read()
 		if err != nil || !matches {
 			return err
 		}
-		return runTrustTool(path, []string{"-D", "-d", profile, "-n", alias}, nil, "SEC_ERROR_READ_ONLY")
+		return runTrustTool(path, []string{"-D", "-d", profile, "-n", alias}, nil)
 	}
 	return trustTarget{store: "nss", path: profile, verification: "nss_ssl_ca", inspect: inspect, install: install, remove: remove}
 }
 
-// Retry commands as root only for their known write-permission errors.
-func runTrustTool(path string, args []string, input []byte, retryOn string) error {
+// Optional tools and their stores are discovered from the user's environment.
+// Run them with mkcert's current privileges.
+func runTrustTool(path string, args []string, input []byte) error {
 	cmd := exec.Command(path, args...)
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
 	out, err := cmd.CombinedOutput()
-	if err != nil && bytes.Contains(out, []byte(retryOn)) && runtime.GOOS != "windows" {
-		cmd = commandWithSudo(append([]string{path}, args...)...)
-		if input != nil {
-			cmd.Stdin = bytes.NewReader(input)
-		}
-		out, err = cmd.CombinedOutput()
-	}
 	label := filepath.Base(path)
 	if len(args) > 0 {
 		label += " " + args[0]

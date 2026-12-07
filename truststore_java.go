@@ -74,7 +74,7 @@ func (m *mkcert) javaTarget() trustTarget {
 			return fmt.Errorf("Java alias %q is occupied by another certificate or a key entry", alias)
 		}
 		args := []string{"-importcert", "-noprompt", "-keystore", target.path, "-storepass", javaStorePass, "-alias", alias}
-		return runTrustTool(tool, args, m.caCert.Raw, "java.io.FileNotFoundException")
+		return runTrustTool(tool, args, m.caCert.Raw)
 	}
 	target.remove = func() error {
 		entries, err := list()
@@ -82,7 +82,7 @@ func (m *mkcert) javaTarget() trustTarget {
 			return err
 		}
 		args := []string{"-delete", "-alias", alias, "-keystore", target.path, "-storepass", javaStorePass}
-		return runTrustTool(tool, args, nil, "java.io.FileNotFoundException")
+		return runTrustTool(tool, args, nil)
 	}
 	return target
 }
