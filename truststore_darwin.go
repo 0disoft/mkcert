@@ -104,7 +104,7 @@ func (m *mkcert) platformTarget() trustTarget {
 		if err != nil {
 			return trustState{}, err
 		}
-		state, err := m.systemTrust(current != macPolicyAbsent)
+		state, err := macCATrust(m.caCert.Raw, current != macPolicyAbsent)
 		if current == macPolicyDefault {
 			state.reason = diagnosisIncompletePolicy
 		}
@@ -164,6 +164,29 @@ func (m *mkcert) platformTarget() trustTarget {
 		})
 	}
 	return target
+}
+
+func macCATrust(der []byte, registered bool) (trustState, error) {
+	state := trustState{registered: registered}
+	err := withPublicCA(der, func(path string) error {
+		// Evaluate this certificate as a CA anchor. Go's macOS verifier
+		// constructs a TLS server policy, which rejects a CA as a server leaf.
+		out, err := runTrustCommand(trustInspectTimeout, nil, "/usr/bin/security",
+			"verify-cert", "-p", "basic", "-l", "-L", "-c", path)
+		if err == nil {
+			state.trusted = true
+			return nil
+		}
+		detail := strings.TrimSpace(string(out))
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 &&
+			(strings.Contains(detail, "Cert Verify Result:") || strings.Contains(detail, "kSecTrustResultDeny")) {
+			state.detail = detail
+			return nil
+		}
+		return commandError("security verify-cert", out, err)
+	})
+	return state, err
 }
 
 type adminTrustSettings struct {

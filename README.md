@@ -167,7 +167,8 @@ occupies mkcert's managed entry. `trusted` reports the result of the store's
 check. An independently installed CA can be trusted while its managed entry
 is absent. The `verification` field identifies the check:
 
-- `system_x509` verifies the CA against the current system roots.
+- `system_x509` verifies the CA against the current system roots. On
+  macOS this uses the system's CA trust policy.
 - `nss_ssl_ca` validates the CA at mkcert's nickname for SSL in the listed
   NSS database.
 - `java_trusted_entry` checks for the CA as a trusted certificate entry in
