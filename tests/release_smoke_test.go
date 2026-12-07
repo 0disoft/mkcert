@@ -80,7 +80,7 @@ func TestReleaseArtifact(t *testing.T) {
 		var exit *exec.ExitError
 		if err != nil {
 			if ctx.Err() != nil || !errors.As(err, &exit) {
-				t.Fatalf("mkcert %v: %v: %s", args, err, &stderr)
+				t.Fatalf("mkcert %v (CAROOT=%s, TRUST_STORES=%s): %v: %s", args, root, stores, err, &stderr)
 			}
 			code = exit.ExitCode()
 		}
@@ -274,7 +274,7 @@ func TestReleaseArtifact(t *testing.T) {
 		}
 		t.Cleanup(func() { run(caroot, "java", "-untrust-ca", publicSHA) })
 		run(caroot, "java", publicFlags...)
-		testNativeRotation(t, workdir, "java", run)
+		testNativeRotation(t, workdir, "java", run, nil)
 		var status struct{ Stores []struct{ State string } }
 		decode(run(caroot, "java", "-plan", "-untrust-ca", publicSHA, "-json"), &status)
 		if len(status.Stores) != 1 || status.Stores[0].State != "would_remove" {
@@ -298,20 +298,21 @@ func TestReleaseArtifact(t *testing.T) {
 		}
 	}
 
+	var macKeychainItems []string
+	if runtime.GOOS == "darwin" {
+		// Register this first so every trust setting is removed before any
+		// certificate is deleted from the shared system keychain.
+		t.Cleanup(func() {
+			for _, hash := range macKeychainItems {
+				macCommand(t, false, "delete-certificate", "-Z", strings.ToUpper(hash), "/Library/Keychains/System.keychain")
+			}
+		})
+	}
 	registerCleanup := func(root string) {
 		t.Helper()
 		if runtime.GOOS == "darwin" {
-			block, _ := pem.Decode(readReleaseFile(t, filepath.Join(root, "rootCA.pem")))
-			if block == nil {
-				t.Fatal("could not decode the disposable CA")
-			}
-			fingerprint := fmt.Sprintf("%X", sha256.Sum256(block.Bytes))
-			t.Cleanup(func() {
-				// The runner is disposable. Delete only the test CA's keychain item.
-				macCommand(t, false, "delete-certificate", "-Z", fingerprint, "/Library/Keychains/System.keychain")
-			})
+			macKeychainItems = append(macKeychainItems, releaseCAFingerprint(t, readReleaseFile(t, filepath.Join(root, "rootCA.pem"))))
 		}
-		// Uninstall before deleting the macOS certificate item.
 		t.Cleanup(func() { run(root, "system", "-uninstall") })
 	}
 
@@ -379,11 +380,15 @@ func TestReleaseArtifact(t *testing.T) {
 		verifyLeafTrust()
 		expect(other, true, true, "ready")
 	}
-	testNativeRotation(t, workdir, "system", run)
+	var recordKeychainItem func(string)
+	if runtime.GOOS == "darwin" {
+		recordKeychainItem = func(hash string) { macKeychainItems = append(macKeychainItems, hash) }
+	}
+	testNativeRotation(t, workdir, "system", run, recordKeychainItem)
 	expect(other, true, true, "ready")
 }
 
-func testNativeRotation(t *testing.T, workdir, storeName string, run func(string, string, ...string) []byte) {
+func testNativeRotation(t *testing.T, workdir, storeName string, run func(string, string, ...string) []byte, recordKeychainItem func(string)) {
 	t.Helper()
 	type row struct {
 		Store       string
@@ -416,8 +421,8 @@ func testNativeRotation(t *testing.T, workdir, storeName string, run func(string
 				t.Fatal(err)
 			}
 			hash := releaseCAFingerprint(t, publicPEM)
-			if storeName == "system" && runtime.GOOS == "darwin" {
-				defer macCommand(t, false, "delete-certificate", "-Z", strings.ToUpper(hash), "/Library/Keychains/System.keychain")
+			if recordKeychainItem != nil {
+				recordKeychainItem(hash)
 			}
 			run(dir, storeName, "-untrust-ca", hash)
 		}
