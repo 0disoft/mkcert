@@ -2,6 +2,9 @@
 
 mkcert is a simple tool for making locally-trusted development certificates. It requires no configuration.
 
+This is the [0disoft fork](https://github.com/0disoft/mkcert) of
+[FiloSottile/mkcert](https://github.com/FiloSottile/mkcert).
+
 ```
 $ mkcert -install
 Created a new local CA 💥
@@ -30,6 +33,19 @@ mkcert automatically creates and installs a local CA in the system root store, a
 ## Installation
 
 > **Warning**: the `rootCA-key.pem` file that mkcert automatically generates gives complete power to intercept secure requests from your machine. Do not share it.
+
+For builds from this fork, use its [GitHub releases](https://github.com/0disoft/mkcert/releases)
+and verify the downloaded binary against `SHA256SUMS`, or build from source
+with **Go 1.26.0 or newer**:
+
+```sh
+git clone https://github.com/0disoft/mkcert
+cd mkcert
+go build .
+```
+
+The package-manager commands and `dl.filippo.io` downloads below install
+upstream mkcert.
 
 ### macOS
 
@@ -68,13 +84,6 @@ Then you can install using [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-
 brew install mkcert
 ```
 
-or build from source (requires Go 1.13+)
-
-```
-git clone https://github.com/FiloSottile/mkcert && cd mkcert
-go build -ldflags "-X main.Version=$(git describe --tags)"
-```
-
 or use [the pre-built binaries](https://github.com/FiloSottile/mkcert/releases).
 
 ```
@@ -104,7 +113,8 @@ scoop bucket add extras
 scoop install mkcert
 ```
 
-or build from source (requires Go 1.10+), or use [the pre-built binaries](https://github.com/FiloSottile/mkcert/releases).
+Upstream [pre-built binaries](https://github.com/FiloSottile/mkcert/releases)
+are also available.
 
 If you're running into permission problems try running `mkcert` as an Administrator.
 
@@ -123,6 +133,11 @@ mkcert supports the following root stores:
 * Java (when `JAVA_HOME` is set)
 
 To only install the local root CA into a subset of them, you can set the `TRUST_STORES` environment variable to a comma-separated list. Options are: "system", "java" and "nss" (includes Firefox).
+
+On Linux, Chromium M146 and later default to `$XDG_DATA_HOME/pki/nssdb`,
+usually `~/.local/share/pki/nssdb`. An existing `~/.pki/nssdb` directory
+takes precedence, including before Chromium initializes its database there.
+Uninstall checks both locations.
 
 ## Advanced topics
 
@@ -146,6 +161,11 @@ To only install the local root CA into a subset of them, you can set the `TRUST_
 	    Generate a certificate based on the supplied CSR. Conflicts with
 	    all other flags and arguments except -install and -cert-file.
 ```
+
+CSR issuance accepts DNS, IP, email, and URI subject alternative names and
+server, client, and email-protection extended key usages. CA requests and
+unsupported critical extensions are rejected. A noncritical extension
+outside the supported set is omitted from the issued certificate.
 
 > **Note:** You _must_ place these options before the domain names list.
 
@@ -185,6 +205,10 @@ The CA certificate and its key are stored in an application data folder in the u
 
 If you want to manage separate CAs, you can use the environment variable `$CAROOT` to set the folder where mkcert will place and look for the local CA files.
 
+If mkcert reports that a CA pair is incomplete or mismatched, restore the
+matching certificate and private key from backup or explicitly choose a new
+`CAROOT`. An existing private key on its own is preserved.
+
 ### Installing the CA on other systems
 
 Installing in the trust store does not require the CA key, so you can export the CA certificate and use mkcert to install it in other machines.
@@ -195,3 +219,16 @@ Installing in the trust store does not require the CA key, so you can export the
 * run `mkcert -install`
 
 Remember that mkcert is meant for development purposes, not production, so it should not be used on end users' machines, and that you should *not* export or share `rootCA-key.pem`.
+
+## Preparing a fork release
+
+Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
+Use `go test -race -mod=readonly ./...` on Linux and macOS.
+To verify the release build locally, run
+`bash scripts/build-release.sh v1.5.0 /tmp/mkcert-release` on Linux using
+Go 1.27.4 and a fresh output directory. The script checks the native binary's
+version and the SHA-256 manifest for all seven binaries.
+
+Pushing a version tag runs the CI matrix, builds the release files, and
+prepares a GitHub **draft** release. Review the draft and its assets before
+publishing it.
