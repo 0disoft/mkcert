@@ -24,6 +24,29 @@ func (m *mkcert) outputFiles(hosts []string) ([]string, error) {
 		paths = []string{p12}
 	}
 
+	canonical, err := m.validateOutputPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	if len(canonical) == 2 && samePath(canonical[0], canonical[1]) {
+		if runtime.GOOS != "windows" && canonical[0] != canonical[1] {
+			return nil, fmt.Errorf("use exactly the same certificate and key path for combined PEM output")
+		}
+		return paths[:1], nil
+	}
+	if m.csrPath != "" {
+		request, err := resolvedPath(m.csrPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve CSR path: %w", err)
+		}
+		if samePath(canonical[0], request) {
+			return nil, fmt.Errorf("output %q would replace the CSR", paths[0])
+		}
+	}
+	return paths, nil
+}
+
+func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
 	caDir, err := resolvedPath(m.CAROOT)
 	if err != nil {
 		return nil, fmt.Errorf("resolve CAROOT: %w", err)
@@ -31,6 +54,9 @@ func (m *mkcert) outputFiles(hosts []string) ([]string, error) {
 	canonical := make([]string, 0, len(paths))
 	for _, path := range paths {
 		base := filepath.Base(path)
+		if strings.EqualFold(base, ensureLockName) {
+			return nil, fmt.Errorf("output %q would replace a certificate renewal lock", path)
+		}
 		if runtime.GOOS == "windows" && (!filepath.IsLocal(base) || strings.TrimRight(base, " .") != base) {
 			return nil, fmt.Errorf("invalid Windows output filename %q", path)
 		}
@@ -57,24 +83,7 @@ func (m *mkcert) outputFiles(hosts []string) ([]string, error) {
 		}
 		canonical = append(canonical, target)
 	}
-	if len(canonical) == 2 {
-		if samePath(canonical[0], canonical[1]) {
-			if runtime.GOOS != "windows" && canonical[0] != canonical[1] {
-				return nil, fmt.Errorf("use exactly the same certificate and key path for combined PEM output")
-			}
-			return paths[:1], nil
-		}
-	}
-	if m.csrPath != "" {
-		request, err := resolvedPath(m.csrPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve CSR path: %w", err)
-		}
-		if samePath(canonical[0], request) {
-			return nil, fmt.Errorf("output %q would replace the CSR", paths[0])
-		}
-	}
-	return paths, nil
+	return canonical, nil
 }
 
 func resolvedPath(path string) (string, error) {
@@ -121,9 +130,13 @@ type outputFile struct {
 	mode os.FileMode
 }
 
-// Stage every file before replacing any destination. A rename failure can
-// still leave a partial publication, so report the failed destination.
 func writeFiles(outputs []outputFile) error {
+	return writeFilesWithRollback(outputs, nil)
+}
+
+// Stage every file before replacing any destination. Renewal also supplies a
+// way to restore its first file if publication of the second file fails.
+func writeFilesWithRollback(outputs []outputFile, rollback func() error) error {
 	staged := make([]string, len(outputs))
 	defer func() {
 		for _, path := range staged {
@@ -136,24 +149,41 @@ func writeFiles(outputs []outputFile) error {
 		if err := validateOutput(output.path); err != nil {
 			return err
 		}
-		temp, err := os.CreateTemp(filepath.Dir(output.path), ".mkcert-*")
+		temp, err := stageOutput(output)
 		if err != nil {
-			return fmt.Errorf("stage %q: %w", output.path, err)
+			return err
 		}
-		staged[i] = temp.Name()
-		writeErr := writeOutput(temp, output)
-		closeErr := temp.Close()
-		if err := errors.Join(writeErr, closeErr); err != nil {
-			return fmt.Errorf("stage %q: %w", output.path, err)
-		}
+		staged[i] = temp
 	}
+	return publishOutputs(outputs, staged, rollback)
+}
+
+func publishOutputs(outputs []outputFile, staged []string, rollback func() error) error {
 	for i, output := range outputs {
 		if err := os.Rename(staged[i], output.path); err != nil {
-			return fmt.Errorf("publish %q after writing %d of %d outputs: %w", output.path, i, len(outputs), err)
+			err = fmt.Errorf("publish %q after writing %d of %d outputs: %w", output.path, i, len(outputs), err)
+			if i > 0 && rollback != nil {
+				if restoreErr := rollback(); restoreErr != nil {
+					return errors.Join(err, restoreErr)
+				}
+			}
+			return err
 		}
 		staged[i] = ""
 	}
 	return nil
+}
+
+func stageOutput(output outputFile) (string, error) {
+	temp, err := os.CreateTemp(filepath.Dir(output.path), ".mkcert-*")
+	if err != nil {
+		return "", fmt.Errorf("stage %q: %w", output.path, err)
+	}
+	if err := errors.Join(writeOutput(temp, output), temp.Close()); err != nil {
+		_ = os.Remove(temp.Name())
+		return "", fmt.Errorf("stage %q: %w", output.path, err)
+	}
+	return temp.Name(), nil
 }
 
 func writeOutput(temp *os.File, output outputFile) error {

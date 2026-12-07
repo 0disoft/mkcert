@@ -21,9 +21,6 @@ import (
 	"fmt"
 	"log"
 	"math/big"
-	"net"
-	"net/mail"
-	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -51,46 +48,6 @@ func init() {
 	}
 }
 
-func (m *mkcert) makeCert(hosts, outputs []string) error {
-	tpl := &x509.Certificate{
-		Subject: pkix.Name{
-			Organization:       []string{"mkcert development certificate"},
-			OrganizationalUnit: []string{userAndHostname},
-		},
-		KeyUsage: x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-	}
-
-	for _, h := range hosts {
-		if ip := net.ParseIP(h); ip != nil {
-			tpl.IPAddresses = append(tpl.IPAddresses, ip)
-		} else if email, err := mail.ParseAddress(h); err == nil && email.Address == h {
-			tpl.EmailAddresses = append(tpl.EmailAddresses, h)
-		} else if uriName, err := url.Parse(h); err == nil && uriName.Scheme != "" && uriName.Host != "" {
-			tpl.URIs = append(tpl.URIs, uriName)
-		} else {
-			tpl.DNSNames = append(tpl.DNSNames, h)
-		}
-	}
-
-	if m.client {
-		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageClientAuth)
-	}
-	if len(tpl.IPAddresses) > 0 || len(tpl.DNSNames) > 0 || len(tpl.URIs) > 0 {
-		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
-	}
-	if len(tpl.EmailAddresses) > 0 {
-		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageEmailProtection)
-	}
-
-	// IIS (the main target of PKCS #12 files), only shows the deprecated
-	// Common Name in the UI. See issue #115.
-	if m.pkcs12 {
-		tpl.Subject.CommonName = hosts[0]
-	}
-
-	return m.issueCert(tpl, hosts, outputs)
-}
-
 func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error {
 	var privateKey crypto.Signer
 	if tpl.PublicKey == nil {
@@ -101,14 +58,11 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 		privateKey = key
 		tpl.PublicKey = key.Public()
 	}
-	now := time.Now()
 	serial, err := randomSerialNumber()
 	if err != nil {
 		return fmt.Errorf("generate serial number: %w", err)
 	}
 	tpl.SerialNumber = serial
-	// Preserve mkcert's existing validity period for locally issued leaf certificates.
-	tpl.NotBefore, tpl.NotAfter = now, now.AddDate(2, 3, 0)
 	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, tpl.PublicKey, m.caKey)
 	if err != nil {
 		return fmt.Errorf("generate certificate: %w", err)
@@ -117,6 +71,9 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 	files, err := certificateFiles(outputs, cert, m.caCert, privateKey, m.pkcs12)
 	if err != nil {
 		return err
+	}
+	if m.ensureMode {
+		return writeEnsuredPair(files)
 	}
 	if err := writeFiles(files); err != nil {
 		return err
@@ -249,38 +206,45 @@ func (m *mkcert) loadCA(create, signing bool) (bool, error) {
 	if !signing {
 		return true, nil
 	}
+	if err := m.loadCAKey(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (m *mkcert) loadCAKey() error {
 	keyPEM, err := os.ReadFile(filepath.Join(m.CAROOT, rootKeyName))
 	if errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
+		return fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
 	}
 	if err != nil {
-		return false, fmt.Errorf("read the CA key: %w", err)
+		return fmt.Errorf("read the CA key: %w", err)
 	}
 	keyBlock, _ := pem.Decode(keyPEM)
 	if keyBlock == nil || keyBlock.Type != "PRIVATE KEY" {
-		return false, fmt.Errorf("read the CA key: unexpected content")
+		return fmt.Errorf("read the CA key: unexpected content")
 	}
 	privateKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
 	if err != nil {
-		return false, fmt.Errorf("parse the CA key: %w", err)
+		return fmt.Errorf("parse the CA key: %w", err)
 	}
 	key, ok := privateKey.(crypto.Signer)
 	if !ok {
-		return false, fmt.Errorf("the CA private key cannot sign certificates")
+		return fmt.Errorf("the CA private key cannot sign certificates")
 	}
 	certPublicKey, err := x509.MarshalPKIXPublicKey(m.caCert.PublicKey)
 	if err != nil {
-		return false, fmt.Errorf("encode the CA certificate's public key: %w", err)
+		return fmt.Errorf("encode the CA certificate's public key: %w", err)
 	}
 	keyPublicKey, err := x509.MarshalPKIXPublicKey(key.Public())
 	if err != nil {
-		return false, fmt.Errorf("encode the CA key's public key: %w", err)
+		return fmt.Errorf("encode the CA key's public key: %w", err)
 	}
 	if !bytes.Equal(certPublicKey, keyPublicKey) {
-		return false, fmt.Errorf("%s and %s do not match; restore the original pair or use a different CAROOT", rootName, rootKeyName)
+		return fmt.Errorf("%s and %s do not match; restore the original pair or use a different CAROOT", rootName, rootKeyName)
 	}
 	m.caKey = key
-	return true, nil
+	return nil
 }
 
 func (m *mkcert) initializeCA() ([]byte, error) {

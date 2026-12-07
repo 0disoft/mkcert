@@ -10,20 +10,16 @@ import (
 	"crypto/x509"
 	"flag"
 	"fmt"
+	"io"
 	"log"
-	"net"
-	"net/mail"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"runtime/debug"
 	"sync"
-
-	"golang.org/x/net/idna"
+	"time"
 )
 
 const shortUsage = `Usage of mkcert:
@@ -46,6 +42,9 @@ const shortUsage = `Usage of mkcert:
 	$ mkcert -status
 	Check the local CA and its trust stores.
 
+	$ mkcert -ensure localhost
+	Reuse a valid PEM certificate and key, or issue a fresh pair.
+
 `
 
 const advancedUsage = `Advanced options:
@@ -65,11 +64,22 @@ const advancedUsage = `Advanced options:
 
 	-csr CSR
 	    Generate a certificate based on the supplied CSR. Conflicts with
-	    all other flags and arguments except -install and -cert-file.
+	    all other flags and arguments except -install, -cert-file and -days.
+
+	-days N
+	    Set a shorter certificate lifetime in days. The CA expiration
+	    and mkcert's default lifetime also limit the result.
+
+	-ensure [-json]
+	    Reuse a valid, matching pair of separate certificate and key PEM files.
+	    Issue a new pair when the files are missing, unsuitable or near expiry.
 
 	-status [-json]
 	    Report the local CA and trust store status without changing them.
 	    Use -json for machine-readable output.
+
+	-export-ca [-cert-file FILE]
+	    Write the public local CA as PEM to stdout or to FILE.
 
 	-CAROOT
 	    Print the CA certificate and key storage location.
@@ -117,14 +127,17 @@ func main() {
 		versionFlag   = flag.Bool("version", false, "")
 		statusFlag    = flag.Bool("status", false, "")
 		jsonFlag      = flag.Bool("json", false, "")
+		ensureFlag    = flag.Bool("ensure", false, "")
+		exportCAFlag  = flag.Bool("export-ca", false, "")
+		daysFlag      = flag.Int("days", 0, "")
 	)
 	flag.Usage = func() {
 		fmt.Fprint(flag.CommandLine.Output(), shortUsage)
 		fmt.Fprintln(flag.CommandLine.Output(), `For more options, run "mkcert -help".`)
 	}
 	flag.Parse()
-	if *jsonFlag && !*statusFlag {
-		log.Fatal("ERROR: -json requires -status")
+	if *jsonFlag && !*statusFlag && !*ensureFlag {
+		log.Fatal("ERROR: -json requires -status or -ensure")
 	}
 	if *statusFlag {
 		flag.Visit(func(f *flag.Flag) {
@@ -135,6 +148,24 @@ func main() {
 		if flag.NArg() != 0 {
 			log.Fatal("ERROR: -status does not take positional arguments")
 		}
+	}
+	if *exportCAFlag {
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name != "export-ca" && f.Name != "cert-file" {
+				log.Fatal("ERROR: -export-ca can only be combined with -cert-file")
+			}
+		})
+		if flag.NArg() != 0 {
+			log.Fatal("ERROR: -export-ca does not take positional arguments")
+		}
+	}
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "days" && (*daysFlag < 1 || *daysFlag > maxLeafDays) {
+			log.Fatalf("ERROR: -days must be between 1 and %d", maxLeafDays)
+		}
+	})
+	if *ensureFlag && (*carootFlag || *helpFlag || *versionFlag) {
+		log.Fatal("ERROR: -ensure is a certificate issuance option")
 	}
 	if *helpFlag {
 		fmt.Print(shortUsage)
@@ -164,7 +195,7 @@ func main() {
 		log.Fatalln("ERROR: you can't set -install and -uninstall at the same time")
 	}
 	if *csrFlag != "" && (*pkcs12Flag || *ecdsaFlag || *clientFlag || *keyFileFlag != "" || *p12FileFlag != "" || *uninstallFlag) {
-		log.Fatalln("ERROR: can only combine -csr with -install and -cert-file")
+		log.Fatalln("ERROR: can only combine -csr with -install, -cert-file and -days")
 	}
 	if *csrFlag != "" && flag.NArg() != 0 {
 		log.Fatalln("ERROR: can't specify extra arguments when using -csr")
@@ -172,6 +203,7 @@ func main() {
 	err := (&mkcert{
 		installMode: *installFlag, uninstallMode: *uninstallFlag, csrPath: *csrFlag,
 		statusMode: *statusFlag, jsonOutput: *jsonFlag,
+		ensureMode: *ensureFlag, exportMode: *exportCAFlag, days: *daysFlag,
 		pkcs12: *pkcs12Flag, ecdsa: *ecdsaFlag, client: *clientFlag,
 		certFile: *certFileFlag, keyFile: *keyFileFlag, p12File: *p12FileFlag,
 	}).run(flag.Args())
@@ -188,6 +220,8 @@ const caLockName = ".mkcert-ca.lock"
 type mkcert struct {
 	installMode, uninstallMode bool
 	statusMode, jsonOutput     bool
+	ensureMode, exportMode     bool
+	days                       int
 	pkcs12, ecdsa, client      bool
 	keyFile, certFile, p12File string
 	csrPath                    string
@@ -198,7 +232,18 @@ type mkcert struct {
 }
 
 func (m *mkcert) run(args []string) error {
-	if len(args) == 0 && m.csrPath == "" && !m.installMode && !m.uninstallMode && !m.statusMode {
+	return m.runTo(args, os.Stdout)
+}
+
+func (m *mkcert) runTo(args []string, stdout io.Writer) error {
+	signing := len(args) > 0 || m.csrPath != ""
+	if m.ensureMode && (len(args) == 0 || m.csrPath != "" || m.pkcs12 || m.p12File != "" || m.uninstallMode) {
+		return fmt.Errorf("-ensure requires names and separate certificate and key PEM files")
+	}
+	if m.days != 0 && (!signing || m.uninstallMode || m.days < 0 || m.days > maxLeafDays) {
+		return fmt.Errorf("-days requires certificate issuance and must be between 1 and %d", maxLeafDays)
+	}
+	if !signing && !m.installMode && !m.uninstallMode && !m.statusMode && !m.exportMode {
 		flag.Usage()
 		return nil
 	}
@@ -206,12 +251,15 @@ func (m *mkcert) run(args []string) error {
 	if m.CAROOT == "" {
 		return fmt.Errorf("failed to find the default CA location, set CAROOT")
 	}
+	if m.exportMode {
+		return m.exportCA(stdout)
+	}
 	selection, err := parseTrustStores(os.Getenv("TRUST_STORES"))
 	if err != nil {
 		return err
 	}
 	if m.statusMode {
-		return m.status(os.Stdout, selection, m.jsonOutput)
+		return m.status(stdout, selection, m.jsonOutput)
 	}
 
 	if m.uninstallMode {
@@ -226,16 +274,15 @@ func (m *mkcert) run(args []string) error {
 		return nil
 	}
 
-	signing := len(args) > 0 || m.csrPath != ""
-	var csr *x509.Certificate
+	var tpl *x509.Certificate
 	var hosts []string
 	var outputs []string
 	if signing {
 		var err error
 		if m.csrPath != "" {
-			csr, hosts, err = readCSR(m.csrPath)
+			tpl, hosts, err = readCSR(m.csrPath)
 		} else {
-			hosts, err = normalizeHosts(args)
+			tpl, hosts, err = m.leafTemplate(args)
 		}
 		if err != nil {
 			return err
@@ -245,50 +292,32 @@ func (m *mkcert) run(args []string) error {
 			return err
 		}
 	}
+	if m.ensureMode {
+		if len(outputs) != 2 {
+			return fmt.Errorf("-ensure requires separate certificate and key PEM files")
+		}
+		return m.ensureCertificate(tpl, hosts, outputs, selection, stdout)
+	}
 	if _, err := m.loadCA(true, signing); err != nil {
 		return err
 	}
-	if m.installMode {
-		if err := m.reportTrust(selection, installTrust); err != nil {
+	if signing {
+		if err := setLeafValidity(tpl, m.caCert, time.Now(), m.days); err != nil {
 			return err
 		}
-		if !signing {
-			return nil
-		}
-	} else {
-		m.warnIfUntrusted(selection)
 	}
-
-	if csr != nil {
-		return m.issueCert(csr, hosts, outputs)
+	if err := m.prepareTrust(selection); err != nil || !signing {
+		return err
 	}
-	return m.makeCert(hosts, outputs)
+	return m.issueCert(tpl, hosts, outputs)
 }
 
-var hostnameRegexp = regexp.MustCompile(`(?i)^(\*\.)?[0-9a-z_-]([0-9a-z._-]*[0-9a-z_-])?$`)
-
-func normalizeHosts(args []string) ([]string, error) {
-	hosts := append([]string(nil), args...)
-	for i, name := range hosts {
-		if ip := net.ParseIP(name); ip != nil {
-			continue
-		}
-		if email, err := mail.ParseAddress(name); err == nil && email.Address == name {
-			continue
-		}
-		if uriName, err := url.Parse(name); err == nil && uriName.Scheme != "" && uriName.Host != "" {
-			continue
-		}
-		punycode, err := idna.ToASCII(name)
-		if err != nil {
-			return nil, fmt.Errorf("%q is not a valid hostname, IP, URL or email: %w", name, err)
-		}
-		hosts[i] = punycode
-		if !hostnameRegexp.MatchString(punycode) {
-			return nil, fmt.Errorf("%q is not a valid hostname, IP, URL or email", name)
-		}
+func (m *mkcert) prepareTrust(selection trustSelection) error {
+	if m.installMode {
+		return m.reportTrust(selection, installTrust)
 	}
-	return hosts, nil
+	m.warnIfUntrusted(selection)
+	return nil
 }
 
 func getCAROOT() string {

@@ -198,7 +198,17 @@ On macOS, removal clears the matching administrator trust setting.
 
 	-csr CSR
 	    Generate a certificate based on the supplied CSR. Conflicts with
-	    all other flags and arguments except -install and -cert-file.
+	    all other flags and arguments except -install, -cert-file and -days.
+
+	-days N
+	    Limit the leaf lifetime to N days (1–823).
+
+	-ensure [-json]
+	    Reuse a valid pair of separate PEM certificate and key files.
+	    Generate or renew the pair when needed.
+
+	-export-ca [-cert-file FILE]
+	    Write the public CA certificate as PEM to stdout or to FILE.
 ```
 
 CSR issuance accepts DNS, IP, email, and URI subject alternative names and
@@ -214,6 +224,30 @@ outside the supported set is omitted from the issued certificate.
 mkcert -key-file key.pem -cert-file cert.pem example.com *.example.com
 ```
 
+### Short-lived certificates and reuse
+
+The default leaf lifetime is two years and three months. The issuer's
+expiration caps both the default and `-days`, including when signing a CSR.
+
+```sh
+mkcert -days 7 localhost
+mkcert -ensure -json -days 7 -cert-file localhost.pem -key-file localhost-key.pem localhost 127.0.0.1
+```
+
+`-ensure` compares the complete set of requested names, certificate uses,
+key type, and current CA. It verifies that the key and certificate match.
+The pair is renewed in the last 10% of its lifetime, up to 30 days before
+expiration, when the current CA can let the new certificate last longer.
+An existing pair that passes these checks can be reused with just the
+public CA certificate. Creation or renewal requires the CA private key.
+`-ensure` accepts separate PEM outputs. Regular issuance still generates a
+new pair on each run. Concurrent `-ensure` writers coordinate through
+`.mkcert-ensure.lock` in their output directories.
+
+`-ensure -json` writes one object to stdout with `schema_version` (currently
+`1`), `action` (`reused`, `created`, or `renewed`), `cert_file`, `key_file`,
+and `not_after` (RFC 3339). Diagnostic messages go to stderr.
+
 ### S/MIME
 
 mkcert automatically generates an S/MIME certificate if one of the supplied names is an email address.
@@ -224,7 +258,8 @@ mkcert filippo@example.com
 
 ### Mobile devices
 
-For the certificates to be trusted on mobile devices, you will have to install the root CA. It's the `rootCA.pem` file in the folder printed by `mkcert -CAROOT`.
+To trust the certificates on a mobile test device, export the public CA with
+`mkcert -export-ca -cert-file rootCA.pem` and transfer that file to the device.
 
 On iOS, you can either use AirDrop, email the CA to yourself, or serve it from an HTTP server. After opening it, you need to [install the profile in Settings > Profile Downloaded](https://github.com/FiloSottile/mkcert/issues/233#issuecomment-690110809) and then [enable full trust in it](https://support.apple.com/en-nz/HT204477).
 
@@ -250,12 +285,16 @@ matching certificate and private key from backup or explicitly choose a new
 
 ### Installing the CA on other systems
 
-Installing in the trust store does not require the CA key, so you can export the CA certificate and use mkcert to install it in other machines.
+Export the public CA with `mkcert -export-ca -cert-file rootCA.pem`. With
+no output file specified, `mkcert -export-ca` writes the PEM to stdout. You
+can check the CA's SHA-256 fingerprint with `mkcert -status -json`.
 
-* Look for the `rootCA.pem` file in `mkcert -CAROOT`
-* copy it to a different machine
-* set `$CAROOT` to its directory
-* run `mkcert -install`
+- **Another machine or a Windows browser accessing a WSL server:** transfer
+  `rootCA.pem` to the machine running the browser, set `CAROOT` there to the
+  directory containing the file, and run `mkcert -install` there.
+- **A client running in a container:** mount the file into the container
+  and use it with the client's CA setting, such as
+  `curl --cacert /certs/rootCA.pem https://dev.example.test`.
 
 Remember that mkcert is meant for development purposes, not production, so it should not be used on end users' machines, and that you should *not* export or share `rootCA-key.pem`.
 
@@ -264,7 +303,7 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
 To verify the release build locally, run
-`bash scripts/build-release.sh v1.5.0 /tmp/mkcert-release` on Linux using
+`bash scripts/build-release.sh v1.7.0 /tmp/mkcert-release` on Linux using
 Go 1.27.4 and a fresh output directory. The script checks the native binary's
 version and the SHA-256 manifest for all seven binaries.
 

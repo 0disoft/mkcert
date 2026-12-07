@@ -29,12 +29,10 @@ func readCSR(path string) (*x509.Certificate, []string, error) {
 		Subject: csr.Subject, PublicKey: csr.PublicKey,
 		DNSNames: csr.DNSNames, IPAddresses: csr.IPAddresses,
 		EmailAddresses: csr.EmailAddresses, URIs: csr.URIs,
-		KeyUsage:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	if len(csr.EmailAddresses) > 0 {
-		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageEmailProtection)
-	}
+	// Preserve the historical TLS-server default for CSRs, including
+	// requests with email SANs only. Explicit permitted usages override it.
+	applyLeafUsageDefaults(tpl, false, true)
 	hasSAN, err := applyCSRExtensions(tpl, csr)
 	if err != nil {
 		return nil, nil, err

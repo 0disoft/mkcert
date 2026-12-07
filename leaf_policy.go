@@ -1,0 +1,93 @@
+package main
+
+import (
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"fmt"
+	"net"
+	"net/mail"
+	"net/url"
+	"regexp"
+	"time"
+
+	"golang.org/x/net/idna"
+)
+
+// Two years and three calendar months span at most 823 days.
+const maxLeafDays = 823
+const certificateDay = 24 * time.Hour
+
+var hostnameRegexp = regexp.MustCompile(`(?i)^(\*\.)?[0-9a-z_-]([0-9a-z._-]*[0-9a-z_-])?$`)
+
+func (m *mkcert) leafTemplate(args []string) (*x509.Certificate, []string, error) {
+	tpl := &x509.Certificate{
+		Subject: pkix.Name{
+			Organization:       []string{"mkcert development certificate"},
+			OrganizationalUnit: []string{userAndHostname},
+		},
+	}
+	hosts := make([]string, 0, len(args))
+	for _, name := range args {
+		if ip := net.ParseIP(name); ip != nil {
+			tpl.IPAddresses = append(tpl.IPAddresses, ip)
+		} else if email, err := mail.ParseAddress(name); err == nil && email.Address == name {
+			tpl.EmailAddresses = append(tpl.EmailAddresses, name)
+		} else if uri, err := url.Parse(name); err == nil && uri.Scheme != "" && uri.Host != "" {
+			tpl.URIs = append(tpl.URIs, uri)
+		} else {
+			dnsName, err := idna.ToASCII(name)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%q is not a valid hostname, IP, URL or email: %w", name, err)
+			}
+			if !hostnameRegexp.MatchString(dnsName) {
+				return nil, nil, fmt.Errorf("%q is not a valid hostname, IP, URL or email", name)
+			}
+			tpl.DNSNames = append(tpl.DNSNames, dnsName)
+			name = dnsName
+		}
+		hosts = append(hosts, name)
+	}
+	applyLeafUsageDefaults(tpl, m.client, false)
+
+	// IIS shows the deprecated Common Name for PKCS #12 certificates.
+	if m.pkcs12 {
+		tpl.Subject.CommonName = hosts[0]
+	}
+	return tpl, hosts, nil
+}
+
+func applyLeafUsageDefaults(tpl *x509.Certificate, client, defaultServer bool) {
+	tpl.KeyUsage = x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature
+	if client {
+		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageClientAuth)
+	}
+	if defaultServer || len(tpl.IPAddresses)+len(tpl.DNSNames)+len(tpl.URIs) > 0 {
+		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
+	}
+	if len(tpl.EmailAddresses) > 0 {
+		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageEmailProtection)
+	}
+}
+
+func leafExpiry(start, caExpiry time.Time, days int) time.Time {
+	expiry := start.AddDate(2, 3, 0)
+	if days > 0 {
+		if requested := start.Add(time.Duration(days) * certificateDay); requested.Before(expiry) {
+			expiry = requested
+		}
+	}
+	if caExpiry.Before(expiry) {
+		expiry = caExpiry
+	}
+	return expiry
+}
+
+func setLeafValidity(tpl, ca *x509.Certificate, now time.Time, days int) error {
+	now = now.Truncate(time.Second)
+	if now.Before(ca.NotBefore) || !now.Before(ca.NotAfter) {
+		return fmt.Errorf("the local CA is not valid at %s (valid from %s to %s)", now.Format(time.RFC3339),
+			ca.NotBefore.Format(time.RFC3339), ca.NotAfter.Format(time.RFC3339))
+	}
+	tpl.NotBefore, tpl.NotAfter = now.UTC(), leafExpiry(now, ca.NotAfter, days).UTC()
+	return nil
+}
