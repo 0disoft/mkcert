@@ -280,7 +280,7 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 
 	var tpl *x509.Certificate
 	var hosts []string
-	var outputs []string
+	var out certificateOutput
 	if signing {
 		var err error
 		if m.csrPath != "" {
@@ -291,16 +291,16 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		outputs, err = m.outputFiles(hosts)
+		out, err = m.planCertificateOutput(hosts)
 		if err != nil {
 			return err
 		}
 	}
 	if m.ensureMode {
-		if len(outputs) != 2 {
+		if out.format != formatPEMPair {
 			return fmt.Errorf("-ensure requires separate certificate and key PEM files")
 		}
-		return m.ensureCertificate(tpl, hosts, outputs, selection, stdout)
+		return m.ensureCertificate(tpl, hosts, out, selection, stdout)
 	}
 	if _, err := m.loadCA(true, signing); err != nil {
 		return err
@@ -313,7 +313,7 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 	if err := m.prepareTrust(selection); err != nil || !signing {
 		return err
 	}
-	return m.issueCert(tpl, hosts, outputs)
+	return m.issueCert(tpl, hosts, out)
 }
 
 func (m *mkcert) prepareTrust(selection trustSelection) error {

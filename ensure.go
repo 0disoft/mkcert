@@ -34,8 +34,8 @@ type ensureReport struct {
 	NotAfter      time.Time `json:"not_after"`
 }
 
-func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts, outputs []string, selection trustSelection, stdout io.Writer) error {
-	paths, err := m.validateOutputPaths(outputs)
+func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts []string, out certificateOutput, selection trustSelection, stdout io.Writer) error {
+	paths, err := m.validateOutputPaths(out.paths())
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts, outputs []strin
 		}
 	}
 
-	report := ensureReport{SchemaVersion: 1, CertFile: outputs[0], KeyFile: outputs[1], NotAfter: tpl.NotAfter}
+	report := ensureReport{SchemaVersion: 1, CertFile: out.file, KeyFile: out.keyFile, NotAfter: tpl.NotAfter}
 	if existing != nil {
 		if m.installMode {
 			if err := m.reportTrust(selection, installTrust); err != nil {
@@ -71,7 +71,8 @@ func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts, outputs []strin
 		if err := m.prepareTrust(selection); err != nil {
 			return err
 		}
-		if err := m.issueCert(tpl, hosts, paths); err != nil {
+		out.file, out.keyFile = paths[0], paths[1]
+		if err := m.issueCert(tpl, hosts, out); err != nil {
 			return err
 		}
 		report.Action = "created"

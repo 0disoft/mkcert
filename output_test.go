@@ -82,7 +82,8 @@ func TestSingleOutputUsesTheValidatedDirectory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.cfg.CAROOT = caDir
-			paths, err := tc.cfg.outputFiles([]string{"localhost"})
+			out, err := tc.cfg.planCertificateOutput([]string{"localhost"})
+			paths := out.paths()
 			want := filepath.Join(resolved, tc.want)
 			if err != nil || len(paths) != 1 || !samePath(paths[0], want) {
 				t.Fatalf("output paths = %v, error = %v; want %q", paths, err, want)

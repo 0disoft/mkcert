@@ -25,7 +25,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -48,7 +47,7 @@ func init() {
 	}
 }
 
-func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error {
+func (m *mkcert) issueCert(tpl *x509.Certificate, hosts []string, out certificateOutput) error {
 	var privateKey crypto.Signer
 	if tpl.PublicKey == nil {
 		key, err := m.generateKey(false)
@@ -68,12 +67,12 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 		return fmt.Errorf("generate certificate: %w", err)
 	}
 
-	files, err := certificateFiles(outputs, cert, m.caCert, privateKey, m.pkcs12)
+	files, err := certificateFiles(out, cert, m.caCert, privateKey)
 	if err != nil {
 		return err
 	}
-	if len(files) == 2 && !m.ensureMode {
-		paths, err := m.validateOutputPaths(outputs)
+	if out.format == formatPEMPair && !m.ensureMode {
+		paths, err := m.validateOutputPaths(out.paths())
 		if err != nil {
 			return err
 		}
@@ -81,7 +80,7 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 			files[i].path = paths[i]
 		}
 	}
-	if len(files) == 2 {
+	if out.format == formatPEMPair {
 		err = writePEMPair(files, !m.ensureMode)
 	} else {
 		err = writeFiles(files)
@@ -90,23 +89,23 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 		return err
 	}
 	m.printHosts(hosts)
-	switch {
-	case m.pkcs12:
-		log.Printf("\nThe PKCS#12 bundle is at %q ✅\n", outputs[0])
+	switch out.format {
+	case formatPKCS12:
+		log.Printf("\nThe PKCS#12 bundle is at %q ✅\n", out.file)
 		log.Print("The legacy PKCS#12 encryption password is the often hardcoded default \"changeit\" ℹ️\n")
-	case privateKey == nil:
-		log.Printf("\nThe certificate is at %q ✅\n\n", outputs[0])
-	case len(outputs) == 1:
-		log.Printf("\nThe certificate and key are at %q ✅\n\n", outputs[0])
-	default:
-		log.Printf("\nThe certificate is at %q and the key at %q ✅\n\n", outputs[0], outputs[1])
+	case formatCertificatePEM:
+		log.Printf("\nThe certificate is at %q ✅\n\n", out.file)
+	case formatCombinedPEM:
+		log.Printf("\nThe certificate and key are at %q ✅\n\n", out.file)
+	case formatPEMPair:
+		log.Printf("\nThe certificate is at %q and the key at %q ✅\n\n", out.file, out.keyFile)
 	}
 	log.Printf("It will expire on %s 🗓\n\n", tpl.NotAfter.Format("2 January 2006"))
 	return nil
 }
 
-func certificateFiles(paths []string, cert []byte, ca *x509.Certificate, key crypto.Signer, p12 bool) ([]outputFile, error) {
-	if p12 {
+func certificateFiles(out certificateOutput, cert []byte, ca *x509.Certificate, key crypto.Signer) ([]outputFile, error) {
+	if out.format == formatPKCS12 {
 		leaf, err := x509.ParseCertificate(cert)
 		if err != nil {
 			return nil, fmt.Errorf("parse generated certificate: %w", err)
@@ -115,21 +114,21 @@ func certificateFiles(paths []string, cert []byte, ca *x509.Certificate, key cry
 		if err != nil {
 			return nil, fmt.Errorf("generate PKCS#12: %w", err)
 		}
-		return []outputFile{{paths[0], bundle, 0600}}, nil
+		return []outputFile{{out.file, bundle, 0600}}, nil
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
-	if key == nil {
-		return []outputFile{{paths[0], certPEM, 0644}}, nil
+	if out.format == formatCertificatePEM {
+		return []outputFile{{out.file, certPEM, 0644}}, nil
 	}
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return nil, fmt.Errorf("encode certificate key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	if len(paths) == 1 {
-		return []outputFile{{paths[0], append(certPEM, keyPEM...), 0600}}, nil
+	if out.format == formatCombinedPEM {
+		return []outputFile{{out.file, append(certPEM, keyPEM...), 0600}}, nil
 	}
-	return []outputFile{{paths[0], certPEM, 0644}, {paths[1], keyPEM, 0600}}, nil
+	return []outputFile{{out.file, certPEM, 0644}, {out.keyFile, keyPEM, 0600}}, nil
 }
 
 func (m *mkcert) printHosts(hosts []string) {
@@ -158,31 +157,6 @@ func (m *mkcert) generateKey(rootCA bool) (crypto.Signer, error) {
 		return rsa.GenerateKey(rand.Reader, 3072)
 	}
 	return rsa.GenerateKey(rand.Reader, 2048)
-}
-
-func (m *mkcert) fileNames(hosts []string) (certFile, keyFile, p12File string) {
-	defaultName := safeFileName.Replace(hosts[0])
-	if len(hosts) > 1 {
-		defaultName += "+" + strconv.Itoa(len(hosts)-1)
-	}
-	if m.client {
-		defaultName += "-client"
-	}
-
-	certFile = "./" + defaultName + ".pem"
-	if m.certFile != "" {
-		certFile = m.certFile
-	}
-	keyFile = "./" + defaultName + "-key.pem"
-	if m.keyFile != "" {
-		keyFile = m.keyFile
-	}
-	p12File = "./" + defaultName + ".p12"
-	if m.p12File != "" {
-		p12File = m.p12File
-	}
-
-	return
 }
 
 func randomSerialNumber() (*big.Int, error) {

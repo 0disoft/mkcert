@@ -1,11 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -14,41 +16,73 @@ var safeFileName = strings.NewReplacer(
 	"\"", "_", "<", "_", ">", "_", "|", "_",
 )
 
-func (m *mkcert) outputFiles(hosts []string) ([]string, error) {
-	cert, key, p12 := m.fileNames(hosts)
-	paths := []string{cert, key}
-	switch {
-	case m.csrPath != "":
-		paths = []string{cert}
-	case m.pkcs12:
-		paths = []string{p12}
+type certificateFormat uint8
+
+const (
+	formatPEMPair certificateFormat = iota + 1
+	formatCombinedPEM
+	formatCertificatePEM
+	formatPKCS12
+)
+
+type certificateOutput struct {
+	format  certificateFormat
+	file    string
+	keyFile string
+}
+
+func (out certificateOutput) paths() []string {
+	if out.format == formatPEMPair {
+		return []string{out.file, out.keyFile}
+	}
+	return []string{out.file}
+}
+
+func (m *mkcert) planCertificateOutput(hosts []string) (certificateOutput, error) {
+	defaultName := "./" + safeFileName.Replace(hosts[0])
+	if len(hosts) > 1 {
+		defaultName += "+" + strconv.Itoa(len(hosts)-1)
+	}
+	if m.client {
+		defaultName += "-client"
 	}
 
-	canonical, err := m.validateOutputPaths(paths)
+	certFile := cmp.Or(m.certFile, defaultName+".pem")
+	var out certificateOutput
+	switch {
+	case m.csrPath != "":
+		out = certificateOutput{format: formatCertificatePEM, file: certFile}
+	case m.pkcs12:
+		out = certificateOutput{format: formatPKCS12, file: cmp.Or(m.p12File, defaultName+".p12")}
+	default:
+		out = certificateOutput{format: formatPEMPair, file: certFile, keyFile: cmp.Or(m.keyFile, defaultName+"-key.pem")}
+	}
+
+	canonical, err := m.validateOutputPaths(out.paths())
 	if err != nil {
-		return nil, err
+		return certificateOutput{}, err
 	}
-	if len(canonical) == 2 && samePath(canonical[0], canonical[1]) {
+	if out.format == formatPEMPair && samePath(canonical[0], canonical[1]) {
 		if runtime.GOOS != "windows" && canonical[0] != canonical[1] {
-			return nil, fmt.Errorf("use exactly the same certificate and key path for combined PEM output")
+			return certificateOutput{}, fmt.Errorf("use exactly the same certificate and key path for combined PEM output")
 		}
-		return canonical[:1], nil
+		return certificateOutput{format: formatCombinedPEM, file: canonical[0]}, nil
 	}
-	if m.csrPath != "" {
+	if out.format == formatCertificatePEM {
 		request, err := resolvedPath(m.csrPath)
 		if err != nil {
-			return nil, fmt.Errorf("resolve CSR path: %w", err)
+			return certificateOutput{}, fmt.Errorf("resolve CSR path: %w", err)
 		}
 		if samePath(canonical[0], request) {
-			return nil, fmt.Errorf("output %q would replace the CSR", paths[0])
+			return certificateOutput{}, fmt.Errorf("output %q would replace the CSR", out.file)
 		}
 	}
 	// Single-file publication uses these paths directly. Pair publication
 	// revalidates and locks both destinations before writing.
-	if len(canonical) == 1 {
-		return canonical, nil
+	if out.format != formatPEMPair {
+		out.file = canonical[0]
 	}
-	return paths, nil
+	return out, nil
 }
 
 func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
