@@ -5,6 +5,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -15,7 +17,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/pem"
-	"io/ioutil"
+	"errors"
+	"fmt"
 	"log"
 	"math/big"
 	"net"
@@ -29,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofrs/flock"
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
 
@@ -47,29 +51,12 @@ func init() {
 	}
 }
 
-func (m *mkcert) makeCert(hosts []string) {
-	if m.caKey == nil {
-		log.Fatalln("ERROR: can't create new certificates because the CA key (rootCA-key.pem) is missing")
-	}
-
-	priv, err := m.generateKey(false)
-	fatalIfErr(err, "failed to generate certificate key")
-	pub := priv.(crypto.Signer).Public()
-
-	// Certificates last for 2 years and 3 months, which is always less than
-	// 825 days, the limit that macOS/iOS apply to all certificates,
-	// including custom roots. See https://support.apple.com/en-us/HT210176.
-	expiration := time.Now().AddDate(2, 3, 0)
-
+func (m *mkcert) makeCert(hosts, outputs []string) error {
 	tpl := &x509.Certificate{
-		SerialNumber: randomSerialNumber(),
 		Subject: pkix.Name{
 			Organization:       []string{"mkcert development certificate"},
 			OrganizationalUnit: []string{userAndHostname},
 		},
-
-		NotBefore: time.Now(), NotAfter: expiration,
-
 		KeyUsage: x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 	}
 
@@ -101,48 +88,76 @@ func (m *mkcert) makeCert(hosts []string) {
 		tpl.Subject.CommonName = hosts[0]
 	}
 
-	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, pub, m.caKey)
-	fatalIfErr(err, "failed to generate certificate")
+	return m.issueCert(tpl, hosts, outputs)
+}
 
-	certFile, keyFile, p12File := m.fileNames(hosts)
-
-	if !m.pkcs12 {
-		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
-		privDER, err := x509.MarshalPKCS8PrivateKey(priv)
-		fatalIfErr(err, "failed to encode certificate key")
-		privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
-
-		if certFile == keyFile {
-			err = ioutil.WriteFile(keyFile, append(certPEM, privPEM...), 0600)
-			fatalIfErr(err, "failed to save certificate and key")
-		} else {
-			err = ioutil.WriteFile(certFile, certPEM, 0644)
-			fatalIfErr(err, "failed to save certificate")
-			err = ioutil.WriteFile(keyFile, privPEM, 0600)
-			fatalIfErr(err, "failed to save certificate key")
+func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error {
+	var privateKey crypto.Signer
+	if tpl.PublicKey == nil {
+		key, err := m.generateKey(false)
+		if err != nil {
+			return fmt.Errorf("generate certificate key: %w", err)
 		}
-	} else {
-		domainCert, _ := x509.ParseCertificate(cert)
-		pfxData, err := pkcs12.Encode(rand.Reader, priv, domainCert, []*x509.Certificate{m.caCert}, "changeit")
-		fatalIfErr(err, "failed to generate PKCS#12")
-		err = ioutil.WriteFile(p12File, pfxData, 0644)
-		fatalIfErr(err, "failed to save PKCS#12")
+		privateKey = key
+		tpl.PublicKey = key.Public()
+	}
+	now := time.Now()
+	tpl.SerialNumber = randomSerialNumber()
+	// Preserve mkcert's existing validity period for locally issued leaf certificates.
+	tpl.NotBefore, tpl.NotAfter = now, now.AddDate(2, 3, 0)
+	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, tpl.PublicKey, m.caKey)
+	if err != nil {
+		return fmt.Errorf("generate certificate: %w", err)
 	}
 
+	files, err := certificateFiles(outputs, cert, m.caCert, privateKey, m.pkcs12)
+	if err != nil {
+		return err
+	}
+	if err := writeFiles(files); err != nil {
+		return err
+	}
 	m.printHosts(hosts)
-
-	if !m.pkcs12 {
-		if certFile == keyFile {
-			log.Printf("\nThe certificate and key are at \"%s\" ✅\n\n", certFile)
-		} else {
-			log.Printf("\nThe certificate is at \"%s\" and the key at \"%s\" ✅\n\n", certFile, keyFile)
-		}
-	} else {
-		log.Printf("\nThe PKCS#12 bundle is at \"%s\" ✅\n", p12File)
-		log.Printf("\nThe legacy PKCS#12 encryption password is the often hardcoded default \"changeit\" ℹ️\n\n")
+	switch {
+	case m.pkcs12:
+		log.Printf("\nThe PKCS#12 bundle is at %q ✅\n", outputs[0])
+		log.Print("The legacy PKCS#12 encryption password is the often hardcoded default \"changeit\" ℹ️\n")
+	case privateKey == nil:
+		log.Printf("\nThe certificate is at %q ✅\n\n", outputs[0])
+	case len(outputs) == 1:
+		log.Printf("\nThe certificate and key are at %q ✅\n\n", outputs[0])
+	default:
+		log.Printf("\nThe certificate is at %q and the key at %q ✅\n\n", outputs[0], outputs[1])
 	}
+	log.Printf("It will expire on %s 🗓\n\n", tpl.NotAfter.Format("2 January 2006"))
+	return nil
+}
 
-	log.Printf("It will expire on %s 🗓\n\n", expiration.Format("2 January 2006"))
+func certificateFiles(paths []string, cert []byte, ca *x509.Certificate, key crypto.Signer, p12 bool) ([]outputFile, error) {
+	if p12 {
+		leaf, err := x509.ParseCertificate(cert)
+		if err != nil {
+			return nil, fmt.Errorf("parse generated certificate: %w", err)
+		}
+		bundle, err := pkcs12.LegacyRC2.Encode(key, leaf, []*x509.Certificate{ca}, "changeit")
+		if err != nil {
+			return nil, fmt.Errorf("generate PKCS#12: %w", err)
+		}
+		return []outputFile{{paths[0], bundle, 0600}}, nil
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
+	if key == nil {
+		return []outputFile{{paths[0], certPEM, 0644}}, nil
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("encode certificate key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	if len(paths) == 1 {
+		return []outputFile{{paths[0], append(certPEM, keyPEM...), 0600}}, nil
+	}
+	return []outputFile{{paths[0], certPEM, 0644}, {paths[1], keyPEM, 0600}}, nil
 }
 
 func (m *mkcert) printHosts(hosts []string) {
@@ -163,7 +178,7 @@ func (m *mkcert) printHosts(hosts []string) {
 	}
 }
 
-func (m *mkcert) generateKey(rootCA bool) (crypto.PrivateKey, error) {
+func (m *mkcert) generateKey(rootCA bool) (crypto.Signer, error) {
 	if m.ecdsa {
 		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	}
@@ -174,8 +189,7 @@ func (m *mkcert) generateKey(rootCA bool) (crypto.PrivateKey, error) {
 }
 
 func (m *mkcert) fileNames(hosts []string) (certFile, keyFile, p12File string) {
-	defaultName := strings.Replace(hosts[0], ":", "_", -1)
-	defaultName = strings.Replace(defaultName, "*", "_wildcard", -1)
+	defaultName := safeFileName.Replace(hosts[0])
 	if len(hosts) > 1 {
 		defaultName += "+" + strconv.Itoa(len(hosts)-1)
 	}
@@ -206,121 +220,121 @@ func randomSerialNumber() *big.Int {
 	return serialNumber
 }
 
-func (m *mkcert) makeCertFromCSR() {
-	if m.caKey == nil {
-		log.Fatalln("ERROR: can't create new certificates because the CA key (rootCA-key.pem) is missing")
+// loadCA loads a public CA for trust operations and also loads its matching key for issuance.
+func (m *mkcert) loadCA(create, signing bool) (bool, error) {
+	certPath := filepath.Join(m.CAROOT, rootName)
+	certPEM, err := os.ReadFile(certPath)
+	if errors.Is(err, os.ErrNotExist) && create {
+		certPEM, err = m.initializeCA()
 	}
-
-	csrPEMBytes, err := ioutil.ReadFile(m.csrPath)
-	fatalIfErr(err, "failed to read the CSR")
-	csrPEM, _ := pem.Decode(csrPEMBytes)
-	if csrPEM == nil {
-		log.Fatalln("ERROR: failed to read the CSR: unexpected content")
+	if errors.Is(err, os.ErrNotExist) && !create {
+		return false, nil
 	}
-	if csrPEM.Type != "CERTIFICATE REQUEST" &&
-		csrPEM.Type != "NEW CERTIFICATE REQUEST" {
-		log.Fatalln("ERROR: failed to read the CSR: expected CERTIFICATE REQUEST, got " + csrPEM.Type)
+	if err != nil {
+		return false, fmt.Errorf("read the CA certificate: %w", err)
 	}
-	csr, err := x509.ParseCertificateRequest(csrPEM.Bytes)
-	fatalIfErr(err, "failed to parse the CSR")
-	fatalIfErr(csr.CheckSignature(), "invalid CSR signature")
-
-	expiration := time.Now().AddDate(2, 3, 0)
-	tpl := &x509.Certificate{
-		SerialNumber:    randomSerialNumber(),
-		Subject:         csr.Subject,
-		ExtraExtensions: csr.Extensions, // includes requested SANs, KUs and EKUs
-
-		NotBefore: time.Now(), NotAfter: expiration,
-
-		// If the CSR does not request a SAN extension, fix it up for them as
-		// the Common Name field does not work in modern browsers. Otherwise,
-		// this will get overridden.
-		DNSNames: []string{csr.Subject.CommonName},
-
-		// Likewise, if the CSR does not set KUs and EKUs, fix it up as Apple
-		// platforms require serverAuth for TLS.
-		KeyUsage:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	certBlock, _ := pem.Decode(certPEM)
+	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
+		return false, fmt.Errorf("read the CA certificate: unexpected content")
 	}
-
-	if m.client {
-		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageClientAuth)
+	m.caCert, err = x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return false, fmt.Errorf("parse the CA certificate: %w", err)
 	}
-	if len(csr.EmailAddresses) > 0 {
-		tpl.ExtKeyUsage = append(tpl.ExtKeyUsage, x509.ExtKeyUsageEmailProtection)
+	if !m.caCert.BasicConstraintsValid || !m.caCert.IsCA {
+		return false, fmt.Errorf("%s is not a CA certificate", certPath)
 	}
-
-	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, csr.PublicKey, m.caKey)
-	fatalIfErr(err, "failed to generate certificate")
-	c, err := x509.ParseCertificate(cert)
-	fatalIfErr(err, "failed to parse generated certificate")
-
-	var hosts []string
-	hosts = append(hosts, c.DNSNames...)
-	hosts = append(hosts, c.EmailAddresses...)
-	for _, ip := range c.IPAddresses {
-		hosts = append(hosts, ip.String())
+	if !signing {
+		return true, nil
 	}
-	for _, uri := range c.URIs {
-		hosts = append(hosts, uri.String())
+	keyPEM, err := os.ReadFile(filepath.Join(m.CAROOT, rootKeyName))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
 	}
-	certFile, _, _ := m.fileNames(hosts)
-
-	err = ioutil.WriteFile(certFile, pem.EncodeToMemory(
-		&pem.Block{Type: "CERTIFICATE", Bytes: cert}), 0644)
-	fatalIfErr(err, "failed to save certificate")
-
-	m.printHosts(hosts)
-
-	log.Printf("\nThe certificate is at \"%s\" ✅\n\n", certFile)
-
-	log.Printf("It will expire on %s 🗓\n\n", expiration.Format("2 January 2006"))
+	if err != nil {
+		return false, fmt.Errorf("read the CA key: %w", err)
+	}
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil || keyBlock.Type != "PRIVATE KEY" {
+		return false, fmt.Errorf("read the CA key: unexpected content")
+	}
+	privateKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return false, fmt.Errorf("parse the CA key: %w", err)
+	}
+	key, ok := privateKey.(crypto.Signer)
+	if !ok {
+		return false, fmt.Errorf("the CA private key cannot sign certificates")
+	}
+	certPublicKey, err := x509.MarshalPKIXPublicKey(m.caCert.PublicKey)
+	if err != nil {
+		return false, fmt.Errorf("encode the CA certificate's public key: %w", err)
+	}
+	keyPublicKey, err := x509.MarshalPKIXPublicKey(key.Public())
+	if err != nil {
+		return false, fmt.Errorf("encode the CA key's public key: %w", err)
+	}
+	if !bytes.Equal(certPublicKey, keyPublicKey) {
+		return false, fmt.Errorf("%s and %s do not match; restore the original pair or use a different CAROOT", rootName, rootKeyName)
+	}
+	m.caKey = key
+	return true, nil
 }
 
-// loadCA will load or create the CA at CAROOT.
-func (m *mkcert) loadCA() {
-	if !pathExists(filepath.Join(m.CAROOT, rootName)) {
-		m.newCA()
+func (m *mkcert) initializeCA() ([]byte, error) {
+	if err := os.MkdirAll(m.CAROOT, 0700); err != nil {
+		return nil, fmt.Errorf("create CAROOT: %w", err)
 	}
+	// Keep the lock file between runs so all processes lock the same file.
+	lock := flock.New(filepath.Join(m.CAROOT, caLockName), flock.SetPermissions(0600))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	locked, err := lock.TryLockContext(ctx, 50*time.Millisecond)
+	if err != nil {
+		return nil, fmt.Errorf("lock CAROOT: %w", err)
+	}
+	if !locked {
+		return nil, fmt.Errorf("lock CAROOT: another process is initializing the CA")
+	}
+	defer lock.Unlock()
 
-	certPEMBlock, err := ioutil.ReadFile(filepath.Join(m.CAROOT, rootName))
-	fatalIfErr(err, "failed to read the CA certificate")
-	certDERBlock, _ := pem.Decode(certPEMBlock)
-	if certDERBlock == nil || certDERBlock.Type != "CERTIFICATE" {
-		log.Fatalln("ERROR: failed to read the CA certificate: unexpected content")
+	certPath := filepath.Join(m.CAROOT, rootName)
+	existing, err := os.ReadFile(certPath)
+	if !errors.Is(err, os.ErrNotExist) {
+		return existing, err
 	}
-	m.caCert, err = x509.ParseCertificate(certDERBlock.Bytes)
-	fatalIfErr(err, "failed to parse the CA certificate")
-
-	if !pathExists(filepath.Join(m.CAROOT, rootKeyName)) {
-		return // keyless mode, where only -install works
+	for _, name := range []string{rootName, rootKeyName} {
+		_, err := os.Lstat(filepath.Join(m.CAROOT, name))
+		switch {
+		case err == nil:
+			return nil, fmt.Errorf("incomplete CA in CAROOT: %s already exists; restore the original pair or use a different CAROOT", name)
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, err
+		}
 	}
-
-	keyPEMBlock, err := ioutil.ReadFile(filepath.Join(m.CAROOT, rootKeyName))
-	fatalIfErr(err, "failed to read the CA key")
-	keyDERBlock, _ := pem.Decode(keyPEMBlock)
-	if keyDERBlock == nil || keyDERBlock.Type != "PRIVATE KEY" {
-		log.Fatalln("ERROR: failed to read the CA key: unexpected content")
-	}
-	m.caKey, err = x509.ParsePKCS8PrivateKey(keyDERBlock.Bytes)
-	fatalIfErr(err, "failed to parse the CA key")
+	return m.newCA()
 }
 
-func (m *mkcert) newCA() {
+func (m *mkcert) newCA() ([]byte, error) {
 	priv, err := m.generateKey(true)
-	fatalIfErr(err, "failed to generate the CA key")
-	pub := priv.(crypto.Signer).Public()
+	if err != nil {
+		return nil, fmt.Errorf("generate the CA key: %w", err)
+	}
+	pub := priv.Public()
 
 	spkiASN1, err := x509.MarshalPKIXPublicKey(pub)
-	fatalIfErr(err, "failed to encode public key")
+	if err != nil {
+		return nil, fmt.Errorf("encode the CA public key: %w", err)
+	}
 
 	var spki struct {
 		Algorithm        pkix.AlgorithmIdentifier
 		SubjectPublicKey asn1.BitString
 	}
 	_, err = asn1.Unmarshal(spkiASN1, &spki)
-	fatalIfErr(err, "failed to decode public key")
+	if err != nil {
+		return nil, fmt.Errorf("decode the CA public key: %w", err)
+	}
 
 	skid := sha1.Sum(spki.SubjectPublicKey.Bytes)
 
@@ -348,19 +362,24 @@ func (m *mkcert) newCA() {
 	}
 
 	cert, err := x509.CreateCertificate(rand.Reader, tpl, tpl, pub, priv)
-	fatalIfErr(err, "failed to generate CA certificate")
-
-	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	fatalIfErr(err, "failed to encode CA key")
-	err = ioutil.WriteFile(filepath.Join(m.CAROOT, rootKeyName), pem.EncodeToMemory(
-		&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}), 0400)
-	fatalIfErr(err, "failed to save CA key")
-
-	err = ioutil.WriteFile(filepath.Join(m.CAROOT, rootName), pem.EncodeToMemory(
-		&pem.Block{Type: "CERTIFICATE", Bytes: cert}), 0644)
-	fatalIfErr(err, "failed to save CA certificate")
-
+	if err != nil {
+		return nil, fmt.Errorf("generate CA certificate: %w", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("encode CA key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
+	// Publish the key first so a published certificate always has its key.
+	if err := writeFiles([]outputFile{
+		{filepath.Join(m.CAROOT, rootKeyName), keyPEM, 0600},
+		{filepath.Join(m.CAROOT, rootName), certPEM, 0644},
+	}); err != nil {
+		return nil, fmt.Errorf("save CA: %w", err)
+	}
 	log.Printf("Created a new local CA 💥\n")
+	return certPEM, nil
 }
 
 func (m *mkcert) caUniqueName() string {

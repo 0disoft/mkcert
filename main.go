@@ -136,21 +136,26 @@ func main() {
 	if *installFlag && *uninstallFlag {
 		log.Fatalln("ERROR: you can't set -install and -uninstall at the same time")
 	}
-	if *csrFlag != "" && (*pkcs12Flag || *ecdsaFlag || *clientFlag) {
+	if *csrFlag != "" && (*pkcs12Flag || *ecdsaFlag || *clientFlag || *keyFileFlag != "" || *p12FileFlag != "" || *uninstallFlag) {
 		log.Fatalln("ERROR: can only combine -csr with -install and -cert-file")
 	}
 	if *csrFlag != "" && flag.NArg() != 0 {
 		log.Fatalln("ERROR: can't specify extra arguments when using -csr")
 	}
-	(&mkcert{
+	err := (&mkcert{
 		installMode: *installFlag, uninstallMode: *uninstallFlag, csrPath: *csrFlag,
 		pkcs12: *pkcs12Flag, ecdsa: *ecdsaFlag, client: *clientFlag,
 		certFile: *certFileFlag, keyFile: *keyFileFlag, p12File: *p12FileFlag,
-	}).Run(flag.Args())
+	}).run(flag.Args())
+	if err != nil {
+		log.Printf("ERROR: %s", err)
+		os.Exit(1)
+	}
 }
 
 const rootName = "rootCA.pem"
 const rootKeyName = "rootCA-key.pem"
+const caLockName = ".mkcert-ca.lock"
 
 type mkcert struct {
 	installMode, uninstallMode bool
@@ -160,30 +165,57 @@ type mkcert struct {
 
 	CAROOT string
 	caCert *x509.Certificate
-	caKey  crypto.PrivateKey
-
-	// The system cert pool is only loaded once. After installing the root, checks
-	// will keep failing until the next execution. TODO: maybe execve?
-	// https://github.com/golang/go/issues/24540 (thanks, myself)
-	ignoreCheckFailure bool
+	caKey  crypto.Signer
 }
 
-func (m *mkcert) Run(args []string) {
+func (m *mkcert) run(args []string) error {
+	if len(args) == 0 && m.csrPath == "" && !m.installMode && !m.uninstallMode {
+		flag.Usage()
+		return nil
+	}
 	m.CAROOT = getCAROOT()
 	if m.CAROOT == "" {
-		log.Fatalln("ERROR: failed to find the default CA location, set one as the CAROOT env var")
+		return fmt.Errorf("failed to find the default CA location, set CAROOT")
 	}
-	fatalIfErr(os.MkdirAll(m.CAROOT, 0755), "failed to create the CAROOT")
-	m.loadCA()
 
+	if m.uninstallMode {
+		found, err := m.loadCA(false, false)
+		if err != nil {
+			return err
+		}
+		if found {
+			m.uninstall()
+		}
+		return nil
+	}
+
+	signing := len(args) > 0 || m.csrPath != ""
+	var csr *x509.Certificate
+	var hosts []string
+	var outputs []string
+	if signing {
+		var err error
+		if m.csrPath != "" {
+			csr, hosts, err = readCSR(m.csrPath)
+		} else {
+			hosts, err = normalizeHosts(args)
+		}
+		if err != nil {
+			return err
+		}
+		outputs, err = m.outputFiles(hosts)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := m.loadCA(true, signing); err != nil {
+		return err
+	}
 	if m.installMode {
 		m.install()
-		if len(args) == 0 {
-			return
+		if !signing {
+			return nil
 		}
-	} else if m.uninstallMode {
-		m.uninstall()
-		return
 	} else {
 		var warning bool
 		if storeEnabled("system") && !m.checkPlatform() {
@@ -203,18 +235,17 @@ func (m *mkcert) Run(args []string) {
 		}
 	}
 
-	if m.csrPath != "" {
-		m.makeCertFromCSR()
-		return
+	if csr != nil {
+		return m.issueCert(csr, hosts, outputs)
 	}
+	return m.makeCert(hosts, outputs)
+}
 
-	if len(args) == 0 {
-		flag.Usage()
-		return
-	}
+var hostnameRegexp = regexp.MustCompile(`(?i)^(\*\.)?[0-9a-z_-]([0-9a-z._-]*[0-9a-z_-])?$`)
 
-	hostnameRegexp := regexp.MustCompile(`(?i)^(\*\.)?[0-9a-z_-]([0-9a-z._-]*[0-9a-z_-])?$`)
-	for i, name := range args {
+func normalizeHosts(args []string) ([]string, error) {
+	hosts := append([]string(nil), args...)
+	for i, name := range hosts {
 		if ip := net.ParseIP(name); ip != nil {
 			continue
 		}
@@ -226,15 +257,14 @@ func (m *mkcert) Run(args []string) {
 		}
 		punycode, err := idna.ToASCII(name)
 		if err != nil {
-			log.Fatalf("ERROR: %q is not a valid hostname, IP, URL or email: %s", name, err)
+			return nil, fmt.Errorf("%q is not a valid hostname, IP, URL or email: %w", name, err)
 		}
-		args[i] = punycode
+		hosts[i] = punycode
 		if !hostnameRegexp.MatchString(punycode) {
-			log.Fatalf("ERROR: %q is not a valid hostname, IP, URL or email", name)
+			return nil, fmt.Errorf("%q is not a valid hostname, IP, URL or email", name)
 		}
 	}
-
-	m.makeCert(args)
+	return hosts, nil
 }
 
 func getCAROOT() string {
@@ -272,7 +302,6 @@ func (m *mkcert) install() {
 			if m.installPlatform() {
 				log.Print("The local CA is now installed in the system trust store! ⚡️")
 			}
-			m.ignoreCheckFailure = true // TODO: replace with a check for a successful install
 		}
 	}
 	if storeEnabled("nss") && hasNSS {
@@ -334,10 +363,6 @@ func (m *mkcert) uninstall() {
 }
 
 func (m *mkcert) checkPlatform() bool {
-	if m.ignoreCheckFailure {
-		return true
-	}
-
 	_, err := m.caCert.Verify(x509.VerifyOptions{})
 	return err == nil
 }
