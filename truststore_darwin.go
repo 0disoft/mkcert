@@ -9,7 +9,9 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"howett.net/plist"
@@ -170,9 +172,15 @@ type adminTrustSettings struct {
 
 func readAdminTrustSettings() (adminTrustSettings, error) {
 	var settings adminTrustSettings
-	// -q suppresses the success message so stdout contains only the plist.
-	// Reading the admin domain does not require running security with sudo.
-	out, err := exec.Command("/usr/bin/security", "-q", "trust-settings-export", "-d", "/dev/stdout").Output()
+	// security writes trust exports to a filesystem path. A private directory
+	// also works when the caller's stdout is a noninteractive runner pipe.
+	dir, err := os.MkdirTemp("", "mkcert-admin-trust-*")
+	if err != nil {
+		return settings, fmt.Errorf("create temporary directory for macOS trust settings: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "trust.plist")
+	_, err = exec.Command("/usr/bin/security", "-q", "trust-settings-export", "-d", path).Output()
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
@@ -182,6 +190,10 @@ func readAdminTrustSettings() (adminTrustSettings, error) {
 			return settings, commandError("security trust-settings-export", exit.Stderr, err)
 		}
 		return settings, err
+	}
+	out, err := os.ReadFile(path)
+	if err != nil {
+		return settings, fmt.Errorf("read exported macOS trust settings: %w", err)
 	}
 	var document map[string]interface{}
 	if _, err := plist.Unmarshal(out, &document); err != nil {

@@ -64,11 +64,20 @@ jobs:
         with:
           name: mkcert-release
           path: ${{ runner.temp }}/mkcert-release/
+      - name: Create a disposable Java trust store
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $javaFixture = Join-Path $env:RUNNER_TEMP 'mkcert-java'
+          & (Join-Path $env:JAVA_HOME_17_X64 'bin/jlink.exe') --add-modules java.base,jdk.crypto.ec --output $javaFixture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "JAVA_HOME=$javaFixture" >> $env:GITHUB_ENV
       - name: Run release smoke tests
         env:
           MKCERT_RELEASE_DIR: ${{ runner.temp }}/mkcert-release
           MKCERT_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
-          MKCERT_TEST_DISPOSABLE_TRUST: ${{ runner.os != 'Linux' && '1' || '0' }}
+          MKCERT_TEST_DISPOSABLE_TRUST: ${{ runner.os == 'macOS' && '1' || '0' }}
+          MKCERT_TEST_JAVA_TRUST: ${{ runner.os == 'Windows' && '1' || '0' }}
         run: go test -mod=readonly -count=1 -v -run '^TestReleaseArtifact$' ./tests
       - name: Verify Linux trust rollback in a private namespace
         if: runner.os == 'Linux'

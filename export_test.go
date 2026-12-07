@@ -84,12 +84,17 @@ func TestExportCAOverlapPhasesAndFingerprints(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := filepath.Join(t.TempDir(), "bundle.pem")
+	parent, err := filepath.EvalSymlinks(filepath.Dir(output))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOutput := filepath.Join(parent, filepath.Base(output))
 	raw, err := runProjectCLI("-export-ca", "-overlap", "-cert-file", output, "-json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var report caExportReport
-	if err := json.Unmarshal(raw, &report); err != nil || !samePath(report.CertFile, output) ||
+	if err := json.Unmarshal(raw, &report); err != nil || !samePath(report.CertFile, wantOutput) ||
 		report.PEM != "" || len(report.Certificates) != 2 {
 		t.Fatalf("unexpected bundle file report: %s (%v)", raw, err)
 	}

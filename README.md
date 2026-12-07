@@ -582,12 +582,14 @@ and validate the same binaries on hosted Linux, macOS, and Windows runners.
 It checks the artifact hash, diagnostic schema, issuance plans, project
 certificate reuse, public CA previews, bundle metadata and live TLS
 verification.
-The smoke logs identify the commit, asset name and SHA-256. Ubuntu,
-Windows and macOS exercise CA preparation, activation, rollback and
-retirement using disposable roots and check that existing unowned
-registrations are preserved. The Ubuntu check exercises interruption
-recovery in a private mount namespace. A local Windows system-store test
-may require approving the disposable certificate in the Windows dialog.
+The smoke logs identify the commit, asset name and SHA-256. Ubuntu and
+macOS exercise CA rotation in the system trust store. Ubuntu also
+exercises interruption recovery in a private mount namespace. Windows
+reads the system store and exercises CA rotation in a disposable Java
+keystore. All three check that existing unowned registrations are
+preserved. To exercise Windows system-store writes, run the smoke test
+on an interactive disposable Windows machine with
+`MKCERT_TEST_DISPOSABLE_TRUST=1` and review the Windows approval dialog.
 
 Pushing a version tag runs the same verification and prepares a GitHub
 **draft** release after the checks succeed. Review the draft and its assets
