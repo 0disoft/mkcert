@@ -18,11 +18,6 @@ var (
 	hasNSS       bool
 	hasCertutil  bool
 	certutilPath string
-	nssDBs       = []string{
-		filepath.Join(os.Getenv("HOME"), ".pki/nssdb"),
-		filepath.Join(os.Getenv("HOME"), "snap/chromium/current/.pki/nssdb"), // Snapcraft
-		"/etc/pki/nssdb", // CentOS 7
-	}
 	firefoxPaths = []string{
 		"/usr/bin/firefox",
 		"/usr/bin/firefox-nightly",
@@ -37,7 +32,7 @@ var (
 )
 
 func init() {
-	allPaths := append(append([]string{}, nssDBs...), firefoxPaths...)
+	allPaths := append(nssDatabasePaths(runtime.GOOS, os.Getenv("HOME"), os.Getenv("XDG_DATA_HOME"), true), firefoxPaths...)
 	for _, path := range allPaths {
 		if pathExists(path) {
 			hasNSS = true
@@ -75,7 +70,7 @@ func (m *mkcert) checkNSS() bool {
 		return false
 	}
 	success := true
-	if m.forEachNSSProfile(func(profile string) {
+	if forEachNSSProfile(false, func(profile string) {
 		err := exec.Command(certutilPath, "-V", "-d", profile, "-u", "L", "-n", m.caUniqueName()).Run()
 		if err != nil {
 			success = false
@@ -87,7 +82,7 @@ func (m *mkcert) checkNSS() bool {
 }
 
 func (m *mkcert) installNSS() bool {
-	if m.forEachNSSProfile(func(profile string) {
+	if forEachNSSProfile(false, func(profile string) {
 		cmd := exec.Command(certutilPath, "-A", "-d", profile, "-t", "C,,", "-n", m.caUniqueName(), "-i", filepath.Join(m.CAROOT, rootName))
 		out, err := execCertutil(cmd)
 		fatalIfCmdErr(err, "certutil -A -d "+profile, out)
@@ -104,8 +99,8 @@ func (m *mkcert) installNSS() bool {
 }
 
 func (m *mkcert) uninstallNSS() {
-	m.forEachNSSProfile(func(profile string) {
-		err := exec.Command(certutilPath, "-V", "-d", profile, "-u", "L", "-n", m.caUniqueName()).Run()
+	forEachNSSProfile(true, func(profile string) {
+		err := exec.Command(certutilPath, "-L", "-d", profile, "-n", m.caUniqueName()).Run()
 		if err != nil {
 			return
 		}
@@ -128,24 +123,63 @@ func execCertutil(cmd *exec.Cmd) ([]byte, error) {
 	return out, err
 }
 
-func (m *mkcert) forEachNSSProfile(f func(profile string)) (found int) {
-	var profiles []string
-	profiles = append(profiles, nssDBs...)
+func nssDatabasePaths(platform, home, dataHome string, includeInactive bool) []string {
+	var paths []string
+	var legacy string
+	if home != "" {
+		legacy = filepath.Join(home, ".pki/nssdb")
+	}
+	if platform != "linux" {
+		if legacy != "" {
+			return []string{legacy}
+		}
+		return nil
+	}
+	// Chromium M146 selects an existing legacy directory, even if the
+	// browser has not initialized a database in it yet. Otherwise it uses
+	// XDG_DATA_HOME (defaulting to $HOME/.local/share).
+	// https://github.com/chromium/chromium/blob/main/crypto/nss_util.cc
+	info, err := os.Stat(legacy)
+	legacyExists := err == nil && info.IsDir()
+	if legacy != "" && (legacyExists || includeInactive) {
+		paths = append(paths, legacy)
+	}
+	if dataHome == "" && home != "" {
+		dataHome = filepath.Join(home, ".local/share")
+	}
+	if dataHome != "" && (!legacyExists || includeInactive) {
+		current := filepath.Join(dataHome, "pki/nssdb")
+		if !legacyExists || current != legacy {
+			paths = append(paths, current)
+		}
+	}
+	if home != "" {
+		paths = append(paths, filepath.Join(home, "snap/chromium/current/.pki/nssdb"))
+	}
+	return append(paths, "/etc/pki/nssdb") // CentOS 7
+}
+
+func forEachNSSProfile(includeInactive bool, f func(profile string)) (found int) {
+	profiles := nssDatabasePaths(runtime.GOOS, os.Getenv("HOME"), os.Getenv("XDG_DATA_HOME"), includeInactive)
 	for _, ff := range FirefoxProfiles {
 		pp, _ := filepath.Glob(ff)
 		profiles = append(profiles, pp...)
 	}
 	for _, profile := range profiles {
-		if stat, err := os.Stat(profile); err != nil || !stat.IsDir() {
-			continue
-		}
-		if pathExists(filepath.Join(profile, "cert9.db")) {
-			f("sql:" + profile)
-			found++
-		} else if pathExists(filepath.Join(profile, "cert8.db")) {
-			f("dbm:" + profile)
+		if db := nssProfile(profile); db != "" {
+			f(db)
 			found++
 		}
 	}
 	return
+}
+
+func nssProfile(profile string) string {
+	if info, err := os.Stat(filepath.Join(profile, "cert9.db")); err == nil && info.Mode().IsRegular() {
+		return "sql:" + profile
+	}
+	if info, err := os.Stat(filepath.Join(profile, "cert8.db")); err == nil && info.Mode().IsRegular() {
+		return "dbm:" + profile
+	}
+	return ""
 }
