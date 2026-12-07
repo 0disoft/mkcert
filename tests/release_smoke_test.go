@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -60,7 +61,7 @@ func TestReleaseArtifact(t *testing.T) {
 
 	workdir := t.TempDir()
 	caroot := filepath.Join(workdir, "ca")
-	run := func(root, stores string, args ...string) []byte {
+	runExit := func(wantExit int, root, stores string, args ...string) []byte {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
@@ -71,10 +72,22 @@ func TestReleaseArtifact(t *testing.T) {
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		result, err := cmd.Output()
+		code := 0
+		var exit *exec.ExitError
 		if err != nil {
-			t.Fatalf("mkcert %v: %v: %s", args, err, &stderr)
+			if ctx.Err() != nil || !errors.As(err, &exit) {
+				t.Fatalf("mkcert %v: %v: %s", args, err, &stderr)
+			}
+			code = exit.ExitCode()
+		}
+		if code != wantExit {
+			t.Fatalf("mkcert %v exited %d, want %d: %s\n%s", args, code, wantExit, &stderr, result)
 		}
 		return result
+	}
+	run := func(root, stores string, args ...string) []byte {
+		t.Helper()
+		return runExit(0, root, stores, args...)
 	}
 
 	if got := strings.TrimSpace(string(run(caroot, "none", "-version"))); got != version {
@@ -130,30 +143,47 @@ func TestReleaseArtifact(t *testing.T) {
 	]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for i, args := range [][]string{{"-plan"}, {}, {}} {
+	for _, tc := range []struct {
+		flags              []string
+		wantExit           int
+		mode, action       string
+		includeWeb, exists bool
+	}{
+		{[]string{"-plan"}, 0, "plan", "create", true, false},
+		{[]string{"-check"}, 3, "check", "create", true, false},
+		{[]string{"-entry", "api"}, 0, "apply", "create", false, true},
+		{[]string{"-check"}, 0, "check", "reuse", true, true},
+		{nil, 0, "apply", "reuse", true, true},
+	} {
 		var project struct {
 			SchemaVersion int `json:"schema_version"`
+			Mode          string
 			Entries       []struct{ ID, Action string }
 		}
-		decode(run(caroot, "none", append([]string{"-config", config, "-json"}, args...)...), &project)
-		apiAction := "create"
-		if i == 2 {
-			apiAction = "reuse"
+		raw := runExit(tc.wantExit, caroot, "none", append([]string{"-config", config, "-json"}, tc.flags...)...)
+		decode(raw, &project)
+		apiIndex := 0
+		if tc.includeWeb {
+			apiIndex = 1
+			if len(project.Entries) == 0 || project.Entries[0].ID != "web" || project.Entries[0].Action != "reuse" {
+				t.Fatalf("unexpected web entry: %s", raw)
+			}
 		}
-		if project.SchemaVersion != 1 || len(project.Entries) != 2 ||
-			project.Entries[0].ID != "web" || project.Entries[0].Action != "reuse" ||
-			project.Entries[1].ID != "api" || project.Entries[1].Action != apiAction {
-			t.Fatalf("unexpected project result: %+v", project)
+		if project.SchemaVersion != 1 || project.Mode != tc.mode || len(project.Entries) != apiIndex+1 ||
+			project.Entries[apiIndex].ID != "api" || project.Entries[apiIndex].Action != tc.action {
+			t.Fatalf("unexpected project result: %s", raw)
 		}
 		apiPath := filepath.Join(workdir, "api.pem")
-		if i == 0 {
+		if !tc.exists {
 			if _, err := os.Stat(apiPath); !os.IsNotExist(err) {
-				t.Fatalf("project plan changed output: %v", err)
+				t.Fatalf("read-only project command changed output: %v", err)
 			}
 		} else if _, err := tls.LoadX509KeyPair(apiPath, filepath.Join(workdir, "api-key.pem")); err != nil {
 			t.Fatal(err)
 		}
 	}
+	runExit(1, caroot, "none", "-check", "-config", config, "-entry", "missing")
+	runExit(2, caroot, "none", "-check", "-config", config, "-entry")
 	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		t.Fatal(err)

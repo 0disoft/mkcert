@@ -73,8 +73,9 @@ const advancedUsage = `Advanced options:
 	-plan [-json] NAME...
 	    Preview the decision -ensure would make for a PEM pair.
 
-	[-plan] -config FILE [-json]
-	    Apply or preview a versioned project JSON configuration.
+	[-plan | -check] -config FILE [-entry ID]... [-json]
+	    Apply or preview a project configuration, or check whether it needs
+	    issuance (exit 3). Repeat -entry to select certificates by ID.
 
 	-status [-json]
 	    Report the local CA and trust store status without changing them.
@@ -141,6 +142,9 @@ func main() {
 		log.Fatalf("ERROR: %s", err)
 	}
 	if err := command.run(os.Stdout, os.Stderr); err != nil {
+		if errors.Is(err, errProjectNeedsIssuance) {
+			os.Exit(3)
+		}
 		log.Printf("ERROR: %s", err)
 		os.Exit(1)
 	}
@@ -157,6 +161,8 @@ type mkcert struct {
 	ensureMode, exportMode                         bool
 	planMode                                       bool
 	configFile                                     string
+	projectCheck                                   bool
+	projectEntries                                 []string
 	days                                           int
 	pkcs12, ecdsa, client                          bool
 	keyFile, certFile, p12File                     string
@@ -242,7 +248,7 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 	if m.exportMode {
 		return m.exportCA(stdout)
 	}
-	if m.planMode && m.configFile != "" {
+	if (m.planMode || m.projectCheck) && m.configFile != "" {
 		return m.runProject(nil, stdout)
 	}
 	if m.planMode {

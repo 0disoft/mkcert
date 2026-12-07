@@ -90,6 +90,10 @@ func (m *mkcert) planPair(tpl *x509.Certificate, out certificateOutput, session 
 	if err != nil {
 		return pairDecision{}, err
 	}
+	return m.planPairAt(tpl, paths, session)
+}
+
+func (m *mkcert) planPairAt(tpl *x509.Certificate, paths []string, session *issuanceSession) (pairDecision, error) {
 	pair, err := readExistingPair(paths)
 	if err != nil {
 		return pairDecision{}, err
@@ -98,8 +102,16 @@ func (m *mkcert) planPair(tpl *x509.Certificate, out certificateOutput, session 
 }
 
 func (m *mkcert) inspectPairPaths(out certificateOutput, project bool) ([]string, error) {
+	validator, err := m.newOutputPathValidator()
+	if err != nil {
+		return nil, err
+	}
+	return inspectPairPaths(&validator, out, project)
+}
+
+func inspectPairPaths(validator *outputPathValidator, out certificateOutput, project bool) ([]string, error) {
 	original := out.paths()
-	paths, err := m.validateOutputPaths(original)
+	paths, err := validator.paths(original)
 	if err != nil {
 		return nil, err
 	}

@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +90,7 @@ func TestProjectPreflightRejectsWholeConfig(t *testing.T) {
 		{"duplicate id", `{"id":"first","names":["api.test"],"cert_file":"b.pem","key_file":"b-key.pem"}`, "duplicate entry id"},
 		{"duplicate path", `{"id":"next","names":["api.test"],"cert_file":"sub/../a-key.pem","key_file":"b-key.pem"}`, "conflicts with"},
 		{"case collision", `{"id":"next","names":["api.test"],"cert_file":"A-KEY.pem","key_file":"b-key.pem"}`, "conflicts with"},
+		{"Unicode fold", `{"id":"next","names":["api.test"],"cert_file":"a-Key.pem","key_file":"b-key.pem"}`, "conflicts with"},
 		{"combined output", `{"id":"next","names":["api.test"],"cert_file":"b.pem","key_file":"b.pem"}`, "conflicts with"},
 		{"configuration overwrite", `{"id":"next","names":["api.test"],"cert_file":"project.json","key_file":"b-key.pem"}`, "configuration path"},
 		{"escape", `{"id":"next","names":["api.test"],"cert_file":"../b.pem","key_file":"b-key.pem"}`, "inside the project directory"},
@@ -103,7 +106,7 @@ func TestProjectPreflightRejectsWholeConfig(t *testing.T) {
 			if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := runProjectCLI("-config", path); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := runProjectCLI("-config", path, "-entry", "first"); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want %q", err, tc.want)
 			}
 			for _, path := range []string{ca, filepath.Join(dir, "a.pem"), filepath.Join(dir, ensureLockName)} {
@@ -112,6 +115,179 @@ func TestProjectPreflightRejectsWholeConfig(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProjectOutputAliases(t *testing.T) {
+	for _, tc := range []struct{ kind, want string }{
+		{"hardlink", "conflicts with"},
+		{"symlink", "not a regular file"},
+		{"directory symlink", "outside the project directory"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			dir, ca := setupIssuance(t)
+			configPath := filepath.Join(dir, "project.json")
+			config := projectConfig{SchemaVersion: 1, Entries: []projectEntry{
+				{ID: "api", Names: []string{"api.test"}, CertFile: "api.pem", KeyFile: "api-key.pem"},
+			}}
+			entry := &config.Entries[0]
+			switch tc.kind {
+			case "directory symlink":
+				entry.CertFile = "outside/api.pem"
+			case "hardlink", "symlink":
+				entry.CertFile = "alias.pem"
+			}
+			writeTestProject(t, configPath, config)
+			var err error
+			switch tc.kind {
+			case "hardlink":
+				err = os.Link(configPath, filepath.Join(dir, entry.CertFile))
+			case "symlink":
+				err = os.Symlink(configPath, filepath.Join(dir, entry.CertFile))
+			case "directory symlink":
+				err = os.Symlink(t.TempDir(), filepath.Join(dir, "outside"))
+			}
+			if err != nil {
+				if tc.kind != "hardlink" && runtime.GOOS == "windows" && os.IsPermission(err) {
+					t.Skipf("creating links requires Windows developer mode or privilege: %v", err)
+				}
+				t.Fatal(err)
+			}
+			for _, mode := range [][]string{nil, {"-plan"}, {"-check"}} {
+				flags := append([]string{"-config", configPath}, mode...)
+				if _, err := runProjectCLI(flags...); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("mode %v returned %v, want %q", mode, err, tc.want)
+				}
+			}
+			if _, err := os.Stat(ca); !os.IsNotExist(err) {
+				t.Fatalf("invalid output changed CAROOT: %v", err)
+			}
+		})
+	}
+}
+
+func writeTestProject(t *testing.T, path string, config projectConfig) {
+	t.Helper()
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProjectCheckIsReadOnlyAndReportsFailures(t *testing.T) {
+	dir, ca := setupIssuance(t)
+	path := filepath.Join(dir, "project.json")
+	config := projectConfig{SchemaVersion: 1, Entries: []projectEntry{
+		{ID: "api", Names: []string{"api.test"}, ECDSA: true, CertFile: "api.pem", KeyFile: "api-key.pem"},
+		{ID: "web", Names: []string{"web.test"}, ECDSA: true, CertFile: "web.pem", KeyFile: "web-key.pem"},
+	}}
+	writeTestProject(t, path, config)
+	check := func(want error, actions ...string) projectResult {
+		t.Helper()
+		raw, err := runProjectCLI("-check", "-config", path, "-json")
+		if want != nil && !errors.Is(err, want) || want == nil && err != nil {
+			t.Fatalf("check returned %v, want %v: %s", err, want, raw)
+		}
+		var report projectResult
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.Mode != "check" || report.SchemaVersion != 1 || len(report.Entries) != len(actions) {
+			t.Fatalf("unexpected report: %s", raw)
+		}
+		for i, want := range actions {
+			if report.Entries[i].Action != want || report.Entries[i].ID != config.Entries[i].ID {
+				t.Fatalf("unexpected report: %s", raw)
+			}
+		}
+		return report
+	}
+	t.Setenv("TRUST_STORES", "unused-by-check")
+	checked := check(errProjectNeedsIssuance, "create", "create")
+	raw, err := runProjectCLI("-plan", "-config", path, "-json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan projectResult
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		t.Fatal(err)
+	}
+	for i, entry := range plan.Entries {
+		if entry != checked.Entries[i] {
+			t.Fatalf("check and plan disagreed: %+v vs %+v", entry, checked.Entries[i])
+		}
+	}
+	items, err := os.ReadDir(dir)
+	if err != nil || len(items) != 1 || items[0].Name() != "project.json" {
+		t.Fatalf("check wrote project state: %v (%v)", items, err)
+	}
+	t.Setenv("TRUST_STORES", "none")
+	if _, err := runProjectCLI("-config", path); err != nil {
+		t.Fatal(err)
+	}
+	api := filepath.Join(dir, "api.pem")
+	stamp := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(api, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(ca, rootKeyName)); err != nil {
+		t.Fatal(err)
+	}
+	check(nil, "reuse", "reuse")
+	config.Entries[0].Names = []string{"changed.test"}
+	writeTestProject(t, path, config)
+	check(errProjectNeedsIssuance, "renew", "reuse")
+	if info, err := os.Stat(api); err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("check rewrote %q: %v (%v)", api, info, err)
+	}
+	if err := os.WriteFile(filepath.Join(ca, rootName), []byte("invalid CA"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = runProjectCLI("-check", "-config", path, "-json")
+	if err == nil || errors.Is(err, errProjectNeedsIssuance) || !bytes.Contains(raw, []byte(`"action": "failed"`)) {
+		t.Fatalf("unexpected CA error: %v, %s", err, raw)
+	}
+}
+
+func TestProjectEntrySelectionOrderAndValidation(t *testing.T) {
+	dir, ca := setupIssuance(t)
+	path := filepath.Join(dir, "project.json")
+	config := projectConfig{SchemaVersion: 1, Entries: []projectEntry{
+		{ID: "api", Names: []string{"api.test"}, CertFile: "api.pem", KeyFile: "api-key.pem"},
+		{ID: "web", Names: []string{"web.test"}, CertFile: "web.pem", KeyFile: "web-key.pem"},
+		{ID: "worker", Names: []string{"worker.test"}, CertFile: "worker.pem", KeyFile: "worker-key.pem"},
+	}}
+	writeTestProject(t, path, config)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-check"}, "require -config"},
+		{[]string{"-entry", "api"}, "require -config"},
+		{[]string{"-config", path, "-check", "-plan"}, "mutually exclusive"},
+		{[]string{"-config", path, "-entry", "API"}, "unknown project entry id"},
+		{[]string{"-config", path, "-entry", "api", "-entry", "api"}, "duplicate selected entry id"},
+	} {
+		if _, err := runProjectCLI(tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v returned %v, want %q", tc.args, err, tc.want)
+		}
+	}
+	if _, err := os.Stat(ca); !os.IsNotExist(err) {
+		t.Fatalf("invalid selections wrote CAROOT: %v", err)
+	}
+	raw, err := runProjectCLI("-config", path, "-plan", "-json", "-entry", "worker", "-entry", "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report projectResult
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Entries) != 2 || report.Entries[0].ID != "api" || report.Entries[1].ID != "worker" {
+		t.Fatalf("selected entries are not in configuration order: %s", raw)
 	}
 }
 
@@ -186,12 +362,45 @@ func TestProjectPlanApplyAndPartialFailure(t *testing.T) {
 	run(false, false, "renew", "reuse")
 	before := readTestFile(t, filepath.Join(dir, "api.pem"))
 	writeProject("unapplied.test")
-	if err := os.Remove(filepath.Join(ca, rootKeyName)); err != nil {
+	keyPath := filepath.Join(ca, rootKeyName)
+	signingKey := readTestFile(t, keyPath)
+	if err := os.Remove(keyPath); err != nil {
 		t.Fatal(err)
 	}
 	report := run(false, true, "failed", "reuse")
 	if report.Entries[0].ReasonCode != "signing_unavailable" || report.Entries[0].Error == "" ||
 		!bytes.Equal(before, readTestFile(t, filepath.Join(dir, "api.pem"))) {
 		t.Fatalf("failed entry modified the pair or lost the failure: %+v", report.Entries[0])
+	}
+	if err := os.WriteFile(keyPath, signingKey, 0600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := readProject(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make the unselected pair stale so the test detects accidental execution.
+	config.Entries[1].Names = []string{"different.test"}
+	writeTestProject(t, path, config)
+	for _, name := range files[2:] {
+		if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := runProjectCLI("-config", path, "-entry", report.Entries[0].ID, "-json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Entries) != 1 || report.Entries[0].ID != "api" || report.Entries[0].Action != "renew" {
+		t.Fatalf("unexpected targeted retry: %s", raw)
+	}
+	for _, name := range files[2:] {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || !info.ModTime().Equal(stamp) {
+			t.Fatalf("targeted retry rewrote %q (%v, %v)", name, info, err)
+		}
 	}
 }

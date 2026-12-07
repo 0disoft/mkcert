@@ -95,49 +95,83 @@ func (m *mkcert) pemPairOutput(hosts []string, command string) (certificateOutpu
 }
 
 func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
+	validator, err := m.newOutputPathValidator()
+	if err != nil {
+		return nil, err
+	}
+	return validator.paths(paths)
+}
+
+type outputPathValidator struct {
+	caDir        string
+	rotationDirs []string
+	parents      map[string]string
+}
+
+func (m *mkcert) newOutputPathValidator() (outputPathValidator, error) {
 	caDir, err := resolvedPath(m.CAROOT)
 	if err != nil {
-		return nil, fmt.Errorf("resolve CAROOT: %w", err)
+		return outputPathValidator{}, fmt.Errorf("resolve CAROOT: %w", err)
 	}
+	return outputPathValidator{caDir: caDir, rotationDirs: m.rotationDirs}, nil
+}
+
+func (v *outputPathValidator) paths(paths []string) ([]string, error) {
 	canonical := make([]string, 0, len(paths))
 	for _, path := range paths {
-		base := filepath.Base(path)
-		if strings.EqualFold(base, ensureLockName) {
-			return nil, fmt.Errorf("output %q would replace a certificate renewal lock", path)
-		}
-		if strings.EqualFold(base, rotationStateName) || strings.EqualFold(base, rotationLockName) ||
-			strings.EqualFold(base, rotationOwnerName) || strings.EqualFold(base, rotationRetirementName) {
-			return nil, fmt.Errorf("output %q would replace CA rotation state", path)
-		}
-		if runtime.GOOS == "windows" && (!filepath.IsLocal(base) || strings.TrimRight(base, " .") != base) {
-			return nil, fmt.Errorf("invalid Windows output filename %q", path)
-		}
-		dir, err := resolvedPath(filepath.Dir(path))
+		target, _, err := v.inspect(path)
 		if err != nil {
-			return nil, fmt.Errorf("resolve output directory for %q: %w", path, err)
-		}
-		target := filepath.Join(dir, base)
-		if strings.EqualFold(base, rootName) || strings.EqualFold(base, rootKeyName) || strings.EqualFold(base, caLockName) {
-			// Reserve CA filenames for the active, previous, and staged CA.
-			if strings.EqualFold(dir, caDir) || slices.ContainsFunc(m.rotationDirs, func(ca string) bool {
-				return strings.EqualFold(dir, ca)
-			}) {
-				return nil, fmt.Errorf("output %q would replace a CA file", path)
-			}
-		}
-		info, err := os.Stat(dir)
-		if err != nil {
-			return nil, fmt.Errorf("inspect output directory for %q: %w", path, err)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("output parent for %q is not a directory", path)
-		}
-		if err := validateOutput(target); err != nil {
 			return nil, err
 		}
 		canonical = append(canonical, target)
 	}
 	return canonical, nil
+}
+
+func (v *outputPathValidator) inspect(path string) (string, os.FileInfo, error) {
+	base := filepath.Base(path)
+	if strings.EqualFold(base, ensureLockName) {
+		return "", nil, fmt.Errorf("output %q would replace a certificate renewal lock", path)
+	}
+	if strings.EqualFold(base, rotationStateName) || strings.EqualFold(base, rotationLockName) ||
+		strings.EqualFold(base, rotationOwnerName) || strings.EqualFold(base, rotationRetirementName) {
+		return "", nil, fmt.Errorf("output %q would replace CA rotation state", path)
+	}
+	if runtime.GOOS == "windows" && (!filepath.IsLocal(base) || strings.TrimRight(base, " .") != base) {
+		return "", nil, fmt.Errorf("invalid Windows output filename %q", path)
+	}
+	parent := filepath.Dir(path)
+	dir, cached := v.parents[parent]
+	if !cached {
+		var err error
+		dir, err = resolvedPath(parent)
+		if err != nil {
+			return "", nil, fmt.Errorf("resolve output directory for %q: %w", path, err)
+		}
+	}
+	if strings.EqualFold(base, rootName) || strings.EqualFold(base, rootKeyName) || strings.EqualFold(base, caLockName) {
+		// Reserve CA filenames for the active, previous, and staged CA.
+		if strings.EqualFold(dir, v.caDir) || slices.ContainsFunc(v.rotationDirs, func(ca string) bool {
+			return strings.EqualFold(dir, ca)
+		}) {
+			return "", nil, fmt.Errorf("output %q would replace a CA file", path)
+		}
+	}
+	if !cached {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return "", nil, fmt.Errorf("inspect output directory for %q: %w", path, err)
+		}
+		if !info.IsDir() {
+			return "", nil, fmt.Errorf("output parent for %q is not a directory", path)
+		}
+		if v.parents != nil {
+			v.parents[parent] = dir
+		}
+	}
+	target := filepath.Join(dir, base)
+	info, err := inspectOutput(target)
+	return target, info, err
 }
 
 func resolvedPath(path string) (string, error) {
@@ -166,16 +200,21 @@ func samePath(a, b string) bool {
 }
 
 func validateOutput(path string) error {
+	_, err := inspectOutput(path)
+	return err
+}
+
+func inspectOutput(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return nil
+		return nil, nil
 	case err != nil:
-		return fmt.Errorf("inspect output %q: %w", path, err)
+		return nil, fmt.Errorf("inspect output %q: %w", path, err)
 	case !info.Mode().IsRegular():
-		return fmt.Errorf("output %q is not a regular file", path)
+		return nil, fmt.Errorf("output %q is not a regular file", path)
 	}
-	return nil
+	return info, nil
 }
 
 type outputFile struct {

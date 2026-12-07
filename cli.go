@@ -38,6 +38,11 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.ensureMode, "ensure", false, "")
 	flags.BoolVar(&command.planMode, "plan", false, "")
 	flags.StringVar(&command.configFile, "config", "", "")
+	flags.BoolVar(&command.projectCheck, "check", false, "")
+	flags.Func("entry", "", func(id string) error {
+		command.projectEntries = append(command.projectEntries, id)
+		return nil
+	})
 	flags.BoolVar(&command.exportMode, "export-ca", false, "")
 	flags.StringVar(&command.publicTrustFile, "trust-ca", "", "")
 	flags.StringVar(&command.publicUntrust, "untrust-ca", "", "")
@@ -58,6 +63,9 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 func (c *cliCommand) validate(supplied map[string]bool) error {
 	if supplied["trust-ca"] || supplied["untrust-ca"] || supplied["rotate-ca"] || supplied["sha256"] || supplied["next-caroot"] || supplied["check-trust"] {
 		return c.validateCACommand(supplied)
+	}
+	if !supplied["config"] && (supplied["check"] || supplied["entry"]) {
+		return fmt.Errorf("-check and -entry require -config")
 	}
 	if c.jsonOutput && !c.statusMode && !c.ensureMode && !c.diagnoseMode && !c.planMode && c.configFile == "" {
 		return fmt.Errorf("-json requires -status or -ensure")
@@ -90,11 +98,14 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 		if c.configFile == "" {
 			return fmt.Errorf("-config requires a project file")
 		}
+		if c.projectCheck && c.planMode {
+			return fmt.Errorf("-check and -plan are mutually exclusive")
+		}
 		for name := range supplied {
 			switch name {
-			case "config", "plan", "json":
+			case "config", "plan", "check", "entry", "json":
 			default:
-				return fmt.Errorf("-config can only be combined with -plan and -json")
+				return fmt.Errorf("-config only accepts -plan, -check, -entry and -json")
 			}
 		}
 		if len(c.args) != 0 {

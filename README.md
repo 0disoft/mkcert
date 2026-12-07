@@ -247,8 +247,8 @@ explicit policies in a single per-certificate update.
 	-plan [-json] NAME...
 	    Preview the -ensure decision for a PEM pair.
 
-	[-plan] -config FILE [-json]
-	    Apply or preview the pairs in a project JSON configuration.
+	[-plan | -check] -config FILE [-entry ID]... [-json]
+	    Apply, preview, or check the pairs in a project JSON configuration.
 
 	-diagnose [-json]
 	    Inspect local trust and report reasons and suggested next steps.
@@ -345,7 +345,9 @@ Save a configuration such as `mkcert.json` alongside your project.
 
 ```sh
 mkcert -plan -config mkcert.json -json
+mkcert -check -config mkcert.json -json
 mkcert -config mkcert.json -json
+mkcert -config mkcert.json -entry api-client -json
 ```
 
 Each entry needs a unique `id`, one or more `names`, and two distinct
@@ -362,12 +364,23 @@ independently, and continues after individual failures. It can initialize
 the local CA when needed. Configure system trust separately with
 `mkcert -install`.
 
-Project JSON output has `schema_version` 1, `mode` (`plan` or `apply`), and
-an `entries` array in configuration order. Each entry has the same
-fields as a single plan plus its `id`. In apply mode, `create` and `renew`
-mean the new pair was written. A failed entry contains `error` and makes
-the command exit nonzero. Configuration errors abort before processing and
-are reported on stderr.
+`-check` uses the same read-only decision as `-plan`. It exits with `0`
+when all checked pairs are reusable, `3` when a pair needs to be created
+or renewed, and `1` on a configuration or runtime error. Invalid flag
+syntax uses exit code `2`. If any checked entry fails, the error takes
+precedence over the need for issuance.
+
+Repeat `-entry ID` to limit an apply, plan, or check to those IDs. mkcert
+still validates the entire configuration, including output path conflicts
+in unselected entries. Apply reads and writes certificates only for the
+selected entries.
+
+Project JSON output has `schema_version` 1, `mode` (`plan`, `check` or
+`apply`), and an `entries` array in configuration order. Each entry has
+the same fields as a single plan plus its `id`. In apply mode, `create`
+and `renew` mean the new pair was written. A failed entry contains
+`error`. Configuration errors abort before processing and are reported
+on stderr.
 
 ### S/MIME
 
@@ -511,7 +524,7 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
 To verify the release build locally, run
-`bash scripts/build-release.sh v0.12.0 /tmp/mkcert-release` on Linux using
+`bash scripts/build-release.sh v0.13.0 /tmp/mkcert-release` on Linux using
 Go 1.27.4 and a fresh output directory. The script checks the build host's
 binary version and the SHA-256 manifest for all seven binaries.
 

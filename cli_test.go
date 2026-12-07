@@ -39,7 +39,7 @@ func TestCommandFlagCompatibility(t *testing.T) {
 		{[]string{"-plan", "-install", "localhost"}, "-plan only accepts separate PEM certificate options"},
 		{[]string{"-plan"}, "-plan requires names and separate certificate and key PEM files"},
 		{[]string{"-config", "mkcert.json", "-plan", "-json"}, ""},
-		{[]string{"-config", "mkcert.json", "-install"}, "-config can only be combined with -plan and -json"},
+		{[]string{"-config", "mkcert.json", "-install"}, "-config only accepts -plan, -check, -entry and -json"},
 		{[]string{"-config", "mkcert.json", "localhost"}, "-config does not take positional arguments"},
 		{[]string{"-repair-macos-trust"}, "-repair-macos-trust requires -install without issuance arguments"},
 		{[]string{"-install", "-repair-macos-trust", "localhost"}, "-repair-macos-trust requires -install without issuance arguments"},

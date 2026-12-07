@@ -9,7 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
+
+var errProjectNeedsIssuance = errors.New("project certificates need issuance")
 
 type projectConfig struct {
 	SchemaVersion int            `json:"schema_version"`
@@ -69,18 +72,44 @@ type projectPath struct {
 	info  os.FileInfo
 }
 
-func registerProjectPath(paths *[]projectPath, path, owner string) error {
-	info, err := os.Lstat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for _, p := range *paths {
-		// Project settings can be shared across operating systems and filesystems.
-		if strings.EqualFold(p.path, path) || (info != nil && p.info != nil && os.SameFile(info, p.info)) {
-			return fmt.Errorf("output %q conflicts with %s path %q", path, p.owner, p.path)
+type projectPathIndex struct {
+	byPath   map[string]projectPath
+	existing []projectPath
+}
+
+func projectPathKey(path string) string {
+	return strings.Map(func(r rune) rune {
+		// Match EqualFold, including Unicode classes whose members do not
+		// share a lowercase form, such as the two lowercase Greek sigmas.
+		if r > unicode.MaxASCII {
+			smallest := r
+			for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+				smallest = min(smallest, next)
+			}
+			r = smallest
 		}
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, path)
+}
+
+func (paths *projectPathIndex) add(path, owner string, info os.FileInfo) error {
+	key := projectPathKey(path)
+	if previous, found := paths.byPath[key]; found {
+		return fmt.Errorf("output %q conflicts with %s path %q", path, previous.owner, previous.path)
 	}
-	*paths = append(*paths, projectPath{path, owner, info})
+	current := projectPath{path, owner, info}
+	if info != nil {
+		for _, previous := range paths.existing {
+			if os.SameFile(info, previous.info) {
+				return fmt.Errorf("output %q conflicts with %s path %q", path, previous.owner, previous.path)
+			}
+		}
+		paths.existing = append(paths.existing, current)
+	}
+	paths.byPath[key] = current
 	return nil
 }
 
@@ -108,7 +137,22 @@ func (m *mkcert) preflightProject() ([]projectPair, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(path)
-	paths := []projectPath{{path, "configuration", info}}
+	validator, err := m.newOutputPathValidator()
+	if err != nil {
+		return nil, err
+	}
+	validator.parents = make(map[string]string)
+	paths := projectPathIndex{byPath: make(map[string]projectPath, 2*len(config.Entries)+1)}
+	if err := paths.add(path, "configuration", info); err != nil {
+		return nil, err
+	}
+	selected := make(map[string]bool, len(m.projectEntries))
+	for _, id := range m.projectEntries {
+		if selected[id] {
+			return nil, fmt.Errorf("duplicate selected entry id %q", id)
+		}
+		selected[id] = true
+	}
 	ids := make(map[string]bool, len(config.Entries))
 	pairs := make([]projectPair, 0, len(config.Entries))
 	for i, entry := range config.Entries {
@@ -119,16 +163,23 @@ func (m *mkcert) preflightProject() ([]projectPair, error) {
 			return nil, fmt.Errorf("duplicate entry id %q", entry.ID)
 		}
 		ids[entry.ID] = true
-		pair, err := m.prepareProjectPair(entry, dir, &paths)
+		pair, err := m.prepareProjectPair(entry, dir, &validator, &paths)
 		if err != nil {
 			return nil, fmt.Errorf("entry %q: %w", entry.ID, err)
 		}
-		pairs = append(pairs, pair)
+		if len(selected) == 0 || selected[entry.ID] {
+			pairs = append(pairs, pair)
+		}
+	}
+	for _, id := range m.projectEntries {
+		if !ids[id] {
+			return nil, fmt.Errorf("unknown project entry id %q", id)
+		}
 	}
 	return pairs, nil
 }
 
-func (root *mkcert) prepareProjectPair(entry projectEntry, dir string, paths *[]projectPath) (projectPair, error) {
+func (root *mkcert) prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex) (projectPair, error) {
 	if len(entry.Names) == 0 {
 		return projectPair{}, fmt.Errorf("names must include at least one certificate name")
 	}
@@ -150,20 +201,21 @@ func (root *mkcert) prepareProjectPair(entry projectEntry, dir string, paths *[]
 		return projectPair{}, err
 	}
 	out := certificateOutput{format: formatPEMPair, file: certFile, keyFile: keyFile}
-	canonical, err := m.validateOutputPaths(out.paths())
-	if err != nil {
-		return projectPair{}, err
-	}
-	for _, path := range canonical {
+	owner := fmt.Sprintf("entry %q", entry.ID)
+	for _, outputPath := range []*string{&out.file, &out.keyFile} {
+		path, info, err := validator.inspect(*outputPath)
+		if err != nil {
+			return projectPair{}, err
+		}
 		rel, err := filepath.Rel(dir, path)
 		if err != nil || !filepath.IsLocal(rel) {
 			return projectPair{}, fmt.Errorf("resolved output %q is outside the project directory", path)
 		}
-		if err := registerProjectPath(paths, path, fmt.Sprintf("entry %q", entry.ID)); err != nil {
+		if err := paths.add(path, owner, info); err != nil {
 			return projectPair{}, err
 		}
+		*outputPath = path
 	}
-	out.file, out.keyFile = canonical[0], canonical[1]
 	return projectPair{entry.ID, m, tpl, out}, nil
 }
 
@@ -174,15 +226,30 @@ func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {
 	}
 	session := issuanceSession{root: m, selection: selection, project: true}
 	report := projectResult{SchemaVersion: 1, Mode: "apply", Entries: make([]issuanceResult, 0, len(pairs))}
-	if m.planMode {
+	readOnly := m.planMode || m.projectCheck
+	var validator outputPathValidator
+	if readOnly {
+		validator, err = m.newOutputPathValidator()
+		if err != nil {
+			return err
+		}
+		validator.parents = make(map[string]string)
 		report.Mode = "plan"
+		if m.projectCheck {
+			report.Mode = "check"
+		}
 	}
 	var failures []error
+	needsIssuance := false
 	for _, pair := range pairs {
 		var decision pairDecision
 		var err error
-		if m.planMode {
-			decision, err = pair.m.planPair(pair.tpl, pair.output, &session)
+		if readOnly {
+			var paths []string
+			paths, err = inspectPairPaths(&validator, pair.output, true)
+			if err == nil {
+				decision, err = pair.m.planPairAt(pair.tpl, paths, &session)
+			}
 		} else {
 			decision, err = pair.m.ensurePair(pair.tpl, pair.output, &session)
 		}
@@ -192,15 +259,23 @@ func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {
 		if err != nil {
 			failures = append(failures, fmt.Errorf("entry %q: %w", pair.id, err))
 		}
+		needsIssuance = needsIssuance || result.Action == "create" || result.Action == "renew"
 	}
 	if m.jsonOutput {
-		return errors.Join(errors.Join(failures...), writeIssuanceJSON(stdout, report))
-	}
-	for _, result := range report.Entries {
-		if err := writeIssuanceResult(stdout, result); err != nil {
-			failures = append(failures, err)
-			break
+		failures = append(failures, writeIssuanceJSON(stdout, report))
+	} else {
+		for _, result := range report.Entries {
+			if err := writeIssuanceResult(stdout, result); err != nil {
+				failures = append(failures, err)
+				break
+			}
 		}
 	}
-	return errors.Join(failures...)
+	if err := errors.Join(failures...); err != nil {
+		return err
+	}
+	if m.projectCheck && needsIssuance {
+		return errProjectNeedsIssuance
+	}
+	return nil
 }
