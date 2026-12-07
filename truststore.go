@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -144,21 +145,61 @@ func withTrustDetail(message, detail string) string {
 }
 
 func (m *mkcert) trustResults(selection trustSelection, action trustAction) []trustResult {
-	results := make([]trustResult, 0, len(selection))
-	apply := func(target trustTarget) {
-		results = append(results, target.apply(action, m.caCert != nil))
+	if action == checkTrust {
+		targets := make([]trustTarget, 0, len(selection))
+		m.forEachTrustTarget(selection, false, func(target trustTarget) {
+			targets = append(targets, target)
+		})
+		return inspectTrustTargets(targets, m.caCert != nil)
 	}
+
+	results := make([]trustResult, 0, len(selection))
+	m.forEachTrustTarget(selection, action == uninstallTrust, func(target trustTarget) {
+		results = append(results, target.apply(action, m.caCert != nil))
+	})
+	return results
+}
+
+func (m *mkcert) forEachTrustTarget(selection trustSelection, includeInactive bool, visit func(trustTarget)) {
 	if selection["system"] {
-		apply(m.platformTarget())
+		visit(m.platformTarget())
 	}
 	if selection["nss"] {
-		for _, target := range m.nssTargets(action == uninstallTrust) {
-			apply(target)
+		for _, target := range m.nssTargets(includeInactive) {
+			visit(target)
 		}
 	}
 	if selection["java"] {
-		apply(m.javaTarget())
+		visit(m.javaTarget())
 	}
+}
+
+func inspectTrustTargets(targets []trustTarget, hasCA bool) []trustResult {
+	results := make([]trustResult, len(targets))
+	if !hasCA || len(targets) < 2 {
+		for i, target := range targets {
+			results[i] = target.apply(checkTrust, hasCA)
+		}
+		return results
+	}
+
+	// The stores are independent for read-only checks. Limit concurrent
+	// subprocesses and write results in the same order as store discovery.
+	const parallelChecks = 4
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(parallelChecks, len(targets)) {
+		workers.Go(func() {
+			for i := range jobs {
+				results[i] = targets[i].apply(checkTrust, hasCA)
+			}
+		})
+	}
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
+	workers.Wait()
 	return results
 }
 

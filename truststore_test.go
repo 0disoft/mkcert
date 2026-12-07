@@ -135,6 +135,37 @@ func TestParseTrustStoresAndRejectTypoBeforeCreatingCA(t *testing.T) {
 	}
 }
 
+func TestReadOnlyTrustChecksOverlapAndKeepOrder(t *testing.T) {
+	secondInspected := make(chan struct{})
+	stop := make(chan struct{})
+	defer close(stop)
+	targets := []trustTarget{
+		{store: "first", inspect: func() (trustState, error) {
+			select {
+			case <-secondInspected:
+			case <-stop:
+			}
+			return trustState{registered: true, trusted: true}, nil
+		}},
+		{store: "second", inspect: func() (trustState, error) {
+			close(secondInspected)
+			return trustState{}, nil
+		}},
+	}
+	done := make(chan []trustResult, 1)
+	go func() { done <- inspectTrustTargets(targets, true) }()
+
+	select {
+	case results := <-done:
+		if len(results) != 2 || results[0].Store != "first" || results[0].State != "trusted" ||
+			results[1].Store != "second" || results[1].State != "not_registered" {
+			t.Fatalf("unexpected inspection results: %+v", results)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second read-only check could not run while the first waited")
+	}
+}
+
 func TestTrustResultVerificationAndIdempotency(t *testing.T) {
 	var state trustState
 	var installs, removes, checks int
