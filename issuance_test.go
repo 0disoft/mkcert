@@ -197,6 +197,17 @@ func TestInstallAndCSRCommandIssuesValidatedLeaf(t *testing.T) {
 		t.Fatal(err)
 	}
 	leaf := readCertificate(t, m.certFile)
+	block, _ := pem.Decode(readTestFile(t, requestPath))
+	if block == nil {
+		t.Fatal("could not decode the test CSR")
+	}
+	request, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(leaf.RawSubjectPublicKeyInfo, request.RawSubjectPublicKeyInfo) {
+		t.Fatal("issued certificate did not retain the CSR public key")
+	}
 	verifyLeaf(t, readCertificate(t, filepath.Join(ca, rootName)), leaf, "app.example.test", x509.ExtKeyUsageClientAuth)
 	if leaf.IsCA || len(leaf.DNSNames) != 1 || len(leaf.IPAddresses) != 1 || len(leaf.ExtKeyUsage) != 1 {
 		t.Fatalf("unexpected issued CSR extension set: %+v", leaf)

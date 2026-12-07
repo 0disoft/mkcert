@@ -3,12 +3,44 @@ package main
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestInvalidCSRSignaturePreventsIssuance(t *testing.T) {
+	dir, caDir := setupIssuance(t)
+	csrPath := writeTestCSR(t, dir, &x509.CertificateRequest{DNSNames: []string{"localhost"}})
+	block, _ := pem.Decode(readTestFile(t, csrPath))
+	if block == nil {
+		t.Fatal("could not decode the test CSR")
+	}
+	// The last byte belongs to the signature BIT STRING, outside the signed request body.
+	block.Bytes[len(block.Bytes)-1] ^= 1
+	tampered, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatalf("fixture must remain a parseable CSR: %v", err)
+	}
+	if err := tampered.CheckSignature(); err == nil {
+		t.Fatal("fixture must have an invalid signature")
+	}
+	if err := os.WriteFile(csrPath, pem.EncodeToMemory(block), 0644); err != nil {
+		t.Fatal(err)
+	}
+	certFile := filepath.Join(dir, "leaf.pem")
+	err = (&mkcert{installMode: true, csrPath: csrPath, certFile: certFile, ecdsa: true}).run(nil)
+	if err == nil || !strings.Contains(err.Error(), "invalid CSR signature") {
+		t.Fatalf("expected signature rejection, got %v", err)
+	}
+	for _, path := range []string{caDir, certFile} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid CSR changed %q: %v", path, err)
+		}
+	}
+}
 
 func TestCSRInputSizeLimitPrecedesIssuance(t *testing.T) {
 	dir, caDir := setupIssuance(t)
