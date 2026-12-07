@@ -134,7 +134,45 @@ func writeFiles(outputs []outputFile) error {
 	return writeFilesWithRollback(outputs, nil)
 }
 
-// Stage every file before replacing any destination. Renewal also supplies a
+func writePEMPair(outputs []outputFile) error {
+	certPath := outputs[0].path
+	if err := validateOutput(certPath); err != nil {
+		return err
+	}
+	info, err := os.Stat(certPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return writeFilesWithRollback(outputs, func() error { return os.Remove(certPath) })
+	}
+	if err != nil {
+		return fmt.Errorf("inspect certificate before publishing the PEM pair: %w", err)
+	}
+	original, err := os.ReadFile(certPath)
+	if err != nil {
+		return fmt.Errorf("back up certificate before publishing the PEM pair: %w", err)
+	}
+	backup, err := stageOutput(outputFile{path: certPath, data: original, mode: 0600})
+	if err != nil {
+		return err
+	}
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			_ = os.Remove(backup)
+		}
+	}()
+	return writeFilesWithRollback(outputs, func() error {
+		if err := os.Rename(backup, certPath); err != nil {
+			keepBackup = true
+			return fmt.Errorf("restore previous certificate from %q: %w", backup, err)
+		}
+		if err := os.Chmod(certPath, info.Mode().Perm()); err != nil {
+			return fmt.Errorf("restore previous certificate permissions: %w", err)
+		}
+		return nil
+	})
+}
+
+// Stage every file before replacing any destination. PEM pairs also supply a
 // way to restore its first file if publication of the second file fails.
 func writeFilesWithRollback(outputs []outputFile, rollback func() error) error {
 	staged := make([]string, len(outputs))

@@ -10,37 +10,49 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestEnsureRestoresCertWhenWindowsKeyPublicationFails(t *testing.T) {
-	dir := t.TempDir()
-	cert := filepath.Join(dir, "cert.pem")
-	key := filepath.Join(dir, "key.pem")
-	previous := []outputFile{{cert, []byte("old cert"), 0644}, {key, []byte("old key"), 0600}}
-	if err := writeFiles(previous); err != nil {
-		t.Fatal(err)
-	}
+func TestPEMCommandRestoresCertWhenWindowsKeyPublicationFails(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ensure bool
+	}{{"ordinary issuance", false}, {"ensure renewal", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := setupIssuance(t)
+			cert := filepath.Join(dir, "cert.pem")
+			key := filepath.Join(dir, "key.pem")
+			m := &mkcert{ecdsa: true, certFile: cert, keyFile: key}
+			if err := m.run([]string{"localhost"}); err != nil {
+				t.Fatal(err)
+			}
+			oldCert, oldKey := readTestFile(t, cert), readTestFile(t, key)
 
-	keyPath, err := windows.UTF16PtrFromString(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handle, err := windows.CreateFile(keyPath, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer windows.CloseHandle(handle)
+			keyPath, err := windows.UTF16PtrFromString(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle, err := windows.CreateFile(keyPath, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+				nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(handle)
 
-	err = writeEnsuredPair([]outputFile{{cert, []byte("replacement cert"), 0644}, {key, []byte("replacement key"), 0600}})
-	if err == nil || !strings.Contains(err.Error(), "after writing 1 of 2 outputs") {
-		t.Fatalf("expected a failure after publishing the certificate: %v", err)
-	}
-	for _, old := range previous {
-		if !bytes.Equal(readTestFile(t, old.path), old.data) {
-			t.Fatalf("original file was not preserved: %s", old.path)
-		}
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("unexpected staged files: %v, %v", entries, err)
+			replacement := &mkcert{ecdsa: true, client: true, ensureMode: tc.ensure, certFile: cert, keyFile: key}
+			err = replacement.run([]string{"localhost"})
+			if err == nil || !strings.Contains(err.Error(), "after writing 1 of 2 outputs") {
+				t.Fatalf("expected a failure after publishing the certificate: %v", err)
+			}
+			if !bytes.Equal(readTestFile(t, cert), oldCert) || !bytes.Equal(readTestFile(t, key), oldKey) {
+				t.Fatal("original PEM pair was not preserved")
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".mkcert-") && entry.Name() != ensureLockName {
+					t.Fatalf("unexpected staged file: %s", entry.Name())
+				}
+			}
+		})
 	}
 }
