@@ -43,6 +43,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.StringVar(&command.publicUntrust, "untrust-ca", "", "")
 	flags.StringVar(&command.expectedSHA256, "sha256", "", "")
 	flags.StringVar(&command.rotateAction, "rotate-ca", "", "")
+	flags.BoolVar(&command.checkRotationTrust, "check-trust", false, "")
 	flags.StringVar(&command.nextCAROOT, "next-caroot", "", "")
 	flags.IntVar(&command.days, "days", 0, "")
 	if err := flags.Parse(args); err != nil {
@@ -55,7 +56,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
-	if supplied["trust-ca"] || supplied["untrust-ca"] || supplied["rotate-ca"] || supplied["sha256"] || supplied["next-caroot"] {
+	if supplied["trust-ca"] || supplied["untrust-ca"] || supplied["rotate-ca"] || supplied["sha256"] || supplied["next-caroot"] || supplied["check-trust"] {
 		return c.validateCACommand(supplied)
 	}
 	if c.jsonOutput && !c.statusMode && !c.ensureMode && !c.diagnoseMode && !c.planMode && c.configFile == "" {
@@ -146,6 +147,9 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 }
 
 func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
+	if supplied["check-trust"] && c.rotateAction != "status" {
+		return fmt.Errorf("-check-trust requires -rotate-ca status")
+	}
 	if len(c.args) != 0 {
 		return fmt.Errorf("CA management commands do not take positional arguments")
 	}
@@ -165,7 +169,9 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 				return fmt.Errorf("-rotate-ca retire requires the old CA's -sha256 fingerprint")
 			}
 			allowed = append(allowed, "sha256")
-		case "status", "activate", "rollback":
+		case "status":
+			allowed = append(allowed, "check-trust")
+		case "activate", "rollback":
 		default:
 			return fmt.Errorf("-rotate-ca requires prepare, status, activate, rollback, or retire")
 		}

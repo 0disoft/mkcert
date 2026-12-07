@@ -50,6 +50,7 @@ func TestReleaseArtifact(t *testing.T) {
 	if matches != 1 {
 		t.Fatalf("checksum missing, duplicated or incorrect for %s", name)
 	}
+	t.Logf("release commit=%s asset=%s sha256=%s", os.Getenv("GITHUB_SHA"), name, sum)
 	if runtime.GOOS != "windows" {
 		// Uploading the release files as a workflow artifact strips executable bits.
 		if err := os.Chmod(asset, 0755); err != nil {
@@ -282,6 +283,124 @@ func TestReleaseArtifact(t *testing.T) {
 		verifyLeafTrust()
 		expect(other, true, true, "ready")
 	}
+	testNativeRotation(t, workdir, run)
+	expect(other, true, true, "ready")
+}
+
+func testNativeRotation(t *testing.T, workdir string, run func(string, string, ...string) []byte) {
+	t.Helper()
+	type row struct {
+		Registered  *bool
+		Trusted     *bool
+		Ownership   string
+		Disposition string
+	}
+	type rotationStatus struct {
+		Phase     string
+		LiveTrust []struct {
+			Role   string
+			State  string
+			Stores []row
+		} `json:"live_trust"`
+		Retirement *struct{ Stores []row }
+	}
+	for _, managed := range []bool{true, false} {
+		old := filepath.Join(workdir, fmt.Sprintf("rotation-old-%t", managed))
+		next := filepath.Join(workdir, fmt.Sprintf("rotation-next-%t", managed))
+		run(old, "none", "-ecdsa", "-install")
+		oldPEM := readReleaseFile(t, filepath.Join(old, "rootCA.pem"))
+		oldSHA := releaseCAFingerprint(t, oldPEM)
+		cleanupPublic := func(dir string) {
+			publicPEM, err := os.ReadFile(filepath.Join(dir, "rootCA.pem"))
+			if os.IsNotExist(err) {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash := releaseCAFingerprint(t, publicPEM)
+			if runtime.GOOS == "darwin" {
+				defer macCommand(t, false, "delete-certificate", "-Z", strings.ToUpper(hash), "/Library/Keychains/System.keychain")
+			}
+			run(dir, "system", "-untrust-ca", hash)
+		}
+		t.Cleanup(func() { cleanupPublic(next) })
+		t.Cleanup(func() { cleanupPublic(old) })
+
+		ownership, disposition := "owned", "removed"
+		if managed {
+			run(old, "system", "-trust-ca", filepath.Join(old, "rootCA.pem"), "-sha256", oldSHA)
+		} else {
+			ownership, disposition = "unrecorded", "preserved_existing"
+			// The original CAROOT will point to the new CA for normal commands.
+			// Clean up the unowned fixture through a separate public-only directory.
+			fixture := t.TempDir()
+			if err := os.WriteFile(filepath.Join(fixture, "rootCA.pem"), oldPEM, 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { run(fixture, "system", "-uninstall") })
+			run(old, "system", "-install")
+		}
+		expectTrust := func(phase, owner string, oldRegistered, oldTrusted bool) rotationStatus {
+			t.Helper()
+			raw := run(old, "none", "-rotate-ca", "status", "-check-trust", "-json")
+			var status rotationStatus
+			if err := json.Unmarshal(raw, &status); err != nil {
+				t.Fatalf("invalid rotation status %s: %v", raw, err)
+			}
+			if status.Phase != phase || len(status.LiveTrust) != 2 {
+				t.Fatalf("unexpected rotation phase or CA count: %s", raw)
+			}
+			for i, want := range []struct {
+				role, owner         string
+				registered, trusted bool
+			}{{"old", owner, oldRegistered, oldTrusted}, {"next", "owned", true, true}} {
+				got := status.LiveTrust[i]
+				if got.Role != want.role || got.State != "checked" || len(got.Stores) != 1 {
+					t.Fatalf("unexpected trust check: %s", raw)
+				}
+				store := got.Stores[0]
+				if store.Registered == nil || *store.Registered != want.registered ||
+					store.Trusted == nil || *store.Trusted != want.trusted || store.Ownership != want.owner {
+					t.Fatalf("unexpected store trust: %s", raw)
+				}
+			}
+			return status
+		}
+		expectIssuer := func(want string) {
+			t.Helper()
+			if got := releaseCAFingerprint(t, run(old, "none", "-export-ca")); got != want {
+				t.Fatalf("active CA = %s, want %s", got, want)
+			}
+		}
+		run(old, "system", "-rotate-ca", "prepare", "-ecdsa", "-next-caroot", next)
+		expectTrust("prepared", ownership, true, true)
+		expectIssuer(oldSHA)
+		nextSHA := releaseCAFingerprint(t, readReleaseFile(t, filepath.Join(next, "rootCA.pem")))
+		run(old, "system", "-rotate-ca", "activate")
+		expectIssuer(nextSHA)
+		run(old, "system", "-rotate-ca", "rollback")
+		expectIssuer(oldSHA)
+		run(old, "system", "-rotate-ca", "activate")
+		run(old, "system", "-rotate-ca", "retire", "-sha256", oldSHA)
+		status := expectTrust("retired", "unrecorded", !managed, !managed)
+		if status.Retirement == nil || len(status.Retirement.Stores) != 1 ||
+			status.Retirement.Stores[0].Disposition != disposition {
+			t.Fatalf("unexpected retirement record: %+v", status.Retirement)
+		}
+		run(old, "system", "-rotate-ca", "retire", "-sha256", oldSHA)
+		expectIssuer(nextSHA)
+		t.Logf("native CA rotation passed with managed=%t, old CA outcome=%s", managed, disposition)
+	}
+}
+
+func releaseCAFingerprint(t *testing.T, raw []byte) string {
+	t.Helper()
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		t.Fatal("could not decode the test CA")
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(block.Bytes))
 }
 
 func macCommand(t *testing.T, required bool, args ...string) {

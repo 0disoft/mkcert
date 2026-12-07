@@ -7,7 +7,6 @@ on:
       version:
         description: Version to build and validate without creating a release
         required: true
-        default: v1.11.0
         type: string
 
 permissions:
@@ -70,7 +69,7 @@ jobs:
           MKCERT_RELEASE_DIR: ${{ runner.temp }}/mkcert-release
           MKCERT_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
           MKCERT_TEST_DISPOSABLE_TRUST: ${{ runner.os != 'Linux' && '1' || '0' }}
-        run: go test -mod=readonly -count=1 -run '^TestReleaseArtifact$' ./tests
+        run: go test -mod=readonly -count=1 -v -run '^TestReleaseArtifact$' ./tests
       - name: Verify Linux trust rollback in a private namespace
         if: runner.os == 'Linux'
         run: sudo -- bash tests/linux_trust_rollback.sh "$RUNNER_TEMP/mkcert-release/mkcert-$RELEASE_VERSION-${{ matrix.asset }}"

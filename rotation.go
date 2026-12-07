@@ -36,8 +36,10 @@ type rotationOwner struct {
 
 type rotationReport struct {
 	rotationState
-	ActiveDir string             `json:"active_caroot"`
-	Trust     *publicTrustReport `json:"trust,omitempty"`
+	ActiveDir  string                `json:"active_caroot"`
+	Trust      *publicTrustReport    `json:"trust,omitempty"`
+	LiveTrust  []rotationTrustReport `json:"live_trust,omitempty"`
+	Retirement *rotationRetirement   `json:"retirement,omitempty"`
 }
 
 func (r rotationState) usesNext() bool {
@@ -149,6 +151,9 @@ func (m *mkcert) runRotation(stdout io.Writer) error {
 	if err == nil && report.Trust != nil {
 		err = writePublicTrustReport(stdout, *report.Trust)
 	}
+	if err == nil {
+		err = writeRotationTrust(stdout, report)
+	}
 	return errors.Join(actionErr, err)
 }
 
@@ -175,7 +180,12 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		switch m.rotateAction {
 		case "status":
-			return rotationReport{rotationState: rotationState{Version: 1, OldDir: base, Phase: "idle"}, ActiveDir: base}, nil
+			report := rotationReport{rotationState: rotationState{Version: 1, OldDir: base, Phase: "idle"}, ActiveDir: base}
+			if m.checkRotationTrust {
+				report.LiveTrust = []rotationTrustReport{{Role: "old", State: "not_prepared", Stores: []publicTrustResult{}},
+					{Role: "next", State: "not_prepared", Stores: []publicTrustResult{}}}
+			}
+			return report, nil
 		case "prepare":
 			state, err = m.startRotation(base)
 		default:
@@ -188,6 +198,7 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 	report := rotationReport{rotationState: state, ActiveDir: state.OldDir}
 	switch m.rotateAction {
 	case "status":
+		err = report.inspectStatus(m.checkRotationTrust)
 	case "prepare":
 		err = m.prepareRotation(&report)
 	case "activate":
@@ -331,7 +342,7 @@ func (m *mkcert) prepareRotation(report *rotationReport) error {
 	if err != nil {
 		return err
 	}
-	trust, err := changePublicTrust(state.NextSHA, ca, selection, false)
+	trust, err := changePublicTrust(state.NextSHA, ca, selection, false, nil)
 	report.Trust = &trust
 	if err != nil {
 		return err
@@ -402,7 +413,7 @@ func (m *mkcert) retireRotation(report *rotationReport) error {
 		return fmt.Errorf("retirement requires the recorded old CA fingerprint")
 	}
 	if state.Phase == "retired" {
-		return nil
+		return report.inspectStatus(false)
 	}
 	if state.Phase != "active" && state.Phase != "retiring" {
 		return fmt.Errorf("activate the next CA and update its consumers before retirement")
@@ -418,34 +429,5 @@ func (m *mkcert) retireRotation(report *rotationReport) error {
 	if err := state.verifyTrust(next); err != nil {
 		return err
 	}
-	if err := state.setPhase("retiring"); err != nil {
-		return err
-	}
-	trust, err := changePublicTrust(expected, nil, nil, false)
-	report.Trust = &trust
-	if err != nil {
-		return err
-	}
-	// Retirement owns only recorded entries. Report visible old trust in
-	// other locations so an existing administrator entry is not mistaken
-	// for one that this command removed.
-	processed := make(map[trustLocation]bool, len(trust.Stores))
-	for _, row := range trust.Stores {
-		processed[trustLocation{row.Store, row.Path}] = true
-	}
-	selection := make(trustSelection)
-	for _, loc := range state.Verified {
-		selection[loc.Store] = true
-	}
-	for _, target := range managedTargets(old, selection, true) {
-		if processed[target.publicLocation()] {
-			continue
-		}
-		result := target.apply(checkTrust, true)
-		if (result.Trusted != nil && *result.Trusted) || (result.Registered != nil && *result.Registered) {
-			result.State, result.Detail = "preserved", "no confirmed ownership for this old CA entry"
-			report.Trust.Stores = append(report.Trust.Stores, publicTrustResult{trustResult: result, Scope: trustScope(target.store)})
-		}
-	}
-	return state.setPhase("retired")
+	return report.retireOldTrust(old)
 }

@@ -95,10 +95,10 @@ func TestPublicTrustTracksOnlyNewEntriesAndResumesRemoval(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "receipt.json")
 	report := publicTrustReport{Version: 1, SHA256: hash}
 	targets := []trustTarget{existing, newTarget}
-	if plan, err := applyPublicTrust(report, &receipt, path, targets, false, true); err != nil || plan.Stores[1].State != "would_register" || added {
+	if plan, err := applyPublicTrust(report, &receipt, path, targets, false, true, nil); err != nil || plan.Stores[1].State != "would_register" || added {
 		t.Fatalf("unexpected registration plan: %+v, %v", plan, err)
 	}
-	if result, err := applyPublicTrust(report, &receipt, path, targets, false, false); err != nil ||
+	if result, err := applyPublicTrust(report, &receipt, path, targets, false, false, nil); err != nil ||
 		result.Stores[0].Owned || !result.Stores[1].Owned || !added {
 		t.Fatalf("unexpected registration: %+v, %v", result, err)
 	}
@@ -106,7 +106,7 @@ func TestPublicTrustTracksOnlyNewEntriesAndResumesRemoval(t *testing.T) {
 	if err != nil || len(persisted.Entries) != 1 || !persisted.owns(newTarget.publicLocation()) {
 		t.Fatalf("unexpected receipt: %+v, %v", persisted, err)
 	}
-	if _, err := applyPublicTrust(report, &persisted, path, targets, true, false); err == nil || !added {
+	if _, err := applyPublicTrust(report, &persisted, path, targets, true, false, nil); err == nil || !added {
 		t.Fatalf("unexpected removal error: %v", err)
 	}
 	persisted, _, err = loadTrustReceipt(path, hash)
@@ -114,7 +114,7 @@ func TestPublicTrustTracksOnlyNewEntriesAndResumesRemoval(t *testing.T) {
 		t.Fatalf("lost ownership after removal failed: %+v, %v", persisted, err)
 	}
 	failRemove = false
-	if result, err := applyPublicTrust(report, &persisted, path, targets, true, false); err != nil ||
+	if result, err := applyPublicTrust(report, &persisted, path, targets, true, false, nil); err != nil ||
 		added || len(result.Stores) != 1 || result.Stores[0].State != "removed" || len(persisted.Entries) != 0 {
 		t.Fatalf("unexpected removal: %+v, %v", result, err)
 	}
@@ -129,8 +129,9 @@ func TestPublicTrustPreservesUnconfirmedRegistration(t *testing.T) {
 	}}
 	var receipt publicTrustReceipt
 	receipt.setOwnership(target.publicLocation(), "pending")
-	result := applyPublicTrustTarget(target, &receipt, filepath.Join(t.TempDir(), "receipt.json"), true, false)
-	if result.State != "preserved" || result.Owned || len(receipt.Entries) != 1 {
+	result := removePublicTrustTarget(target, &receipt, false)
+	if result.State != "preserved" || result.Disposition != "preserved_unconfirmed" ||
+		result.Owned || result.Ownership != "pending" || len(receipt.Entries) != 1 {
 		t.Fatalf("unexpected unconfirmed removal result: %+v", result)
 	}
 }

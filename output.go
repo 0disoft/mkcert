@@ -105,7 +105,8 @@ func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
 		if strings.EqualFold(base, ensureLockName) {
 			return nil, fmt.Errorf("output %q would replace a certificate renewal lock", path)
 		}
-		if strings.EqualFold(base, rotationStateName) || strings.EqualFold(base, rotationLockName) || strings.EqualFold(base, rotationOwnerName) {
+		if strings.EqualFold(base, rotationStateName) || strings.EqualFold(base, rotationLockName) ||
+			strings.EqualFold(base, rotationOwnerName) || strings.EqualFold(base, rotationRetirementName) {
 			return nil, fmt.Errorf("output %q would replace CA rotation state", path)
 		}
 		if runtime.GOOS == "windows" && (!filepath.IsLocal(base) || strings.TrimRight(base, " .") != base) {

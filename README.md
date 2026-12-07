@@ -412,6 +412,7 @@ profiles and Java targets the configured `JAVA_HOME` keystore.
 Per-user receipts record the exact entries added. Removal loads those
 receipts by fingerprint and revisits their recorded stores. Existing
 entries and changes whose ownership could not be confirmed are preserved.
+The JSON field `ownership` reports `owned`, `pending` or `unrecorded`.
 Store errors are reported individually. Rerun the operation once the store
 is available. The issuing CA and key stay at their existing `CAROOT`.
 
@@ -424,7 +425,7 @@ the next CA.
 
 ```sh
 mkcert -rotate-ca prepare -next-caroot "$next_caroot" -json
-mkcert -rotate-ca status -json
+mkcert -rotate-ca status -check-trust -json
 mkcert -rotate-ca activate
 mkcert -plan -config mkcert.json -json
 mkcert -config mkcert.json
@@ -434,6 +435,13 @@ mkcert -config mkcert.json
 that both roots are trusted in the applicable selected stores. If it stops,
 run `mkcert -rotate-ca prepare` again from the same original `CAROOT`. The
 next CA keeps its signing key and any fingerprint already recorded.
+
+`status` reports the saved rotation phase and active CA. Add `-check-trust`
+to inspect both public roots in the selected and recorded stores without
+reading signing keys or changing trust. Per-store results distinguish an
+exact registration from effective trust, which can come from another
+entry. A check failure returns a nonzero exit code and keeps the available
+results and error details in the report.
 
 `activate` switches normal commands, including `-CAROOT`, `-ensure` and
 `-config`, to the new CA. Reissue the affected certificates and reload your
@@ -453,6 +461,12 @@ their respective trust stores. Both CA directories and signing keys are
 kept. An interrupted retirement resumes with the same command. Rollback is
 available up to the start of retirement. For another rotation, use the
 current issuing directory as the original `CAROOT` for that rotation.
+
+After retirement starts, `status -json` includes the last recorded outcome
+for each checked store under `retirement`, including across retries.
+`disposition` is `removed`, `already_absent`, `preserved_existing`,
+`preserved_unconfirmed` or `recheck_required`. Use `-check-trust` to
+check the current trust state after a removal or an external change.
 
 ### Using the root with Node.js
 
@@ -483,8 +497,9 @@ no output file specified, `mkcert -export-ca` writes the PEM to stdout. You
 can check the CA's SHA-256 fingerprint with `mkcert -status -json`.
 
 - **Another machine or a Windows browser accessing a WSL server:** transfer
-  `rootCA.pem` to the machine running the browser, set `CAROOT` there to the
-  directory containing the file, and run `mkcert -install` there.
+  the public `rootCA.pem` to the machine running the browser. Independently
+  verify the fingerprint, then run
+  `mkcert -trust-ca rootCA.pem -sha256 FINGERPRINT` on that machine.
 - **A client running in a container:** mount the file into the container
   and use it with the client's CA setting, such as
   `curl --cacert /certs/rootCA.pem https://dev.example.test`.
@@ -496,7 +511,7 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
 To verify the release build locally, run
-`bash scripts/build-release.sh v1.11.0 /tmp/mkcert-release` on Linux using
+`bash scripts/build-release.sh v0.12.0 /tmp/mkcert-release` on Linux using
 Go 1.27.4 and a fresh output directory. The script checks the build host's
 binary version and the SHA-256 manifest for all seven binaries.
 
@@ -504,10 +519,12 @@ The **Prepare release** workflow can be run manually to build the assets
 and validate the same binaries on hosted Linux, macOS, and Windows runners.
 It checks the artifact hash, diagnostic schema, issuance plans, project
 certificate reuse, and public CA previews.
-It also checks trust installation and removal with disposable roots in
-Ubuntu, Windows, and macOS. Ubuntu also exercises rollback,
-public CA ownership, and interruption recovery during CA rotation in a
-private mount namespace.
+The smoke logs identify the commit, asset name and SHA-256. Ubuntu,
+Windows and macOS exercise CA preparation, activation, rollback and
+retirement using disposable roots and check that existing unowned
+registrations are preserved. The Ubuntu check exercises interruption
+recovery in a private mount namespace. A local Windows system-store test
+may require approving the disposable certificate in the Windows dialog.
 
 Pushing a version tag runs the same verification and prepares a GitHub
 **draft** release after the checks succeed. Review the draft and its assets

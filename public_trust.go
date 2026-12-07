@@ -36,8 +36,10 @@ type publicTrustReceipt struct {
 
 type publicTrustResult struct {
 	trustResult
-	Scope string `json:"scope"`
-	Owned bool   `json:"owned"`
+	Scope       string `json:"scope"`
+	Owned       bool   `json:"owned"`
+	Ownership   string `json:"ownership"`
+	Disposition string `json:"disposition,omitempty"`
 }
 
 type publicTrustReport struct {
@@ -113,6 +115,14 @@ func publicTrustStateDir() (string, error) {
 	return filepath.Join(filepath.Dir(base), "mkcert-trust"), nil
 }
 
+func publicTrustReceiptPath(hash string) (string, error) {
+	dir, err := publicTrustStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, hash+".json"), nil
+}
+
 func trustScope(store string) string {
 	switch store {
 	case "system":
@@ -175,8 +185,33 @@ func (r *publicTrustReceipt) setOwnership(location trustLocation, state string) 
 	}
 }
 
+func (r *publicTrustReceipt) ownership(location trustLocation) string {
+	for _, entry := range r.Entries {
+		if entry.trustLocation == location {
+			return entry.State
+		}
+	}
+	return "unrecorded"
+}
+
 func (r *publicTrustReceipt) owns(location trustLocation) bool {
-	return slices.Contains(r.Entries, trustOwnership{location, "owned"})
+	return r.ownership(location) == "owned"
+}
+
+func describePublicTrust(result trustResult, receipt *publicTrustReceipt) publicTrustResult {
+	ownership := receipt.ownership(trustLocation{result.Store, result.Path})
+	return publicTrustResult{trustResult: result, Scope: trustScope(result.Store), Ownership: ownership, Owned: ownership == "owned"}
+}
+
+func saveTrustOwnership(receipt *publicTrustReceipt, path string, location trustLocation, state string) error {
+	next := *receipt
+	next.Entries = slices.Clone(receipt.Entries)
+	next.setOwnership(location, state)
+	if err := writeCAState(path, &next); err != nil {
+		return err
+	}
+	*receipt = next
+	return nil
 }
 
 func (m *mkcert) runPublicTrust(stdout io.Writer) error {
@@ -196,7 +231,7 @@ func (m *mkcert) publicTrust() (publicTrustReport, error) {
 		if err != nil {
 			return publicTrustReport{}, err
 		}
-		return changePublicTrust(hash, nil, nil, m.planMode)
+		return changePublicTrust(hash, nil, nil, m.planMode, nil)
 	}
 	hash, err := parseFingerprint(m.expectedSHA256)
 	if err != nil {
@@ -210,15 +245,14 @@ func (m *mkcert) publicTrust() (publicTrustReport, error) {
 	if err != nil {
 		return publicTrustReport{}, err
 	}
-	return changePublicTrust(hash, ca, selection, m.planMode)
+	return changePublicTrust(hash, ca, selection, m.planMode, nil)
 }
 
-func changePublicTrust(hash string, ca *x509.Certificate, selection trustSelection, preview bool) (publicTrustReport, error) {
-	dir, err := publicTrustStateDir()
+func changePublicTrust(hash string, ca *x509.Certificate, selection trustSelection, preview bool, observeRemoval func(publicTrustResult) error) (publicTrustReport, error) {
+	path, err := publicTrustReceiptPath(hash)
 	if err != nil {
 		return publicTrustReport{}, err
 	}
-	path := filepath.Join(dir, hash+".json")
 	report := publicTrustReport{Version: 1, SHA256: hash, Action: "register", Stores: []publicTrustResult{}}
 	remove := ca == nil
 	if remove {
@@ -235,7 +269,7 @@ func changePublicTrust(hash string, ca *x509.Certificate, selection trustSelecti
 				return report, err
 			}
 		}
-		unlock, err := lockCAState(filepath.Join(dir, ".mkcert-trust.lock"))
+		unlock, err := lockCAState(filepath.Join(filepath.Dir(path), ".mkcert-trust.lock"))
 		if err != nil {
 			return report, err
 		}
@@ -258,10 +292,10 @@ func changePublicTrust(hash string, ca *x509.Certificate, selection trustSelecti
 		}
 	}
 	targets := managedTargets(ca, selection, remove)
-	return applyPublicTrust(report, &receipt, path, targets, remove, preview)
+	return applyPublicTrust(report, &receipt, path, targets, remove, preview, observeRemoval)
 }
 
-func applyPublicTrust(report publicTrustReport, receipt *publicTrustReceipt, path string, targets []trustTarget, remove, preview bool) (publicTrustReport, error) {
+func applyPublicTrust(report publicTrustReport, receipt *publicTrustReceipt, path string, targets []trustTarget, remove, preview bool, observeRemoval func(publicTrustResult) error) (publicTrustReport, error) {
 	index := make(map[trustLocation]trustTarget, len(targets))
 	for _, target := range targets {
 		index[target.publicLocation()] = target
@@ -278,14 +312,32 @@ func applyPublicTrust(report publicTrustReport, receipt *publicTrustReceipt, pat
 	}
 	for _, location := range selections {
 		target, found := index[location]
-		if !found {
-			report.Stores = append(report.Stores, publicTrustResult{
-				trustResult: trustResult{Store: location.Store, Path: location.Path, State: "error", Detail: "recorded store is unavailable"},
-				Scope:       trustScope(location.Store), Owned: receipt.owns(location),
-			})
-			continue
+		var result publicTrustResult
+		switch {
+		case !found:
+			result = describePublicTrust(trustResult{Store: location.Store, Path: location.Path, State: "error", Detail: "recorded store is unavailable"}, receipt)
+			result.Disposition = "recheck_required"
+		case remove:
+			result = removePublicTrustTarget(target, receipt, preview)
+		default:
+			result = registerPublicTrustTarget(target, receipt, path, preview)
 		}
-		result := applyPublicTrustTarget(target, receipt, path, remove, preview)
+		if remove && !preview {
+			// Save the outcome before forgetting which store this CA owned.
+			if observeRemoval != nil {
+				if err := observeRemoval(result); err != nil {
+					report.Stores = append(report.Stores, result)
+					return report, err
+				}
+			}
+			if result.State == "removed" || result.State == "already_absent" {
+				if err := saveTrustOwnership(receipt, path, location, ""); err != nil {
+					result.State, result.Detail = "error", err.Error()
+				} else {
+					result.Owned, result.Ownership = false, "unrecorded"
+				}
+			}
+		}
 		report.Stores = append(report.Stores, result)
 	}
 	var failed []trustResult
@@ -295,44 +347,42 @@ func applyPublicTrust(report publicTrustReport, receipt *publicTrustReceipt, pat
 	return report, trustFailures(failed)
 }
 
-func applyPublicTrustTarget(t trustTarget, receipt *publicTrustReceipt, path string, remove, preview bool) publicTrustResult {
-	location := t.publicLocation()
-	result := publicTrustResult{trustResult: t.apply(checkTrust, true), Scope: trustScope(t.store), Owned: receipt.owns(location)}
+func removePublicTrustTarget(t trustTarget, receipt *publicTrustReceipt, preview bool) publicTrustResult {
+	result := describePublicTrust(t.apply(checkTrust, true), receipt)
 	if result.State == "error" || result.State == "not_applicable" {
-		if remove && result.State == "not_applicable" {
-			result.State = "error"
+		result.State, result.Disposition = "error", "recheck_required"
+		return result
+	}
+	switch {
+	case *result.Registered && !result.Owned:
+		result.State, result.Detail = "preserved", "creation of this trust entry was not confirmed"
+		result.Disposition = "preserved_unconfirmed"
+	case !*result.Registered:
+		result.State, result.Disposition = "already_absent", "already_absent"
+		if *result.Trusted {
+			result.Disposition = "preserved_existing"
 		}
+	case preview:
+		result.State = "would_remove"
+	default:
+		log.Printf("Removing recorded CA %s from %s %q (%s)", receipt.SHA256, t.store, t.path, result.Scope)
+		result.trustResult = t.apply(uninstallTrust, true)
+		result.Disposition = result.State
+		if result.State == "error" {
+			result.Disposition = "recheck_required"
+		}
+	}
+	return result
+}
+
+func registerPublicTrustTarget(t trustTarget, receipt *publicTrustReceipt, path string, preview bool) publicTrustResult {
+	location := t.publicLocation()
+	result := describePublicTrust(t.apply(checkTrust, true), receipt)
+	if result.State == "error" || result.State == "not_applicable" {
 		return result
 	}
 	fail := func(err error) publicTrustResult {
 		result.State, result.Detail = "error", err.Error()
-		return result
-	}
-	if remove {
-		switch {
-		case *result.Registered && !result.Owned:
-			result.State, result.Detail = "preserved", "creation of this trust entry was not confirmed"
-			return result
-		case preview && *result.Registered:
-			result.State = "would_remove"
-		case preview:
-			result.State = "already_absent"
-		default:
-			if *result.Registered {
-				log.Printf("Removing recorded CA %s from %s %q (%s)", receipt.SHA256, t.store, t.path, result.Scope)
-				result.trustResult = t.apply(uninstallTrust, true)
-				if result.State == "error" {
-					return result
-				}
-			} else {
-				result.State = "already_absent"
-			}
-			receipt.setOwnership(location, "")
-			if err := writeCAState(path, receipt); err != nil {
-				return fail(err)
-			}
-			result.Owned = false
-		}
 		return result
 	}
 	if *result.Trusted {
@@ -349,18 +399,17 @@ func applyPublicTrustTarget(t trustTarget, receipt *publicTrustReceipt, path str
 		return fail(fmt.Errorf("this store does not support recording new CA entries"))
 	}
 	log.Printf("Registering public CA %s in %s %q (%s)", receipt.SHA256, t.store, t.path, result.Scope)
-	receipt.setOwnership(location, "pending")
-	if err := writeCAState(path, receipt); err != nil {
+	if err := saveTrustOwnership(receipt, path, location, "pending"); err != nil {
 		return fail(err)
 	}
+	result.Owned, result.Ownership = false, "pending"
 	added, changeErr := t.installNew()
 	result.trustResult = t.apply(checkTrust, true)
 	if added {
-		receipt.setOwnership(location, "owned")
-		if err := writeCAState(path, receipt); err != nil {
+		if err := saveTrustOwnership(receipt, path, location, "owned"); err != nil {
 			return fail(errors.Join(changeErr, err))
 		}
-		result.Owned = true
+		result.Owned, result.Ownership = true, "owned"
 	}
 	if changeErr != nil {
 		return fail(changeErr)

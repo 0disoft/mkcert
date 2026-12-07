@@ -150,6 +150,22 @@ run("-export-ca", "-cert-file", str(next_ca / "rootCA.pem"), expected_exit=1)
 assert json.loads(run("-status", "-json", env=dict(os.environ, CAROOT=str(next_ca))).stdout)["stores"][0]["trusted"]
 expect_state(False, True)
 
+def rotation_status(*flags, expected_exit=0):
+    return json.loads(run("-rotate-ca", "status", "-json", *flags, expected_exit=expected_exit).stdout)
+
+def live_store(status, role, root_hash, registered, trusted, ownership):
+    report = next(ca for ca in status["live_trust"] if ca["role"] == role)
+    assert report["state"] == "checked" and report["fingerprint_sha256"] == root_hash, report
+    row, = report["stores"]
+    assert (row["store"], row["scope"]) == ("system", "system_administrator"), row
+    assert (row["registered"], row["trusted"], row["ownership"]) == (registered, trusted, ownership), row
+
+assert "live_trust" not in rotation_status()
+status = rotation_status("-check-trust")
+assert status["phase"] == "prepared"
+live_store(status, "old", old_hash, True, True, "owned")
+live_store(status, "next", next_hash, True, True, "owned")
+
 out_flags = ("-cert-file", str(scratch / "rotation.pem"), "-key-file", str(scratch / "rotation-key.pem"), "-ecdsa", "localhost")
 assert json.loads(run("-ensure", "-json", *out_flags).stdout)["action"] == "created"
 run("-rotate-ca", "activate")
@@ -168,15 +184,37 @@ retire = ("-rotate-ca", "retire", "-sha256", old_hash, "-json")
 os.environ["PATH"] = str(scratch / "bin") + os.pathsep + native_path
 marker.touch()
 assert json.loads(run(*retire, expected_exit=1).stdout)["phase"] == "retiring"
+interrupted = rotation_status()["retirement"]["stores"]
+assert [row["disposition"] for row in interrupted] == ["recheck_required"], interrupted
 run("-rotate-ca", "rollback", expected_exit=1)
 os.environ["PATH"] = native_path
 retired = json.loads(run(*retire).stdout)
 assert retired["phase"] == "retired" and retired["trust"]["stores"][0]["state"] == "removed"
+status = rotation_status("-check-trust")
+assert status["phase"] == "retired"
+assert [row["disposition"] for row in status["retirement"]["stores"]] == ["removed"], status
+assert rotation_status()["retirement"] == status["retirement"] == retired["retirement"]
+live_store(status, "old", old_hash, False, False, "unrecorded")
+live_store(status, "next", next_hash, True, True, "owned")
 assert run("-CAROOT").stdout.strip() == str(next_ca)
 assert (old / "rootCA-key.pem").is_file()
 assert all(s["trusted"] for s in json.loads(run("-status", "-json", env=other_env).stdout)["stores"])
 assert public(run("-untrust-ca", old_hash, "-json")) == []
 assert public(run("-untrust-ca", next_hash, "-json"))[0]["state"] == "removed"
-print("Public trust ownership, interrupted CA preparation and retirement, activation and rollback verified")
+
+# The unrelated root was installed with the legacy command and has no
+# ownership receipt. It must survive retirement if later used as the old CA.
+os.environ["CAROOT"] = other_env["CAROOT"]
+legacy_hash = json.loads(run("-status", "-json").stdout)["ca"]["fingerprint_sha256"]
+legacy_next = scratch / "legacy-next"
+ready = json.loads(run(*prepare, "-ecdsa", "-next-caroot", str(legacy_next)).stdout)
+run("-rotate-ca", "activate")
+run("-rotate-ca", "retire", "-sha256", legacy_hash)
+status = rotation_status("-check-trust")
+assert status["phase"] == "retired"
+assert [row["disposition"] for row in status["retirement"]["stores"]] == ["preserved_existing"], status
+live_store(status, "old", legacy_hash, False, True, "unrecorded")
+assert public(run("-untrust-ca", ready["next_fingerprint_sha256"], "-json"))[0]["state"] == "removed"
+print("Public trust ownership, interrupted CA rotation and preservation of an unowned CA verified")
 PY
 NAMESPACE

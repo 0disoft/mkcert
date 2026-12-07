@@ -96,6 +96,7 @@ const advancedUsage = `Advanced options:
 	    Remove the recorded trust entries for that public CA.
 
 	-rotate-ca ACTION [-next-caroot DIR] [-sha256 FINGERPRINT] [-json]
+	-rotate-ca status [-check-trust] [-json]
 	    Prepare, inspect, activate, roll back, or retire a local CA rotation.
 
 	-CAROOT
@@ -162,6 +163,7 @@ type mkcert struct {
 	csrPath                                        string
 	publicTrustFile, publicUntrust, expectedSHA256 string
 	rotateAction, nextCAROOT                       string
+	checkRotationTrust                             bool
 	managedTrust                                   bool
 	recoverRotationCA                              bool
 
