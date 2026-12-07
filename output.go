@@ -151,10 +151,6 @@ func writePEMPair(outputs []outputFile) error {
 	if err != nil {
 		return fmt.Errorf("inspect certificate before publishing the PEM pair: %w", err)
 	}
-	restorePermissions, err := captureOutputPermissions(certPath, info.Mode().Perm())
-	if err != nil {
-		return fmt.Errorf("read previous certificate permissions: %w", err)
-	}
 	original, err := os.ReadFile(certPath)
 	if err != nil {
 		return fmt.Errorf("back up certificate before publishing the PEM pair: %w", err)
@@ -174,7 +170,7 @@ func writePEMPair(outputs []outputFile) error {
 			keepBackup = true
 			return fmt.Errorf("restore previous certificate from %q: %w", backup, err)
 		}
-		if err := restorePermissions(); err != nil {
+		if err := os.Chmod(certPath, info.Mode().Perm()); err != nil {
 			return fmt.Errorf("restore previous certificate permissions: %w", err)
 		}
 		return nil
@@ -222,7 +218,7 @@ func publishOutputs(outputs []outputFile, staged []string, rollback func() error
 }
 
 func stageOutput(output outputFile) (string, error) {
-	temp, err := createStagedFile(filepath.Dir(output.path), output.mode)
+	temp, err := os.CreateTemp(filepath.Dir(output.path), ".mkcert-*")
 	if err != nil {
 		return "", fmt.Errorf("stage %q: %w", output.path, err)
 	}
