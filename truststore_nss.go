@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -14,6 +15,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
+)
+
+const (
+	trustInspectTimeout = 30 * time.Second
+	trustChangeTimeout  = 90 * time.Second
 )
 
 func discoverCertutil() string {
@@ -141,8 +148,11 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 	sha256 := fingerprint(m.caCert.Raw)
 	// A matching nickname alone is insufficient: it may identify a different CA.
 	read := func() (present, matches bool, err error) {
-		out, err := exec.Command(path, "-L", "-d", profile, "-n", alias, "-a").CombinedOutput()
+		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-L", "-d", profile, "-n", alias, "-a")
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrWaitDelay) {
+				return false, false, commandError("certutil -L", out, err)
+			}
 			if bytes.Contains(out, []byte("SEC_ERROR_UNKNOWN_CERT")) || bytes.Contains(out, []byte("PR_FILE_NOT_FOUND_ERROR")) &&
 				bytes.Contains(out, []byte("Could not find cert:")) {
 				return false, false, nil
@@ -165,10 +175,13 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 			state.detail = "nickname belongs to a different certificate"
 			return state, nil
 		}
-		out, err := exec.Command(path, "-V", "-d", profile, "-u", "L", "-n", alias).CombinedOutput()
+		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-V", "-d", profile, "-u", "L", "-n", alias)
 		if err == nil {
 			state.trusted = true
 			return state, nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrWaitDelay) {
+			return state, commandError("certutil -V", out, err)
 		}
 		for _, reason := range []string{"SEC_ERROR_UNTRUSTED", "SEC_ERROR_EXPIRED", "SEC_ERROR_INADEQUATE", "SEC_ERROR_CA_CERT_INVALID",
 			"certificate is invalid:", "certificate is not valid:", "Certificate is not trusted"} {
@@ -205,16 +218,29 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 // Optional tools and their stores are discovered from the user's environment.
 // Run them with mkcert's current privileges.
 func runTrustTool(path string, args []string, input []byte) error {
-	cmd := exec.Command(path, args...)
-	if input != nil {
-		cmd.Stdin = bytes.NewReader(input)
-	}
-	out, err := cmd.CombinedOutput()
+	out, err := runTrustCommand(trustChangeTimeout, input, path, args...)
 	label := filepath.Base(path)
 	if len(args) > 0 {
 		label += " " + args[0]
 	}
 	return commandError(label, out, err)
+}
+
+func runTrustCommand(timeout time.Duration, input []byte, path string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, path, args...)
+	// Bound pipe draining even if a child of the tool still holds a pipe open.
+	cmd.WaitDelay = 2 * time.Second
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("%w: %w", ctx.Err(), err)
+	}
+	return out, err
 }
 
 func nssDatabasePaths(platform, home, dataHome string, includeInactive bool) []string {

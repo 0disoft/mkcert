@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -38,6 +39,23 @@ func testTrustCA(t *testing.T, name string) []byte {
 		t.Fatal(err)
 	}
 	return der
+}
+
+func TestTrustCommandDeadline(t *testing.T) {
+	const fixtureEnv = "MKCERT_TEST_SLOW_TRUST_TOOL"
+	if os.Getenv(fixtureEnv) == "1" {
+		time.Sleep(5 * time.Second)
+		return
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(fixtureEnv, "1")
+	if _, err := runTrustCommand(500*time.Millisecond, nil, executable, "-test.run=^TestTrustCommandDeadline$"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a command deadline error, got %v", err)
+	}
 }
 
 func TestTrustStatusDoesNotCreateOrLoadPrivateKey(t *testing.T) {

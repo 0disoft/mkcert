@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -49,9 +48,9 @@ func (m *mkcert) javaTarget() trustTarget {
 	alias := m.caUniqueName()
 	sha256 := fingerprint(m.caCert.Raw)
 	list := func() (javaEntries, error) {
-		out, err := exec.Command(tool, "-list", "-rfc",
+		out, err := runTrustCommand(trustInspectTimeout, nil, tool, "-list", "-rfc",
 			"-J-Duser.language=en", "-J-Duser.country=US",
-			"-keystore", target.path, "-storepass", javaStorePass).CombinedOutput()
+			"-keystore", target.path, "-storepass", javaStorePass)
 		if err != nil {
 			return javaEntries{}, commandError("keytool -list", out, err)
 		}
