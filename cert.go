@@ -229,6 +229,9 @@ func (m *mkcert) loadCA(create, signing bool) (bool, error) {
 }
 
 func (m *mkcert) loadCAKey() error {
+	if m.caCert.KeyUsage != 0 && m.caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return fmt.Errorf("%s key usage does not allow certificate signing", rootName)
+	}
 	keyPEM, err := os.ReadFile(filepath.Join(m.CAROOT, rootKeyName))
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
