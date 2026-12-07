@@ -75,6 +75,20 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 	if m.ensureMode {
 		return writeEnsuredPair(files)
 	}
+	if len(files) == 2 {
+		paths, err := m.validateOutputPaths(outputs)
+		if err != nil {
+			return err
+		}
+		unlock, err := lockPEMPair(paths)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		for i := range files {
+			files[i].path = paths[i]
+		}
+	}
 	if err := writeFiles(files); err != nil {
 		return err
 	}

@@ -241,7 +241,7 @@ expiration, when the current CA can let the new certificate last longer.
 An existing pair that passes these checks can be reused with just the
 public CA certificate. Creation or renewal requires the CA private key.
 `-ensure` accepts separate PEM outputs. Regular issuance still generates a
-new pair on each run. Concurrent `-ensure` writers coordinate through
+new pair on each run. Concurrent separate PEM writers coordinate through
 `.mkcert-ensure.lock` in their output directories.
 
 `-ensure -json` writes one object to stdout with `schema_version` (currently

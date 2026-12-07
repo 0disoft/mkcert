@@ -44,7 +44,7 @@ func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts, outputs []strin
 		return err
 	}
 	if existing == nil {
-		unlock, err := lockEnsuredPair(paths)
+		unlock, err := lockPEMPair(paths)
 		if err != nil {
 			return err
 		}
@@ -109,7 +109,7 @@ func (m *mkcert) reusablePair(paths []string, tpl *x509.Certificate, createCA bo
 	return nil, hadFiles, nil
 }
 
-func lockEnsuredPair(paths []string) (func(), error) {
+func lockPEMPair(paths []string) (func(), error) {
 	// Acquire output directories in a stable order, including two directories
 	// on different filesystems. Retain the lock files so every process opens
 	// the same file even when another process is waiting.
