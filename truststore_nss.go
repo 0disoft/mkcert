@@ -144,8 +144,8 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 	alias := m.caUniqueName()
 	sha256 := fingerprint(m.caCert.Raw)
 	// A matching nickname alone is insufficient: it may identify a different CA.
-	read := func() (present, matches bool, err error) {
-		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-L", "-d", profile, "-n", alias, "-a")
+	read := func(nickname string) (present, matches bool, err error) {
+		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-L", "-d", profile, "-n", nickname, "-a")
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrWaitDelay) {
 				return false, false, commandError("certutil -L", out, err)
@@ -158,22 +158,57 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 		}
 		cert, _ := pem.Decode(out)
 		if cert == nil || cert.Type != "CERTIFICATE" {
-			return false, false, fmt.Errorf("certutil -L did not return a certificate for %q", alias)
+			return false, false, fmt.Errorf("certutil -L did not return a certificate for %q", nickname)
 		}
 		return true, fingerprint(cert.Bytes) == sha256, nil
 	}
+	findExisting := func(exclude string) (string, error) {
+		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-L", "-d", profile)
+		if err != nil {
+			return "", commandError("certutil -L", out, err)
+		}
+		names, err := nssNicknames(string(out))
+		if err != nil {
+			return "", err
+		}
+		for _, name := range names {
+			if name == exclude {
+				continue
+			}
+			_, same, err := read(name)
+			if err != nil || same {
+				return name, err
+			}
+		}
+		return "", nil
+	}
 	inspect := func() (trustState, error) {
-		present, matches, err := read()
+		present, matches, err := read(alias)
 		state := trustState{registered: matches}
-		if err != nil || !present {
+		if err != nil {
 			return state, err
 		}
-		if !matches {
+		if present && !matches {
 			state.detail = "nickname belongs to a different certificate"
 			state.reason = diagnosisAliasConflict
 			return state, nil
 		}
-		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-V", "-d", profile, "-u", "L", "-n", alias)
+		nickname := alias
+		if !present {
+			if m.managedTrust {
+				nickname, err = findExisting("")
+				if err != nil || nickname == "" {
+					return state, err
+				}
+			} else {
+				nickname = managedTrustAlias(m.caCert)
+				_, same, err := read(nickname)
+				if err != nil || !same {
+					return state, err
+				}
+			}
+		}
+		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-V", "-d", profile, "-u", "L", "-n", nickname)
 		if err == nil {
 			state.trusted = true
 			return state, nil
@@ -190,8 +225,26 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 		}
 		return state, commandError("certutil -V", out, err)
 	}
+	installNew := func() (bool, error) {
+		existing, err := findExisting("")
+		if err != nil {
+			return false, err
+		}
+		if existing != "" {
+			return false, fmt.Errorf("preserved existing NSS certificate under nickname %q", existing)
+		}
+		present, _, err := read(alias)
+		if err != nil {
+			return false, err
+		}
+		if present {
+			return false, fmt.Errorf("NSS nickname %q is already occupied", alias)
+		}
+		err = runTrustTool(path, []string{"-A", "-d", profile, "-n", alias, "-t", "C,,"}, m.caCert.Raw)
+		return err == nil, err
+	}
 	install := func() error {
-		present, matches, err := read()
+		present, matches, err := read(alias)
 		if err != nil {
 			return err
 		}
@@ -204,13 +257,46 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 		return runTrustTool(path, []string{"-A", "-d", profile, "-t", "C,,", "-n", alias}, m.caCert.Raw)
 	}
 	remove := func() error {
-		_, matches, err := read()
+		_, matches, err := read(alias)
 		if err != nil || !matches {
 			return err
 		}
+		if m.managedTrust {
+			existing, err := findExisting(alias)
+			if err != nil {
+				return err
+			}
+			if existing != "" {
+				return fmt.Errorf("preserved NSS certificate also present under nickname %q", existing)
+			}
+		}
 		return runTrustTool(path, []string{"-D", "-d", profile, "-n", alias}, nil)
 	}
-	return trustTarget{store: "nss", path: profile, verification: "nss_ssl_ca", inspect: inspect, install: install, remove: remove}
+	return trustTarget{store: "nss", path: profile, verification: "nss_ssl_ca", inspect: inspect, install: install, remove: remove, installNew: installNew}
+}
+
+func nssNicknames(output string) ([]string, error) {
+	var names []string
+	header := false
+	for line := range strings.SplitSeq(output, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "", strings.HasPrefix(line, "SSL,S/MIME,JAR/XPI"):
+			continue
+		case strings.HasPrefix(line, "Certificate Nickname"):
+			header = true
+			continue
+		}
+		i := strings.LastIndexAny(line, " \t")
+		if !header || i < 1 || strings.Count(line[i+1:], ",") != 2 {
+			return nil, fmt.Errorf("unexpected certutil certificate listing")
+		}
+		names = append(names, strings.TrimSpace(line[:i]))
+	}
+	if !header {
+		return nil, fmt.Errorf("missing certutil certificate listing header")
+	}
+	return names, nil
 }
 
 func nssDatabasePaths(platform, home, dataHome string, includeInactive bool) []string {

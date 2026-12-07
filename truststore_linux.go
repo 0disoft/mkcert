@@ -40,14 +40,17 @@ func (m *mkcert) platformTarget() trustTarget {
 		return target
 	}
 	current := fmt.Sprintf(pattern, strings.ReplaceAll(m.caUniqueName(), " ", "_"))
-	legacy := fmt.Sprintf(pattern, "mkcert-rootCA")
+	paths := []string{current}
+	if !m.managedTrust {
+		paths = append(paths, fmt.Sprintf(pattern, "mkcert-rootCA"))
+	}
 	sha256 := fingerprint(m.caCert.Raw)
 	// Go caches Linux system roots per process, so the post-change check must
 	// run in a fresh process to inspect the updated system bundle.
 	changed := false
 	target.inspect = func() (trustState, error) {
 		var registered bool
-		for _, path := range []string{current, legacy} {
+		for _, path := range paths {
 			_, matches, err := linuxAnchor(path, sha256)
 			if err != nil {
 				return trustState{}, err
@@ -75,12 +78,17 @@ func (m *mkcert) platformTarget() trustTarget {
 		}
 		return s, nil
 	}
-	target.install = func() error {
+	target.installNew = func() (bool, error) {
 		changed = true
-		return withPublicCA(m.caCert.Raw, func(source string) error {
+		var added bool
+		err := withPublicCA(m.caCert.Raw, func(source string) error {
 			created, err := copyLinuxAnchor(source, current, sha256)
 			if err != nil {
 				return err
+			}
+			added = created
+			if m.managedTrust && !added {
+				return nil
 			}
 			if _, err := runLinuxStoreCommand(refresh...); err != nil {
 				if !created {
@@ -89,17 +97,23 @@ func (m *mkcert) platformTarget() trustTarget {
 				if _, rollbackErr := removeLinuxAnchor(current, sha256); rollbackErr != nil {
 					return errors.Join(err, fmt.Errorf("roll back Linux anchor %q: %w", current, rollbackErr))
 				}
+				added = false
 				return errors.Join(err, restoreLinuxBundle(refresh))
 			}
 			return nil
 		})
+		return added, err
+	}
+	target.install = func() error {
+		_, err := target.installNew()
+		return err
 	}
 	target.remove = func() error {
 		changed = true
 		return withPublicCA(m.caCert.Raw, func(source string) error {
 			var removed []string
 			var operationErr error
-			for _, path := range []string{current, legacy} {
+			for _, path := range paths {
 				didRemove, err := removeLinuxAnchor(path, sha256)
 				if err != nil {
 					operationErr = err

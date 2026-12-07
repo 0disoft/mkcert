@@ -89,6 +89,15 @@ const advancedUsage = `Advanced options:
 	-export-ca [-cert-file FILE]
 	    Write the public local CA as PEM to stdout or to FILE.
 
+	[-plan] -trust-ca FILE -sha256 FINGERPRINT [-json]
+	    Verify and register a public CA, recording the entries added.
+
+	[-plan] -untrust-ca FINGERPRINT [-json]
+	    Remove the recorded trust entries for that public CA.
+
+	-rotate-ca ACTION [-next-caroot DIR] [-sha256 FINGERPRINT] [-json]
+	    Prepare, inspect, activate, roll back, or retire a local CA rotation.
+
 	-CAROOT
 	    Print the CA certificate and key storage location.
 
@@ -141,19 +150,24 @@ const rootKeyName = "rootCA-key.pem"
 const caLockName = ".mkcert-ca.lock"
 
 type mkcert struct {
-	installMode, uninstallMode           bool
-	repairMacTrust                       bool
-	statusMode, diagnoseMode, jsonOutput bool
-	ensureMode, exportMode               bool
-	planMode                             bool
-	configFile                           string
-	days                                 int
-	pkcs12, ecdsa, client                bool
-	keyFile, certFile, p12File           string
-	csrPath                              string
+	installMode, uninstallMode                     bool
+	repairMacTrust                                 bool
+	statusMode, diagnoseMode, jsonOutput           bool
+	ensureMode, exportMode                         bool
+	planMode                                       bool
+	configFile                                     string
+	days                                           int
+	pkcs12, ecdsa, client                          bool
+	keyFile, certFile, p12File                     string
+	csrPath                                        string
+	publicTrustFile, publicUntrust, expectedSHA256 string
+	rotateAction, nextCAROOT                       string
+	managedTrust                                   bool
+	recoverRotationCA                              bool
 
-	CAROOT string
-	caCert *x509.Certificate
+	CAROOT       string
+	caCert       *x509.Certificate
+	rotationDirs []string
 }
 
 func (m *mkcert) run(args []string) error {
@@ -165,7 +179,11 @@ func (m *mkcert) isSigning(args []string) bool {
 }
 
 func (m *mkcert) hasWork(args []string) bool {
-	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode || m.planMode || m.configFile != ""
+	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode || m.planMode || m.configFile != "" || m.isCAManagement()
+}
+
+func (m *mkcert) isCAManagement() bool {
+	return m.publicTrustFile != "" || m.publicUntrust != "" || m.rotateAction != ""
 }
 
 func (m *mkcert) validateMacRepair(args []string) error {
@@ -195,6 +213,12 @@ func (m *mkcert) validateIssuance(args []string) error {
 }
 
 func (m *mkcert) runTo(args []string, stdout io.Writer) error {
+	if m.publicTrustFile != "" || m.publicUntrust != "" {
+		return m.runPublicTrust(stdout)
+	}
+	if m.rotateAction != "" {
+		return m.runRotation(stdout)
+	}
 	if m.repairMacTrust {
 		if err := m.validateMacRepair(args); err != nil {
 			return err
@@ -208,9 +232,10 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 		return nil
 	}
 	signing := m.isSigning(args)
-	m.CAROOT = getCAROOT()
-	if m.CAROOT == "" {
-		return fmt.Errorf("failed to find the default CA location, set CAROOT")
+	var err error
+	m.CAROOT, m.rotationDirs, err = activeCAROOT()
+	if err != nil {
+		return err
 	}
 	if m.exportMode {
 		return m.exportCA(stdout)
@@ -324,6 +349,10 @@ func getCAROOT() string {
 		return env
 	}
 
+	return defaultCAROOT()
+}
+
+func defaultCAROOT() string {
 	var dir string
 	switch {
 	case runtime.GOOS == "windows":

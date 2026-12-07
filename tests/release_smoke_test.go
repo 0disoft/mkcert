@@ -65,7 +65,8 @@ func TestReleaseArtifact(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, asset, args...)
 		cmd.Dir = workdir
-		cmd.Env = append(os.Environ(), "CAROOT="+root, "TRUST_STORES="+stores)
+		userData := filepath.Join(workdir, "user-data")
+		cmd.Env = append(os.Environ(), "CAROOT="+root, "TRUST_STORES="+stores, "LocalAppData="+userData, "XDG_DATA_HOME="+userData)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		result, err := cmd.Output()
@@ -157,8 +158,31 @@ func TestReleaseArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	rootPath := filepath.Join(caroot, "rootCA.pem")
-	if !bytes.Equal(run(caroot, "none", "-export-ca"), readReleaseFile(t, rootPath)) {
+	publicPEM := run(caroot, "none", "-export-ca")
+	if !bytes.Equal(publicPEM, readReleaseFile(t, rootPath)) {
 		t.Fatal("exported public CA did not match the installed certificate file")
+	}
+	publicBlock, _ := pem.Decode(publicPEM)
+	if publicBlock == nil {
+		t.Fatal("could not decode exported CA")
+	}
+	publicSHA := fmt.Sprintf("%x", sha256.Sum256(publicBlock.Bytes))
+	publicFlags := []string{"-trust-ca", rootPath, "-sha256", publicSHA, "-json"}
+	var preview struct {
+		Action string
+		SHA256 string `json:"fingerprint_sha256"`
+	}
+	decode(run(caroot, "none", append([]string{"-plan"}, publicFlags...)...), &preview)
+	if preview.Action != "plan_register" || preview.SHA256 != publicSHA {
+		t.Fatalf("unexpected public CA preview: %+v", preview)
+	}
+	var rotation struct{ Phase string }
+	decode(run(caroot, "none", "-rotate-ca", "status", "-json"), &rotation)
+	if rotation.Phase != "idle" {
+		t.Fatalf("unexpected initial rotation: %+v", rotation)
+	}
+	if _, err := os.Lstat(filepath.Join(workdir, "user-data")); !os.IsNotExist(err) {
+		t.Fatalf("CA preview changed user state: %v", err)
 	}
 	if os.Getenv("MKCERT_TEST_DISPOSABLE_TRUST") != "1" {
 		return
@@ -220,8 +244,29 @@ func TestReleaseArtifact(t *testing.T) {
 	run(caroot, "system", "-install")
 	expect(caroot, true, true, "ready")
 	verifyLeafTrust()
+	expectPublic := func(raw []byte, state string, owned bool) {
+		t.Helper()
+		var report struct {
+			Stores []struct {
+				State string
+				Owned bool
+			}
+		}
+		decode(raw, &report)
+		if len(report.Stores) != 1 || report.Stores[0].State != state || report.Stores[0].Owned != owned {
+			t.Fatalf("unexpected public CA trust: %s", raw)
+		}
+	}
+	expectPublic(run(caroot, "system", publicFlags...), "trusted", false)
+	run(caroot, "system", "-untrust-ca", publicSHA)
+	expect(caroot, true, true, "ready")
 	run(caroot, "system", "-uninstall")
 	run(caroot, "system", "-uninstall")
+	expect(caroot, false, false, "not_registered")
+	expect(other, true, true, "ready")
+	expectPublic(run(caroot, "system", publicFlags...), "installed", true)
+	verifyLeafTrust()
+	expectPublic(run(caroot, "system", "-untrust-ca", publicSHA, "-json"), "removed", false)
 	expect(caroot, false, false, "not_registered")
 	expect(other, true, true, "ready")
 

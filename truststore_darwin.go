@@ -109,27 +109,29 @@ func (m *mkcert) platformTarget() trustTarget {
 		state.repairNeeded = m.repairMacTrust && current != macPolicyExplicit
 		return state, err
 	}
-	target.install = func() error {
+	target.installNew = func() (bool, error) {
 		current, err := policy()
 		if err != nil {
-			return err
+			return false, err
 		}
 		switch {
 		case current == macPolicyExplicit:
-			return nil
+			return false, nil
 		case current == macPolicyCustom:
-			return fmt.Errorf("the CA has custom macOS administrator trust settings; review them in Keychain Access")
+			return false, fmt.Errorf("the CA has custom macOS administrator trust settings; review them in Keychain Access")
 		case m.repairMacTrust && current == macPolicyAbsent:
-			return fmt.Errorf("no macOS administrator trust entry for this CA; run mkcert -install first")
+			return false, fmt.Errorf("no macOS administrator trust entry for this CA; run mkcert -install first")
 		case !m.repairMacTrust && current == macPolicyDefault:
-			return fmt.Errorf("the CA already has default-only administrator trust; use -install -repair-macos-trust to replace it explicitly")
+			return false, fmt.Errorf("the CA already has default-only administrator trust; use -install -repair-macos-trust to replace it explicitly")
 		}
-		return withPublicCA(m.caCert.Raw, func(path string) error {
+		var added bool
+		err = withPublicCA(m.caCert.Raw, func(path string) error {
 			// Apply both per-certificate constraints in one update. The keychain
 			// may already hold the certificate if a previous attempt stopped early.
 			if err := runSecurity("add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-p", "basic", "-k", systemKeychain, path); err != nil {
 				return err
 			}
+			added = current == macPolicyAbsent
 			updated, err := policy()
 			if err != nil {
 				return err
@@ -139,8 +141,22 @@ func (m *mkcert) platformTarget() trustTarget {
 			}
 			return nil
 		})
+		return added, err
+	}
+	target.install = func() error {
+		_, err := target.installNew()
+		return err
 	}
 	target.remove = func() error {
+		if m.managedTrust {
+			current, err := policy()
+			if err != nil || current == macPolicyAbsent {
+				return err
+			}
+			if current != macPolicyExplicit {
+				return fmt.Errorf("macOS administrator trust settings changed since registration")
+			}
+		}
 		return withPublicCA(m.caCert.Raw, func(path string) error {
 			return runSecurity("remove-trusted-cert", "-d", path)
 		})

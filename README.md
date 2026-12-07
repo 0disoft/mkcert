@@ -52,7 +52,7 @@ architecture. On Linux or macOS, use `sha256sum` or `shasum -a 256`;
 on Windows use PowerShell's `Get-FileHash -Algorithm SHA256`. Compare the
 result with the asset's entry in `SHA256SUMS`, then run the downloaded
 binary by its explicit path with `-version`. It should report the release
-tag, for example `v1.10.0`. On Linux and macOS, make it executable with
+tag, for example `v1.11.0`. On Linux and macOS, make it executable with
 `chmod +x` if needed.
 
 ### macOS
@@ -386,6 +386,74 @@ On iOS, you can either use AirDrop, email the CA to yourself, or serve it from a
 
 For Android, you will have to install the CA and then enable user roots in the development build of your app. See [this StackOverflow answer](https://stackoverflow.com/a/22040887/749014).
 
+### Trusting a public CA on another computer
+
+On the issuing computer, export the public CA and read
+`ca.fingerprint_sha256` from `mkcert -status -json`. Send the public PEM to
+the receiving computer and verify the fingerprint through an independent
+trusted channel. Keep the CA signing key on the issuing computer.
+
+```sh
+mkcert -plan -trust-ca rootCA.pem -sha256 "$fingerprint" -json
+mkcert -trust-ca rootCA.pem -sha256 "$fingerprint"
+mkcert -plan -untrust-ca "$fingerprint"
+mkcert -untrust-ca "$fingerprint"
+```
+
+Registration checks the SHA-256 digest of the certificate's DER encoding,
+its validity period, and its self-signed CA signature. The preview lists
+the target stores and their scopes. By default this workflow selects the
+system store. Set `TRUST_STORES` to `system`, `nss`, `java` or a
+comma-separated selection to choose which stores to inspect and register.
+The Windows system store is scoped to the current user. The Linux and
+macOS system stores use administrator privileges. NSS targets browser
+profiles and Java targets the configured `JAVA_HOME` keystore.
+
+Per-user receipts record the exact entries added. Removal loads those
+receipts by fingerprint and revisits their recorded stores. Existing
+entries and changes whose ownership could not be confirmed are preserved.
+Store errors are reported individually. Rerun the operation once the store
+is available. The issuing CA and key stay at their existing `CAROOT`.
+
+### Rotating a local CA
+
+Start while the old CA is still valid and trusted in the selected stores.
+Keep `CAROOT` set to the original issuing directory while running the
+rotation commands. Choose a separate, empty or nonexistent directory for
+the next CA.
+
+```sh
+mkcert -rotate-ca prepare -next-caroot "$next_caroot" -json
+mkcert -rotate-ca status -json
+mkcert -rotate-ca activate
+mkcert -plan -config mkcert.json -json
+mkcert -config mkcert.json
+```
+
+`prepare` puts the new CA and its key in the next directory and confirms
+that both roots are trusted in the applicable selected stores. If it stops,
+run `mkcert -rotate-ca prepare` again from the same original `CAROOT`. The
+next CA keeps its signing key and any fingerprint already recorded.
+
+`activate` switches normal commands, including `-CAROOT`, `-ensure` and
+`-config`, to the new CA. Reissue the affected certificates and reload your
+development servers and clients. Before retiring the old trust, you can
+switch issuance back with `mkcert -rotate-ca rollback`. Reapply your
+certificate configuration and reload the consumers after rolling back.
+
+```sh
+mkcert -rotate-ca retire -sha256 "$old_fingerprint" -json
+```
+
+Retire after verifying that clients use the new CA. The command requires
+the original fingerprint and removes only confirmed public-CA registrations
+owned by this workflow. Existing registrations made through other tools or
+the original `-install` command are preserved and may be removed through
+their respective trust stores. Both CA directories and signing keys are
+kept. An interrupted retirement resumes with the same command. Rollback is
+available up to the start of retirement. For another rotation, use the
+current issuing directory as the original `CAROOT` for that rotation.
+
 ### Using the root with Node.js
 
 Node.js can use the system trust store when system CA support is enabled
@@ -428,17 +496,18 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
 To verify the release build locally, run
-`bash scripts/build-release.sh v1.10.0 /tmp/mkcert-release` on Linux using
+`bash scripts/build-release.sh v1.11.0 /tmp/mkcert-release` on Linux using
 Go 1.27.4 and a fresh output directory. The script checks the build host's
 binary version and the SHA-256 manifest for all seven binaries.
 
 The **Prepare release** workflow can be run manually to build the assets
 and validate the same binaries on hosted Linux, macOS, and Windows runners.
-It checks the artifact hash, diagnostic schema, issuance plans, and project
-certificate reuse.
+It checks the artifact hash, diagnostic schema, issuance plans, project
+certificate reuse, and public CA previews.
 It also checks trust installation and removal with disposable roots in
-Ubuntu, Windows, and macOS. Ubuntu also exercises rollback after an
-injected trust refresh failure in a private mount namespace.
+Ubuntu, Windows, and macOS. Ubuntu also exercises rollback,
+public CA ownership, and interruption recovery during CA rotation in a
+private mount namespace.
 
 Pushing a version tag runs the same verification and prepares a GitHub
 **draft** release after the checks succeed. Review the draft and its assets

@@ -49,6 +49,14 @@ func (m *mkcert) javaTarget() trustTarget {
 		}
 		return target
 	}
+	if m.managedTrust {
+		resolved, err := resolvedPath(target.path)
+		if err != nil {
+			target.unavailable = fmt.Sprintf("resolve Java keystore: %v", err)
+			return target
+		}
+		target.path = resolved
+	}
 	target.verification = "java_trusted_entry"
 	if m.caCert == nil {
 		return target
@@ -74,16 +82,21 @@ func (m *mkcert) javaTarget() trustTarget {
 		}
 		return s, err
 	}
-	target.install = func() error {
+	target.installNew = func() (bool, error) {
 		entries, err := list()
 		if err != nil || entries.trusted {
-			return err
+			return false, err
 		}
 		if entries.occupied {
-			return fmt.Errorf("Java alias %q is occupied by another certificate or a key entry", alias)
+			return false, fmt.Errorf("Java alias %q is occupied by another certificate or a key entry", alias)
 		}
 		args := []string{"-importcert", "-noprompt", "-keystore", target.path, "-storepass", javaStorePass, "-alias", alias}
-		return runTrustTool(tool, args, m.caCert.Raw)
+		err = runTrustTool(tool, args, m.caCert.Raw)
+		return err == nil, err
+	}
+	target.install = func() error {
+		_, err := target.installNew()
+		return err
 	}
 	target.remove = func() error {
 		entries, err := list()

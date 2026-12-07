@@ -63,8 +63,8 @@ import subprocess
 binary = os.environ["MKCERT_TEST_BINARY"]
 marker = Path(os.environ["MKCERT_TEST_STATE"]) / "fail-refresh"
 
-def run(*flags, expected_exit=0):
-    result = subprocess.run([binary, *flags], capture_output=True, text=True)
+def run(*flags, expected_exit=0, env=None):
+    result = subprocess.run([binary, *flags], capture_output=True, text=True, env=env)
     assert result.returncode == expected_exit, result
     return result
 
@@ -109,5 +109,74 @@ expect_state(True, True)
 run("-uninstall")
 expect_state(False, False)
 print("Linux trust verified with the native certificate updater")
+
+os.environ["XDG_DATA_HOME"] = str(scratch / "user-data")
+old = Path(os.environ["CAROOT"])
+next_ca = scratch / "next-ca"
+old_hash = json.loads(run("-status", "-json").stdout)["ca"]["fingerprint_sha256"]
+trust_old = ("-trust-ca", str(old / "rootCA.pem"), "-sha256", old_hash, "-json")
+public = lambda result: json.loads(result.stdout)["stores"]
+assert public(run("-plan", *trust_old))[0]["state"] == "would_register"
+assert not (scratch / "user-data" / "mkcert-trust").exists()
+run("-install")
+assert not public(run(*trust_old))[0]["owned"]
+assert public(run("-untrust-ca", old_hash, "-json")) == []
+expect_state(True, True)
+run("-uninstall")
+
+receiver_env = dict(os.environ, CAROOT=str(scratch / "receiver-without-signing-key"))
+assert public(run(*trust_old, env=receiver_env))[0]["owned"]
+assert not (scratch / "receiver-without-signing-key").exists()
+assert public(run("-plan", "-untrust-ca", old_hash, "-json"))[0]["state"] == "would_remove"
+other_env = dict(os.environ, CAROOT=str(scratch / "unrelated"))
+run("-ecdsa", "-install", env=other_env)
+
+# Fail a trust refresh after the next CA is pinned, then resume using the
+# same CA. The fixture refresh uses the namespace's private anchor directory.
+native_path = os.environ["PATH"]
+os.environ["PATH"] = str(scratch / "bin") + os.pathsep + native_path
+marker.touch()
+prepare = ("-rotate-ca", "prepare", "-json")
+pending = json.loads(run(*prepare, "-ecdsa", "-next-caroot", str(next_ca), expected_exit=1).stdout)
+assert pending["phase"] == "preparing" and pending["next_fingerprint_sha256"]
+assert run("-CAROOT").stdout.strip() == str(old)
+os.environ["PATH"] = native_path
+ready = json.loads(run(*prepare).stdout)
+assert ready["phase"] == "prepared"
+assert ready["next_fingerprint_sha256"] == pending["next_fingerprint_sha256"]
+next_hash = ready["next_fingerprint_sha256"]
+assert run("-CAROOT").stdout.strip() == str(old)
+run("-export-ca", "-cert-file", str(next_ca / "rootCA.pem"), expected_exit=1)
+assert json.loads(run("-status", "-json", env=dict(os.environ, CAROOT=str(next_ca))).stdout)["stores"][0]["trusted"]
+expect_state(False, True)
+
+out_flags = ("-cert-file", str(scratch / "rotation.pem"), "-key-file", str(scratch / "rotation-key.pem"), "-ecdsa", "localhost")
+assert json.loads(run("-ensure", "-json", *out_flags).stdout)["action"] == "created"
+run("-rotate-ca", "activate")
+assert run("-CAROOT").stdout.strip() == str(next_ca)
+run("-export-ca", "-cert-file", str(old / "rootCA.pem"), expected_exit=1)
+assert json.loads(run("-plan", "-json", *out_flags).stdout)["reason_code"] == "signer_changed"
+assert json.loads(run("-ensure", "-json", *out_flags).stdout)["action"] == "renewed"
+subprocess.run(["openssl", "verify", "-CAfile", str(next_ca / "rootCA.pem"), str(scratch / "rotation.pem")], check=True)
+run("-rotate-ca", "rollback")
+assert run("-CAROOT").stdout.strip() == str(old)
+run("-rotate-ca", "retire", "-sha256", old_hash, expected_exit=1)
+run("-rotate-ca", "activate")
+run("-rotate-ca", "retire", "-sha256", "0" * 64, expected_exit=1)
+
+retire = ("-rotate-ca", "retire", "-sha256", old_hash, "-json")
+os.environ["PATH"] = str(scratch / "bin") + os.pathsep + native_path
+marker.touch()
+assert json.loads(run(*retire, expected_exit=1).stdout)["phase"] == "retiring"
+run("-rotate-ca", "rollback", expected_exit=1)
+os.environ["PATH"] = native_path
+retired = json.loads(run(*retire).stdout)
+assert retired["phase"] == "retired" and retired["trust"]["stores"][0]["state"] == "removed"
+assert run("-CAROOT").stdout.strip() == str(next_ca)
+assert (old / "rootCA-key.pem").is_file()
+assert all(s["trusted"] for s in json.loads(run("-status", "-json", env=other_env).stdout)["stores"])
+assert public(run("-untrust-ca", old_hash, "-json")) == []
+assert public(run("-untrust-ca", next_hash, "-json"))[0]["state"] == "removed"
+print("Public trust ownership, interrupted CA preparation and retirement, activation and rollback verified")
 PY
 NAMESPACE

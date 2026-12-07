@@ -202,7 +202,26 @@ func (m *mkcert) loadCAKey() (crypto.Signer, error) {
 	if m.caCert.KeyUsage != 0 && m.caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
 		return nil, fmt.Errorf("%s key usage does not allow certificate signing", rootName)
 	}
-	keyPEM, err := os.ReadFile(filepath.Join(m.CAROOT, rootKeyName))
+	key, err := readCAKey(filepath.Join(m.CAROOT, rootKeyName))
+	if err != nil {
+		return nil, err
+	}
+	certPublicKey, err := x509.MarshalPKIXPublicKey(m.caCert.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("encode the CA certificate's public key: %w", err)
+	}
+	keyPublicKey, err := x509.MarshalPKIXPublicKey(key.Public())
+	if err != nil {
+		return nil, fmt.Errorf("encode the CA key's public key: %w", err)
+	}
+	if !bytes.Equal(certPublicKey, keyPublicKey) {
+		return nil, fmt.Errorf("%s and %s do not match; restore the original pair or use a different CAROOT", rootName, rootKeyName)
+	}
+	return key, nil
+}
+
+func readCAKey(path string) (crypto.Signer, error) {
+	keyPEM, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
 	}
@@ -220,17 +239,6 @@ func (m *mkcert) loadCAKey() (crypto.Signer, error) {
 	key, ok := privateKey.(crypto.Signer)
 	if !ok {
 		return nil, fmt.Errorf("the CA private key cannot sign certificates")
-	}
-	certPublicKey, err := x509.MarshalPKIXPublicKey(m.caCert.PublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("encode the CA certificate's public key: %w", err)
-	}
-	keyPublicKey, err := x509.MarshalPKIXPublicKey(key.Public())
-	if err != nil {
-		return nil, fmt.Errorf("encode the CA key's public key: %w", err)
-	}
-	if !bytes.Equal(certPublicKey, keyPublicKey) {
-		return nil, fmt.Errorf("%s and %s do not match; restore the original pair or use a different CAROOT", rootName, rootKeyName)
 	}
 	return key, nil
 }
@@ -258,8 +266,10 @@ func (m *mkcert) initializeCA() ([]byte, error) {
 		return existing, err
 	}
 	for _, name := range []string{rootName, rootKeyName} {
-		_, err := os.Lstat(filepath.Join(m.CAROOT, name))
+		info, err := os.Lstat(filepath.Join(m.CAROOT, name))
 		switch {
+		case err == nil && name == rootKeyName && m.recoverRotationCA && info.Mode().IsRegular():
+			return m.completeRotationCA(certPath)
 		case err == nil:
 			return nil, fmt.Errorf("incomplete CA in CAROOT: %s already exists; restore the original pair or use a different CAROOT", name)
 		case !errors.Is(err, os.ErrNotExist):
@@ -269,11 +279,28 @@ func (m *mkcert) initializeCA() ([]byte, error) {
 	return m.newCA()
 }
 
-func (m *mkcert) newCA() ([]byte, error) {
-	priv, err := m.generateKey(true)
+func (m *mkcert) completeRotationCA(certPath string) ([]byte, error) {
+	key, err := readCAKey(filepath.Join(m.CAROOT, rootKeyName))
 	if err != nil {
-		return nil, fmt.Errorf("generate the CA key: %w", err)
+		return nil, err
 	}
+	_, ecKey := key.(*ecdsa.PrivateKey)
+	_, rsaKey := key.(*rsa.PrivateKey)
+	if ecKey != m.ecdsa || (!ecKey && !rsaKey) {
+		return nil, fmt.Errorf("the incomplete rotation CA key does not match the selected algorithm")
+	}
+	data, err := makeRootCertificate(key)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFiles([]outputFile{{path: certPath, data: data, mode: 0644}}); err != nil {
+		return nil, err
+	}
+	log.Print("Completed the reserved rotation CA using its existing key.")
+	return data, nil
+}
+
+func makeRootCertificate(priv crypto.Signer) ([]byte, error) {
 	pub := priv.Public()
 
 	spkiASN1, err := x509.MarshalPKIXPublicKey(pub)
@@ -323,12 +350,23 @@ func (m *mkcert) newCA() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate CA certificate: %w", err)
 	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}), nil
+}
+
+func (m *mkcert) newCA() ([]byte, error) {
+	priv, err := m.generateKey(true)
+	if err != nil {
+		return nil, fmt.Errorf("generate the CA key: %w", err)
+	}
+	certPEM, err := makeRootCertificate(priv)
+	if err != nil {
+		return nil, err
+	}
 	der, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		return nil, fmt.Errorf("encode CA key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
 	keyPath := filepath.Join(m.CAROOT, rootKeyName)
 	// Publish the key first so a published certificate always has its key.
 	if err := writeFilesWithRollback([]outputFile{
@@ -359,5 +397,8 @@ func (m *mkcert) newCA() ([]byte, error) {
 }
 
 func (m *mkcert) caUniqueName() string {
+	if m.managedTrust {
+		return managedTrustAlias(m.caCert)
+	}
 	return "mkcert development CA " + m.caCert.SerialNumber.String()
 }

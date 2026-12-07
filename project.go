@@ -91,8 +91,8 @@ func projectOutputPath(dir, path string) (string, error) {
 	return filepath.Join(dir, path), nil
 }
 
-func preflightProject(path, caroot string) ([]projectPair, error) {
-	path, err := resolvedPath(path)
+func (m *mkcert) preflightProject() ([]projectPair, error) {
+	path, err := resolvedPath(m.configFile)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +119,7 @@ func preflightProject(path, caroot string) ([]projectPair, error) {
 			return nil, fmt.Errorf("duplicate entry id %q", entry.ID)
 		}
 		ids[entry.ID] = true
-		pair, err := prepareProjectPair(entry, dir, caroot, &paths)
+		pair, err := m.prepareProjectPair(entry, dir, &paths)
 		if err != nil {
 			return nil, fmt.Errorf("entry %q: %w", entry.ID, err)
 		}
@@ -128,7 +128,7 @@ func preflightProject(path, caroot string) ([]projectPair, error) {
 	return pairs, nil
 }
 
-func prepareProjectPair(entry projectEntry, dir, caroot string, paths *[]projectPath) (projectPair, error) {
+func (root *mkcert) prepareProjectPair(entry projectEntry, dir string, paths *[]projectPath) (projectPair, error) {
 	if len(entry.Names) == 0 {
 		return projectPair{}, fmt.Errorf("names must include at least one certificate name")
 	}
@@ -143,7 +143,8 @@ func prepareProjectPair(entry projectEntry, dir, caroot string, paths *[]project
 	if err != nil {
 		return projectPair{}, err
 	}
-	m := &mkcert{CAROOT: caroot, ensureMode: true, ecdsa: entry.ECDSA, client: entry.Client, days: entry.Days}
+	m := &mkcert{CAROOT: root.CAROOT, rotationDirs: root.rotationDirs, ensureMode: true,
+		ecdsa: entry.ECDSA, client: entry.Client, days: entry.Days}
 	tpl, _, err := m.leafTemplate(entry.Names)
 	if err != nil {
 		return projectPair{}, err
@@ -167,7 +168,7 @@ func prepareProjectPair(entry projectEntry, dir, caroot string, paths *[]project
 }
 
 func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {
-	pairs, err := preflightProject(m.configFile, m.CAROOT)
+	pairs, err := m.preflightProject()
 	if err != nil {
 		return fmt.Errorf("validate project configuration: %w", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
+	"slices"
 )
 
 type cliCommand struct {
@@ -38,6 +39,11 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.planMode, "plan", false, "")
 	flags.StringVar(&command.configFile, "config", "", "")
 	flags.BoolVar(&command.exportMode, "export-ca", false, "")
+	flags.StringVar(&command.publicTrustFile, "trust-ca", "", "")
+	flags.StringVar(&command.publicUntrust, "untrust-ca", "", "")
+	flags.StringVar(&command.expectedSHA256, "sha256", "", "")
+	flags.StringVar(&command.rotateAction, "rotate-ca", "", "")
+	flags.StringVar(&command.nextCAROOT, "next-caroot", "", "")
 	flags.IntVar(&command.days, "days", 0, "")
 	if err := flags.Parse(args); err != nil {
 		return nil, err
@@ -49,6 +55,9 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
+	if supplied["trust-ca"] || supplied["untrust-ca"] || supplied["rotate-ca"] || supplied["sha256"] || supplied["next-caroot"] {
+		return c.validateCACommand(supplied)
+	}
 	if c.jsonOutput && !c.statusMode && !c.ensureMode && !c.diagnoseMode && !c.planMode && c.configFile == "" {
 		return fmt.Errorf("-json requires -status or -ensure")
 	}
@@ -136,6 +145,41 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 	return c.validateIssuance(c.args)
 }
 
+func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
+	if len(c.args) != 0 {
+		return fmt.Errorf("CA management commands do not take positional arguments")
+	}
+	var allowed []string
+	switch {
+	case supplied["trust-ca"] && c.publicTrustFile != "" && c.expectedSHA256 != "":
+		allowed = []string{"trust-ca", "sha256", "plan", "json"}
+	case supplied["untrust-ca"] && c.publicUntrust != "":
+		allowed = []string{"untrust-ca", "plan", "json"}
+	case supplied["rotate-ca"]:
+		allowed = []string{"rotate-ca", "json"}
+		switch c.rotateAction {
+		case "prepare":
+			allowed = append(allowed, "next-caroot", "ecdsa")
+		case "retire":
+			if c.expectedSHA256 == "" {
+				return fmt.Errorf("-rotate-ca retire requires the old CA's -sha256 fingerprint")
+			}
+			allowed = append(allowed, "sha256")
+		case "status", "activate", "rollback":
+		default:
+			return fmt.Errorf("-rotate-ca requires prepare, status, activate, rollback, or retire")
+		}
+	default:
+		return fmt.Errorf("use -trust-ca FILE with -sha256 FINGERPRINT, -untrust-ca FINGERPRINT, or -rotate-ca ACTION")
+	}
+	for name := range supplied {
+		if !slices.Contains(allowed, name) {
+			return fmt.Errorf("-%s cannot be combined with this CA management command", name)
+		}
+	}
+	return nil
+}
+
 func (c *cliCommand) run(stdout, stderr io.Writer) error {
 	switch {
 	case c.help:
@@ -152,11 +196,11 @@ func (c *cliCommand) run(stdout, stderr io.Writer) error {
 		_, err := fmt.Fprintln(stdout, version)
 		return err
 	case c.caroot:
-		caroot := getCAROOT()
-		if caroot == "" {
-			return fmt.Errorf("failed to find the default CA location, set CAROOT")
+		caroot, _, err := activeCAROOT()
+		if err != nil {
+			return err
 		}
-		_, err := fmt.Fprintln(stdout, caroot)
+		_, err = fmt.Fprintln(stdout, caroot)
 		return err
 	case !c.hasWork(c.args):
 		writeUsage(stderr)

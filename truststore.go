@@ -53,6 +53,7 @@ type trustTarget struct {
 	reason                    diagnosisCode
 	inspect                   func() (trustState, error)
 	install, remove           func() error
+	installNew                func() (bool, error)
 }
 
 type trustState struct {

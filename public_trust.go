@@ -1,0 +1,388 @@
+package main
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+)
+
+type trustLocation struct {
+	Store string `json:"store"`
+	Path  string `json:"path"`
+}
+
+type trustOwnership struct {
+	trustLocation
+	State string `json:"state"`
+}
+
+type publicTrustReceipt struct {
+	Version     int              `json:"schema_version"`
+	SHA256      string           `json:"fingerprint_sha256"`
+	Certificate []byte           `json:"certificate_der"`
+	Entries     []trustOwnership `json:"entries"`
+}
+
+type publicTrustResult struct {
+	trustResult
+	Scope string `json:"scope"`
+	Owned bool   `json:"owned"`
+}
+
+type publicTrustReport struct {
+	Version int                 `json:"schema_version"`
+	Action  string              `json:"action"`
+	SHA256  string              `json:"fingerprint_sha256"`
+	Stores  []publicTrustResult `json:"stores"`
+}
+
+func managedTrustAlias(ca *x509.Certificate) string {
+	return "mkcert-public-" + fingerprint(ca.Raw)
+}
+
+func parseFingerprint(value string) (string, error) {
+	value = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(value), ":", ""))
+	if decoded, err := hex.DecodeString(value); err != nil || len(decoded) != 32 {
+		return "", fmt.Errorf("expected a SHA-256 certificate fingerprint (64 hexadecimal digits)")
+	}
+	return value, nil
+}
+
+func checkPublicRoot(ca *x509.Certificate, current bool) error {
+	if !ca.BasicConstraintsValid || !ca.IsCA || !bytes.Equal(ca.RawSubject, ca.RawIssuer) || ca.CheckSignatureFrom(ca) != nil {
+		return fmt.Errorf("expected a self-signed CA certificate authorized to sign certificates")
+	}
+	now := time.Now()
+	if current && (now.Before(ca.NotBefore) || !now.Before(ca.NotAfter)) {
+		return fmt.Errorf("the public CA is outside its validity period")
+	}
+	return nil
+}
+
+func readPublicRoot(path, expected string) (*x509.Certificate, error) {
+	f, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const maxPEM = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxPEM+1))
+	if err != nil {
+		return nil, err
+	}
+	data = bytes.TrimSpace(data)
+	block, rest := pem.Decode(data)
+	if len(data) > maxPEM || !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) ||
+		block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 ||
+		bytes.Count(data, []byte("-----BEGIN ")) != 1 {
+		return nil, fmt.Errorf("%q must contain exactly one public PEM certificate", path)
+	}
+	if got := fingerprint(block.Bytes); got != expected {
+		return nil, fmt.Errorf("public CA fingerprint mismatch: got %s, expected %s", got, expected)
+	}
+	ca, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	return ca, checkPublicRoot(ca, true)
+}
+
+func managedStoreSelection() (trustSelection, error) {
+	if strings.TrimSpace(os.Getenv("TRUST_STORES")) == "" {
+		return trustSelection{"system": true}, nil
+	}
+	return parseTrustStores(os.Getenv("TRUST_STORES"))
+}
+
+func publicTrustStateDir() (string, error) {
+	base := defaultCAROOT()
+	if base == "" {
+		return "", fmt.Errorf("cannot locate per-user state for public CA registrations")
+	}
+	return filepath.Join(filepath.Dir(base), "mkcert-trust"), nil
+}
+
+func trustScope(store string) string {
+	switch store {
+	case "system":
+		if runtime.GOOS == "windows" {
+			return "current_user"
+		}
+		return "system_administrator"
+	case "nss":
+		return "browser_profile"
+	default:
+		return "java_keystore"
+	}
+}
+
+func (t trustTarget) publicLocation() trustLocation {
+	return trustLocation{Store: t.store, Path: t.path}
+}
+
+func managedTargets(ca *x509.Certificate, selection trustSelection, includeInactive bool) []trustTarget {
+	var targets []trustTarget
+	m := &mkcert{caCert: ca, managedTrust: true}
+	m.forEachTrustTarget(selection, includeInactive, func(target trustTarget) {
+		targets = append(targets, target)
+	})
+	return targets
+}
+
+func loadTrustReceipt(path, hash string) (publicTrustReceipt, *x509.Certificate, error) {
+	var receipt publicTrustReceipt
+	if err := readCAState(path, &receipt); err != nil {
+		return receipt, nil, err
+	}
+	if receipt.Version != 1 || receipt.SHA256 != hash || fingerprint(receipt.Certificate) != hash {
+		return receipt, nil, fmt.Errorf("invalid public CA receipt for %s", hash)
+	}
+	seen := make(map[trustLocation]bool, len(receipt.Entries))
+	for _, entry := range receipt.Entries {
+		if entry.Path == "" || (entry.Store != "system" && entry.Store != "nss" && entry.Store != "java") ||
+			(entry.State != "pending" && entry.State != "owned") || seen[entry.trustLocation] {
+			return receipt, nil, fmt.Errorf("invalid trust entry in receipt for %s", hash)
+		}
+		seen[entry.trustLocation] = true
+	}
+	ca, err := x509.ParseCertificate(receipt.Certificate)
+	if err != nil {
+		return receipt, nil, err
+	}
+	return receipt, ca, checkPublicRoot(ca, false)
+}
+
+func (r *publicTrustReceipt) setOwnership(location trustLocation, state string) {
+	i := slices.IndexFunc(r.Entries, func(e trustOwnership) bool { return e.trustLocation == location })
+	switch {
+	case state == "" && i >= 0:
+		r.Entries = slices.Delete(r.Entries, i, i+1)
+	case state != "" && i < 0:
+		r.Entries = append(r.Entries, trustOwnership{location, state})
+	case state != "":
+		r.Entries[i].State = state
+	}
+}
+
+func (r *publicTrustReceipt) owns(location trustLocation) bool {
+	return slices.Contains(r.Entries, trustOwnership{location, "owned"})
+}
+
+func (m *mkcert) runPublicTrust(stdout io.Writer) error {
+	report, err := m.publicTrust()
+	if report.Version == 0 {
+		return err
+	}
+	if m.jsonOutput {
+		return errors.Join(err, writeIssuanceJSON(stdout, report))
+	}
+	return errors.Join(err, writePublicTrustReport(stdout, report))
+}
+
+func (m *mkcert) publicTrust() (publicTrustReport, error) {
+	if m.publicUntrust != "" {
+		hash, err := parseFingerprint(m.publicUntrust)
+		if err != nil {
+			return publicTrustReport{}, err
+		}
+		return changePublicTrust(hash, nil, nil, m.planMode)
+	}
+	hash, err := parseFingerprint(m.expectedSHA256)
+	if err != nil {
+		return publicTrustReport{}, err
+	}
+	ca, err := readPublicRoot(m.publicTrustFile, hash)
+	if err != nil {
+		return publicTrustReport{}, err
+	}
+	selection, err := managedStoreSelection()
+	if err != nil {
+		return publicTrustReport{}, err
+	}
+	return changePublicTrust(hash, ca, selection, m.planMode)
+}
+
+func changePublicTrust(hash string, ca *x509.Certificate, selection trustSelection, preview bool) (publicTrustReport, error) {
+	dir, err := publicTrustStateDir()
+	if err != nil {
+		return publicTrustReport{}, err
+	}
+	path := filepath.Join(dir, hash+".json")
+	report := publicTrustReport{Version: 1, SHA256: hash, Action: "register", Stores: []publicTrustResult{}}
+	remove := ca == nil
+	if remove {
+		report.Action = "unregister"
+	}
+	if preview {
+		report.Action = "plan_" + report.Action
+	}
+	if !preview {
+		if remove {
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+				return report, nil
+			} else if err != nil {
+				return report, err
+			}
+		}
+		unlock, err := lockCAState(filepath.Join(dir, ".mkcert-trust.lock"))
+		if err != nil {
+			return report, err
+		}
+		defer unlock()
+	}
+	receipt, savedCA, err := loadTrustReceipt(path, hash)
+	if errors.Is(err, os.ErrNotExist) {
+		if remove {
+			return report, nil
+		}
+		receipt = publicTrustReceipt{Version: 1, SHA256: hash, Certificate: ca.Raw, Entries: []trustOwnership{}}
+	} else if err != nil {
+		return report, err
+	}
+	if remove {
+		ca = savedCA
+		selection = make(trustSelection)
+		for _, entry := range receipt.Entries {
+			selection[entry.Store] = true
+		}
+	}
+	targets := managedTargets(ca, selection, remove)
+	return applyPublicTrust(report, &receipt, path, targets, remove, preview)
+}
+
+func applyPublicTrust(report publicTrustReport, receipt *publicTrustReceipt, path string, targets []trustTarget, remove, preview bool) (publicTrustReport, error) {
+	index := make(map[trustLocation]trustTarget, len(targets))
+	for _, target := range targets {
+		index[target.publicLocation()] = target
+	}
+	var selections []trustLocation
+	if remove {
+		for _, entry := range receipt.Entries {
+			selections = append(selections, entry.trustLocation)
+		}
+	} else {
+		for _, target := range targets {
+			selections = append(selections, target.publicLocation())
+		}
+	}
+	for _, location := range selections {
+		target, found := index[location]
+		if !found {
+			report.Stores = append(report.Stores, publicTrustResult{
+				trustResult: trustResult{Store: location.Store, Path: location.Path, State: "error", Detail: "recorded store is unavailable"},
+				Scope:       trustScope(location.Store), Owned: receipt.owns(location),
+			})
+			continue
+		}
+		result := applyPublicTrustTarget(target, receipt, path, remove, preview)
+		report.Stores = append(report.Stores, result)
+	}
+	var failed []trustResult
+	for _, result := range report.Stores {
+		failed = append(failed, result.trustResult)
+	}
+	return report, trustFailures(failed)
+}
+
+func applyPublicTrustTarget(t trustTarget, receipt *publicTrustReceipt, path string, remove, preview bool) publicTrustResult {
+	location := t.publicLocation()
+	result := publicTrustResult{trustResult: t.apply(checkTrust, true), Scope: trustScope(t.store), Owned: receipt.owns(location)}
+	if result.State == "error" || result.State == "not_applicable" {
+		if remove && result.State == "not_applicable" {
+			result.State = "error"
+		}
+		return result
+	}
+	fail := func(err error) publicTrustResult {
+		result.State, result.Detail = "error", err.Error()
+		return result
+	}
+	if remove {
+		switch {
+		case *result.Registered && !result.Owned:
+			result.State, result.Detail = "preserved", "creation of this trust entry was not confirmed"
+			return result
+		case preview && *result.Registered:
+			result.State = "would_remove"
+		case preview:
+			result.State = "already_absent"
+		default:
+			if *result.Registered {
+				log.Printf("Removing recorded CA %s from %s %q (%s)", receipt.SHA256, t.store, t.path, result.Scope)
+				result.trustResult = t.apply(uninstallTrust, true)
+				if result.State == "error" {
+					return result
+				}
+			} else {
+				result.State = "already_absent"
+			}
+			receipt.setOwnership(location, "")
+			if err := writeCAState(path, receipt); err != nil {
+				return fail(err)
+			}
+			result.Owned = false
+		}
+		return result
+	}
+	if *result.Trusted {
+		return result
+	}
+	if *result.Registered || result.reason == diagnosisAliasConflict {
+		return fail(fmt.Errorf("preserved an existing entry that is not usable for this CA"))
+	}
+	if preview {
+		result.State, result.Detail = "would_register", ""
+		return result
+	}
+	if t.installNew == nil || t.path == "" {
+		return fail(fmt.Errorf("this store does not support recording new CA entries"))
+	}
+	log.Printf("Registering public CA %s in %s %q (%s)", receipt.SHA256, t.store, t.path, result.Scope)
+	receipt.setOwnership(location, "pending")
+	if err := writeCAState(path, receipt); err != nil {
+		return fail(err)
+	}
+	added, changeErr := t.installNew()
+	result.trustResult = t.apply(checkTrust, true)
+	if added {
+		receipt.setOwnership(location, "owned")
+		if err := writeCAState(path, receipt); err != nil {
+			return fail(errors.Join(changeErr, err))
+		}
+		result.Owned = true
+	}
+	if changeErr != nil {
+		return fail(changeErr)
+	}
+	if result.Trusted == nil || !*result.Trusted {
+		return fail(fmt.Errorf("%s", withTrustDetail("CA did not pass trust verification after registration", result.Detail)))
+	}
+	if added {
+		result.State = "installed"
+	}
+	return result
+}
+
+func writePublicTrustReport(w io.Writer, report publicTrustReport) error {
+	if _, err := fmt.Fprintf(w, "Public CA %s (%s)\n", report.SHA256, report.Action); err != nil {
+		return err
+	}
+	for _, s := range report.Stores {
+		label := fmt.Sprintf("%s %q (%s)", s.Store, s.Path, s.Scope)
+		if _, err := fmt.Fprintf(w, "%s: %s\n", label, withTrustDetail(s.State, s.Detail)); err != nil {
+			return err
+		}
+	}
+	return nil
+}

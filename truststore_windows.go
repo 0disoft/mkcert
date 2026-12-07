@@ -34,18 +34,22 @@ func (m *mkcert) platformTarget() trustTarget {
 		}
 		return m.systemTrust(registered)
 	}
-	target.install = func() error {
+	target.installNew = func() (bool, error) {
 		root, err := windows.UTF16PtrFromString("ROOT")
 		if err != nil {
-			return err
+			return false, err
 		}
 		handle, err := windows.CertOpenSystemStore(0, root)
 		if err != nil {
-			return fmt.Errorf("open Windows root store: %w", err)
+			return false, fmt.Errorf("open Windows root store: %w", err)
 		}
 		store := windowsRootStore(handle)
 		defer store.close()
-		return store.addCert(m.caCert.Raw)
+		return store.addNewCert(m.caCert.Raw)
+	}
+	target.install = func() error {
+		_, err := target.installNew()
+		return err
 	}
 	target.remove = func() error {
 		store, err := openCurrentUserWindowsRoot(false)
@@ -86,18 +90,23 @@ func (w windowsRootStore) close() error {
 }
 
 func (w windowsRootStore) addCert(cert []byte) error {
+	_, err := w.addNewCert(cert)
+	return err
+}
+
+func (w windowsRootStore) addNewCert(cert []byte) (bool, error) {
 	ctx, err := windows.CertCreateCertificateContext(windows.X509_ASN_ENCODING, &cert[0], uint32(len(cert)))
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer windows.CertFreeCertificateContext(ctx)
 	err = windows.CertAddCertificateContextToStore(windows.Handle(w), ctx, windows.CERT_STORE_ADD_NEW, nil)
 	if errors.Is(err, windows.Errno(windows.CRYPT_E_EXISTS)) {
 		if matches, findErr := w.findCert(cert, false); findErr == nil && matches {
-			return nil
+			return false, nil
 		}
 	}
-	return err
+	return err == nil, err
 }
 
 func (w windowsRootStore) findCert(der []byte, remove bool) (bool, error) {

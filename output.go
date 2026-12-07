@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -104,6 +105,9 @@ func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
 		if strings.EqualFold(base, ensureLockName) {
 			return nil, fmt.Errorf("output %q would replace a certificate renewal lock", path)
 		}
+		if strings.EqualFold(base, rotationStateName) || strings.EqualFold(base, rotationLockName) || strings.EqualFold(base, rotationOwnerName) {
+			return nil, fmt.Errorf("output %q would replace CA rotation state", path)
+		}
 		if runtime.GOOS == "windows" && (!filepath.IsLocal(base) || strings.TrimRight(base, " .") != base) {
 			return nil, fmt.Errorf("invalid Windows output filename %q", path)
 		}
@@ -112,9 +116,11 @@ func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
 			return nil, fmt.Errorf("resolve output directory for %q: %w", path, err)
 		}
 		target := filepath.Join(dir, base)
-		for _, name := range []string{rootName, rootKeyName, caLockName} {
-			// Reserve these names regardless of the filesystem's case mode.
-			if strings.EqualFold(target, filepath.Join(caDir, name)) {
+		if strings.EqualFold(base, rootName) || strings.EqualFold(base, rootKeyName) || strings.EqualFold(base, caLockName) {
+			// Reserve CA filenames for the active, previous, and staged CA.
+			if strings.EqualFold(dir, caDir) || slices.ContainsFunc(m.rotationDirs, func(ca string) bool {
+				return strings.EqualFold(dir, ca)
+			}) {
 				return nil, fmt.Errorf("output %q would replace a CA file", path)
 			}
 		}
