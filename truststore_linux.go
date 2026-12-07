@@ -78,10 +78,20 @@ func (m *mkcert) platformTarget() trustTarget {
 	target.install = func() error {
 		changed = true
 		return withPublicCA(m.caCert.Raw, func(source string) error {
-			if err := copyLinuxAnchor(source, current, sha256); err != nil {
+			created, err := copyLinuxAnchor(source, current, sha256)
+			if err != nil {
 				return err
 			}
-			return runLinuxStoreCommand(refresh...)
+			if _, err := runLinuxStoreCommand(refresh...); err != nil {
+				if !created {
+					return err
+				}
+				if _, rollbackErr := removeLinuxAnchor(current, sha256); rollbackErr != nil {
+					return errors.Join(err, fmt.Errorf("roll back Linux anchor %q: %w", current, rollbackErr))
+				}
+				return errors.Join(err, restoreLinuxBundle(refresh))
+			}
+			return nil
 		})
 	}
 	target.remove = func() error {
@@ -90,31 +100,32 @@ func (m *mkcert) platformTarget() trustTarget {
 			var removed []string
 			var operationErr error
 			for _, path := range []string{current, legacy} {
-				_, matches, err := linuxAnchor(path, sha256)
+				didRemove, err := removeLinuxAnchor(path, sha256)
 				if err != nil {
 					operationErr = err
 					break
 				}
-				if !matches {
-					continue
-				}
-				if err := runLinuxStoreCommand("rm", "-f", "--", path); err != nil {
-					operationErr = err
-					break
-				}
-				removed = append(removed, path)
-			}
-			if len(removed) > 0 && operationErr == nil {
-				operationErr = runLinuxStoreCommand(refresh...)
-			}
-			// Keep the matching anchors available for an idempotent retry if the
-			// partial removal or the bundle update failed.
-			if operationErr != nil {
-				for _, path := range removed {
-					operationErr = errors.Join(operationErr, copyLinuxAnchor(source, path, sha256))
+				if didRemove {
+					removed = append(removed, path)
 				}
 			}
-			return operationErr
+			refreshAttempted := len(removed) > 0 && operationErr == nil
+			if refreshAttempted {
+				_, operationErr = runLinuxStoreCommand(refresh...)
+			}
+			if operationErr == nil {
+				return nil
+			}
+			var rollbackErr error
+			for _, path := range removed {
+				if _, err := copyLinuxAnchor(source, path, sha256); err != nil {
+					rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore Linux anchor %q: %w", path, err))
+				}
+			}
+			if refreshAttempted && rollbackErr == nil {
+				rollbackErr = restoreLinuxBundle(refresh)
+			}
+			return errors.Join(operationErr, rollbackErr)
 		})
 	}
 	return target
@@ -144,27 +155,51 @@ func linuxAnchor(path, sha256 string) (exists, matches bool, err error) {
 		len(bytes.TrimSpace(rest)) == 0, nil
 }
 
-func copyLinuxAnchor(source, dest, sha256 string) error {
+func copyLinuxAnchor(source, dest, sha256 string) (created bool, err error) {
 	exists, matches, err := linuxAnchor(dest, sha256)
 	if err != nil || matches {
-		return err
+		return false, err
 	}
 	if exists {
-		return fmt.Errorf("Linux anchor path %q is occupied by a different file", dest)
+		return false, fmt.Errorf("Linux anchor path %q is occupied by a different file", dest)
 	}
-	if err := runLinuxStoreCommand("cp", "-nT", "--", source, dest); err != nil {
-		return err
+	// With no-clobber, verbose stdout distinguishes our copy from a skipped
+	// copy when another invocation has already created a matching anchor.
+	out, err := runLinuxStoreCommand("cp", "-nTv", "--", source, dest)
+	if err != nil {
+		return false, err
 	}
 	if _, matches, err := linuxAnchor(dest, sha256); err != nil {
-		return err
+		return false, err
 	} else if !matches {
-		return fmt.Errorf("could not confirm the CA at %q", dest)
+		return false, fmt.Errorf("could not confirm the CA at %q", dest)
+	}
+	return len(out) > 0, nil
+}
+
+func removeLinuxAnchor(path, sha256 string) (removed bool, err error) {
+	_, matches, err := linuxAnchor(path, sha256)
+	if err != nil || !matches {
+		return false, err
+	}
+	_, err = runLinuxStoreCommand("rm", "-f", "--", path)
+	return err == nil, err
+}
+
+func restoreLinuxBundle(refresh []string) error {
+	if _, err := runLinuxStoreCommand(refresh...); err != nil {
+		return fmt.Errorf("refresh Linux trust after restoring anchors: %w", err)
 	}
 	return nil
 }
 
-func runLinuxStoreCommand(args ...string) error {
+func runLinuxStoreCommand(args ...string) ([]byte, error) {
 	cmd := commandWithSudo(args...)
-	out, err := cmd.CombinedOutput()
-	return commandError(strings.Join(args, " "), out, err)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		out := bytes.Join([][]byte{stdout.Bytes(), stderr.Bytes()}, []byte("\n"))
+		return nil, commandError(strings.Join(args, " "), out, err)
+	}
+	return stdout.Bytes(), nil
 }
