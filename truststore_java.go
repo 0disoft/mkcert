@@ -5,12 +5,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
-	"crypto/sha1"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
-	"hash"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,105 +15,123 @@ import (
 	"strings"
 )
 
-var (
-	hasJava    bool
-	hasKeytool bool
+const javaStorePass = "changeit"
 
-	javaHome    string
-	cacertsPath string
-	keytoolPath string
-	storePass   string = "changeit"
-)
-
-func init() {
+func (m *mkcert) javaTarget() trustTarget {
+	target := trustTarget{store: "java"}
+	home := os.Getenv("JAVA_HOME")
+	if home == "" {
+		target.unsupported = "JAVA_HOME is not set"
+		return target
+	}
+	tool := "keytool"
 	if runtime.GOOS == "windows" {
-		keytoolPath = filepath.Join("bin", "keytool.exe")
-	} else {
-		keytoolPath = filepath.Join("bin", "keytool")
+		tool += ".exe"
+	}
+	tool = filepath.Join(home, "bin", tool)
+	target.path = filepath.Join(home, "jre/lib/security/cacerts")
+	if !pathExists(target.path) {
+		target.path = filepath.Join(home, "lib/security/cacerts")
+	}
+	if !pathExists(tool) {
+		target.unavailable = fmt.Sprintf("Java keytool was not found at %q", tool)
+		return target
+	}
+	if !pathExists(target.path) {
+		target.unavailable = "no cacerts keystore found under JAVA_HOME"
+		return target
+	}
+	target.verification = "java_trusted_entry"
+	if m.caCert == nil {
+		return target
 	}
 
-	if v := os.Getenv("JAVA_HOME"); v != "" {
-		hasJava = true
-		javaHome = v
-
-		if pathExists(filepath.Join(v, keytoolPath)) {
-			hasKeytool = true
-			keytoolPath = filepath.Join(v, keytoolPath)
+	alias := m.caUniqueName()
+	sha256 := fingerprint(m.caCert.Raw)
+	list := func() (javaEntries, error) {
+		out, err := exec.Command(tool, "-list", "-rfc",
+			"-J-Duser.language=en", "-J-Duser.country=US",
+			"-keystore", target.path, "-storepass", javaStorePass).CombinedOutput()
+		if err != nil {
+			return javaEntries{}, commandError("keytool -list", out, err)
 		}
-
-		if pathExists(filepath.Join(v, "lib", "security", "cacerts")) {
-			cacertsPath = filepath.Join(v, "lib", "security", "cacerts")
-		}
-
-		if pathExists(filepath.Join(v, "jre", "lib", "security", "cacerts")) {
-			cacertsPath = filepath.Join(v, "jre", "lib", "security", "cacerts")
-		}
+		return readJavaEntries(out, alias, sha256)
 	}
+	target.inspect = func() (trustState, error) {
+		entries, err := list()
+		s := trustState{registered: entries.managed, trusted: entries.trusted}
+		if entries.occupied && !entries.managed {
+			s.detail = "mkcert alias is occupied by another certificate or a key entry"
+		}
+		return s, err
+	}
+	target.install = func() error {
+		entries, err := list()
+		if err != nil || entries.trusted {
+			return err
+		}
+		if entries.occupied {
+			return fmt.Errorf("Java alias %q is occupied by another certificate or a key entry", alias)
+		}
+		args := []string{"-importcert", "-noprompt", "-keystore", target.path, "-storepass", javaStorePass, "-alias", alias}
+		return runTrustTool(tool, args, m.caCert.Raw, "java.io.FileNotFoundException")
+	}
+	target.remove = func() error {
+		entries, err := list()
+		if err != nil || !entries.managed {
+			return err
+		}
+		args := []string{"-delete", "-alias", alias, "-keystore", target.path, "-storepass", javaStorePass}
+		return runTrustTool(tool, args, nil, "java.io.FileNotFoundException")
+	}
+	return target
 }
 
-func (m *mkcert) checkJava() bool {
-	if !hasKeytool {
-		return false
-	}
-
-	// exists returns true if the given x509.Certificate's fingerprint
-	// is in the keytool -list output
-	exists := func(c *x509.Certificate, h hash.Hash, keytoolOutput []byte) bool {
-		h.Write(c.Raw)
-		fp := strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
-		return bytes.Contains(keytoolOutput, []byte(fp))
-	}
-
-	keytoolOutput, err := exec.Command(keytoolPath, "-list", "-keystore", cacertsPath, "-storepass", storePass).CombinedOutput()
-	fatalIfCmdErr(err, "keytool -list", keytoolOutput)
-	// keytool outputs SHA1 and SHA256 (Java 9+) certificates in uppercase hex
-	// with each octet pair delimitated by ":". Drop them from the keytool output
-	keytoolOutput = bytes.Replace(keytoolOutput, []byte(":"), nil, -1)
-
-	// pre-Java 9 uses SHA1 fingerprints
-	s1, s256 := sha1.New(), sha256.New()
-	return exists(m.caCert, s1, keytoolOutput) || exists(m.caCert, s256, keytoolOutput)
+type javaEntries struct {
+	occupied bool // includes key entries, which mkcert must leave alone
+	managed  bool // the expected alias contains this exact trusted certificate
+	trusted  bool // the CA is a trustedCertEntry under any alias
 }
 
-func (m *mkcert) installJava() {
-	args := []string{
-		"-importcert", "-noprompt",
-		"-keystore", cacertsPath,
-		"-storepass", storePass,
-		"-file", filepath.Join(m.CAROOT, rootName),
-		"-alias", m.caUniqueName(),
-	}
-
-	out, err := execKeytool(exec.Command(keytoolPath, args...))
-	fatalIfCmdErr(err, "keytool -importcert", out)
-}
-
-func (m *mkcert) uninstallJava() {
-	args := []string{
-		"-delete",
-		"-alias", m.caUniqueName(),
-		"-keystore", cacertsPath,
-		"-storepass", storePass,
-	}
-	out, err := execKeytool(exec.Command(keytoolPath, args...))
-	if bytes.Contains(out, []byte("does not exist")) {
-		return // cert didn't exist
-	}
-	fatalIfCmdErr(err, "keytool -delete", out)
-}
-
-// execKeytool will execute a "keytool" command and if needed re-execute
-// the command with commandWithSudo to work around file permissions.
-func execKeytool(cmd *exec.Cmd) ([]byte, error) {
-	out, err := cmd.CombinedOutput()
-	if err != nil && bytes.Contains(out, []byte("java.io.FileNotFoundException")) && runtime.GOOS != "windows" {
-		origArgs := cmd.Args[1:]
-		cmd = commandWithSudo(cmd.Path)
-		cmd.Args = append(cmd.Args, origArgs...)
-		cmd.Env = []string{
-			"JAVA_HOME=" + javaHome,
+func readJavaEntries(output []byte, managedAlias, sha256 string) (javaEntries, error) {
+	var result javaEntries
+	var alias, entryType string
+	var certificate strings.Builder
+	sawStore, readingPEM := false, false
+	lines := bufio.NewScanner(bytes.NewReader(output))
+	for lines.Scan() {
+		line := lines.Text()
+		switch {
+		case readingPEM:
+			certificate.WriteString(line + "\n")
+			if line == "-----END CERTIFICATE-----" {
+				readingPEM = false
+				if entryType == "trustedCertEntry" && pemContainsCertificate([]byte(certificate.String()), sha256) {
+					result.trusted = true
+					if strings.EqualFold(alias, managedAlias) {
+						result.managed = true
+					}
+				}
+			}
+		case strings.HasPrefix(line, "Keystore type:"):
+			sawStore = true
+		case strings.HasPrefix(line, "Alias name: "):
+			alias = strings.TrimPrefix(line, "Alias name: ")
+			entryType = ""
+			result.occupied = result.occupied || strings.EqualFold(alias, managedAlias)
+		case strings.HasPrefix(line, "Entry type: "):
+			entryType = strings.TrimPrefix(line, "Entry type: ")
+		case line == "-----BEGIN CERTIFICATE-----":
+			readingPEM = true
+			certificate.Reset()
+			certificate.WriteString(line + "\n")
 		}
-		out, err = cmd.CombinedOutput()
 	}
-	return out, err
+	if err := lines.Err(); err != nil {
+		return result, err
+	}
+	if !sawStore || readingPEM {
+		return result, fmt.Errorf("unexpected keytool -list -rfc output")
+	}
+	return result, nil
 }

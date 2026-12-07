@@ -102,7 +102,11 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 		tpl.PublicKey = key.Public()
 	}
 	now := time.Now()
-	tpl.SerialNumber = randomSerialNumber()
+	serial, err := randomSerialNumber()
+	if err != nil {
+		return fmt.Errorf("generate serial number: %w", err)
+	}
+	tpl.SerialNumber = serial
 	// Preserve mkcert's existing validity period for locally issued leaf certificates.
 	tpl.NotBefore, tpl.NotAfter = now, now.AddDate(2, 3, 0)
 	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, tpl.PublicKey, m.caKey)
@@ -213,11 +217,9 @@ func (m *mkcert) fileNames(hosts []string) (certFile, keyFile, p12File string) {
 	return
 }
 
-func randomSerialNumber() *big.Int {
+func randomSerialNumber() (*big.Int, error) {
 	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
-	fatalIfErr(err, "failed to generate serial number")
-	return serialNumber
+	return rand.Int(rand.Reader, serialNumberLimit)
 }
 
 // loadCA loads a public CA for trust operations and also loads its matching key for issuance.
@@ -338,8 +340,12 @@ func (m *mkcert) newCA() ([]byte, error) {
 
 	skid := sha1.Sum(spki.SubjectPublicKey.Bytes)
 
+	serial, err := randomSerialNumber()
+	if err != nil {
+		return nil, fmt.Errorf("generate CA serial number: %w", err)
+	}
 	tpl := &x509.Certificate{
-		SerialNumber: randomSerialNumber(),
+		SerialNumber: serial,
 		Subject: pkix.Name{
 			Organization:       []string{"mkcert development CA"},
 			OrganizationalUnit: []string{userAndHostname},

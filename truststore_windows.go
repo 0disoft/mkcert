@@ -5,54 +5,80 @@
 package main
 
 import (
-	"crypto/x509"
+	"bytes"
 	"errors"
 	"fmt"
-	"math/big"
-	"os"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-var (
-	FirefoxProfiles     = []string{os.Getenv("USERPROFILE") + "\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles"}
-	CertutilInstallHelp = "" // certutil unsupported on Windows
-	NSSBrowsers         = "Firefox"
-)
-
-func (m *mkcert) installPlatform() bool {
-	store, err := openWindowsRootStore()
-	fatalIfErr(err, "open root store")
-	defer store.close()
-	fatalIfErr(store.addCert(m.caCert.Raw), "add cert")
-	return true
-}
-
-func (m *mkcert) uninstallPlatform() bool {
-	// We'll just remove all certs with the same serial number
-	// Open root store
-	store, err := openWindowsRootStore()
-	fatalIfErr(err, "open root store")
-	defer store.close()
-	// Do the deletion
-	deletedAny, err := store.deleteCertsWithSerial(m.caCert.SerialNumber)
-	if err == nil && !deletedAny {
-		err = fmt.Errorf("no certs found")
+func (m *mkcert) platformTarget() trustTarget {
+	target := trustTarget{store: "system", path: `CurrentUser\Root`, verification: "system_x509"}
+	if m.caCert == nil {
+		return target
 	}
-	fatalIfErr(err, "delete cert")
-	return true
+	target.inspect = func() (trustState, error) {
+		store, err := openCurrentUserWindowsRoot(true)
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			return m.systemTrust(false)
+		}
+		if err != nil {
+			return trustState{}, err
+		}
+		defer store.close()
+		registered, err := store.findCert(m.caCert.Raw, false)
+		if err != nil {
+			return trustState{}, err
+		}
+		return m.systemTrust(registered)
+	}
+	target.install = func() error {
+		root, err := windows.UTF16PtrFromString("ROOT")
+		if err != nil {
+			return err
+		}
+		handle, err := windows.CertOpenSystemStore(0, root)
+		if err != nil {
+			return fmt.Errorf("open Windows root store: %w", err)
+		}
+		store := windowsRootStore(handle)
+		defer store.close()
+		return store.addCert(m.caCert.Raw)
+	}
+	target.remove = func() error {
+		store, err := openCurrentUserWindowsRoot(false)
+		if err != nil {
+			return err
+		}
+		defer store.close()
+		_, err = store.findCert(m.caCert.Raw, true)
+		return err
+	}
+	return target
 }
 
 type windowsRootStore windows.Handle
 
-func openWindowsRootStore() (windowsRootStore, error) {
+func openCurrentUserWindowsRoot(readOnly bool) (windowsRootStore, error) {
 	root, err := windows.UTF16PtrFromString("ROOT")
 	if err != nil {
 		return 0, err
 	}
-	store, err := windows.CertOpenSystemStore(0, root)
-	return windowsRootStore(store), err
+	flags := uint32(windows.CERT_SYSTEM_STORE_CURRENT_USER | windows.CERT_STORE_OPEN_EXISTING_FLAG)
+	if readOnly {
+		flags |= windows.CERT_STORE_READONLY_FLAG
+	}
+	// Inspect and delete only the current user's physical store. The logical
+	// store also exposes roots inherited from LocalMachine.
+	store, err := windows.CertOpenStore(windows.CERT_STORE_PROV_SYSTEM_REGISTRY,
+		0, 0, flags, uintptr(unsafe.Pointer(root)))
+	runtime.KeepAlive(root)
+	if err != nil {
+		return 0, fmt.Errorf("open current user's Windows root store: %w", err)
+	}
+	return windowsRootStore(store), nil
 }
 
 func (w windowsRootStore) close() error {
@@ -65,38 +91,35 @@ func (w windowsRootStore) addCert(cert []byte) error {
 		return err
 	}
 	defer windows.CertFreeCertificateContext(ctx)
-	return windows.CertAddCertificateContextToStore(windows.Handle(w), ctx, windows.CERT_STORE_ADD_REPLACE_EXISTING, nil)
+	err = windows.CertAddCertificateContextToStore(windows.Handle(w), ctx, windows.CERT_STORE_ADD_NEW, nil)
+	if errors.Is(err, windows.Errno(windows.CRYPT_E_EXISTS)) {
+		if matches, findErr := w.findCert(cert, false); findErr == nil && matches {
+			return nil
+		}
+	}
+	return err
 }
 
-func (w windowsRootStore) deleteCertsWithSerial(serial *big.Int) (bool, error) {
+func (w windowsRootStore) findCert(der []byte, remove bool) (bool, error) {
 	var cert *windows.CertContext
-	defer func() {
-		if cert != nil {
-			_ = windows.CertFreeCertificateContext(cert)
-		}
-	}()
-	deletedAny := false
 	for {
 		var err error
 		cert, err = windows.CertEnumCertificatesInStore(windows.Handle(w), cert)
 		if cert == nil {
 			if errors.Is(err, windows.Errno(windows.CRYPT_E_NOT_FOUND)) {
-				return deletedAny, nil
+				return false, nil
 			}
-			return deletedAny, fmt.Errorf("enumerate certificates: %w", err)
+			return false, fmt.Errorf("enumerate Windows root certificates: %w", err)
 		}
-		parsed, err := x509.ParseCertificate(unsafe.Slice(cert.EncodedCert, cert.Length))
-		if err != nil || parsed.SerialNumber == nil || parsed.SerialNumber.Cmp(serial) != 0 {
+		if !bytes.Equal(unsafe.Slice(cert.EncodedCert, cert.Length), der) {
 			continue
 		}
-		// Deletion frees its context; keep the enumeration's context live.
-		duplicate := windows.CertDuplicateCertificateContext(cert)
-		if duplicate == nil {
-			return deletedAny, fmt.Errorf("duplicate certificate context")
+		if remove {
+			// The deletion API takes ownership of the matching context.
+			err = windows.CertDeleteCertificateFromStore(cert)
+		} else {
+			err = windows.CertFreeCertificateContext(cert)
 		}
-		if err := windows.CertDeleteCertificateFromStore(duplicate); err != nil {
-			return deletedAny, fmt.Errorf("delete certificate: %w", err)
-		}
-		deletedAny = true
+		return true, err
 	}
 }

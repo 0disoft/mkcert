@@ -5,21 +5,17 @@
 package main
 
 import (
-	"bytes"
-	"encoding/asn1"
-	"io/ioutil"
-	"log"
+	"crypto/sha1"
+	"errors"
+	"fmt"
 	"os"
-	"path/filepath"
+	"os/exec"
+	"strings"
 
 	"howett.net/plist"
 )
 
-var (
-	FirefoxProfiles     = []string{os.Getenv("HOME") + "/Library/Application Support/Firefox/Profiles/*"}
-	CertutilInstallHelp = "brew install nss"
-	NSSBrowsers         = "Firefox"
-)
+const systemKeychain = "/Library/Keychains/System.keychain"
 
 // https://github.com/golang/go/issues/24652#issuecomment-399826583
 var trustSettings []interface{}
@@ -49,63 +45,96 @@ var trustSettingsData = []byte(`
 </array>
 `)
 
-func (m *mkcert) installPlatform() bool {
-	cmd := commandWithSudo("security", "add-trusted-cert", "-d", "-k", "/Library/Keychains/System.keychain", filepath.Join(m.CAROOT, rootName))
-	out, err := cmd.CombinedOutput()
-	fatalIfCmdErr(err, "security add-trusted-cert", out)
-
-	// Make trustSettings explicit, as older Go does not know the defaults.
-	// https://github.com/golang/go/issues/24652
-
-	plistFile, err := ioutil.TempFile("", "trust-settings")
-	fatalIfErr(err, "failed to create temp file")
-	defer os.Remove(plistFile.Name())
-
-	cmd = commandWithSudo("security", "trust-settings-export", "-d", plistFile.Name())
-	out, err = cmd.CombinedOutput()
-	fatalIfCmdErr(err, "security trust-settings-export", out)
-
-	plistData, err := ioutil.ReadFile(plistFile.Name())
-	fatalIfErr(err, "failed to read trust settings")
-	var plistRoot map[string]interface{}
-	_, err = plist.Unmarshal(plistData, &plistRoot)
-	fatalIfErr(err, "failed to parse trust settings")
-
-	rootSubjectASN1, _ := asn1.Marshal(m.caCert.Subject.ToRDNSequence())
-
-	if plistRoot["trustVersion"].(uint64) != 1 {
-		log.Fatalln("ERROR: unsupported trust settings version:", plistRoot["trustVersion"])
+func (m *mkcert) platformTarget() trustTarget {
+	target := trustTarget{store: "system", path: systemKeychain, verification: "system_x509"}
+	if m.caCert == nil {
+		return target
 	}
-	trustList := plistRoot["trustList"].(map[string]interface{})
-	for key := range trustList {
-		entry := trustList[key].(map[string]interface{})
-		if _, ok := entry["issuerName"]; !ok {
-			continue
+	// macOS indexes admin trust records by the certificate's SHA-1 digest.
+	hash := fmt.Sprintf("%X", sha1.Sum(m.caCert.Raw))
+	target.inspect = func() (trustState, error) {
+		settings, err := readAdminTrustSettings()
+		if err != nil {
+			return trustState{}, err
 		}
-		issuerName := entry["issuerName"].([]byte)
-		if !bytes.Equal(rootSubjectASN1, issuerName) {
-			continue
-		}
-		entry["trustSettings"] = trustSettings
-		break
+		_, registered := settings.entries[hash]
+		return m.systemTrust(registered)
 	}
-
-	plistData, err = plist.MarshalIndent(plistRoot, plist.XMLFormat, "\t")
-	fatalIfErr(err, "failed to serialize trust settings")
-	err = ioutil.WriteFile(plistFile.Name(), plistData, 0600)
-	fatalIfErr(err, "failed to write trust settings")
-
-	cmd = commandWithSudo("security", "trust-settings-import", "-d", plistFile.Name())
-	out, err = cmd.CombinedOutput()
-	fatalIfCmdErr(err, "security trust-settings-import", out)
-
-	return true
+	target.install = func() error {
+		return withPublicCA(m.caCert.Raw, func(path string) error {
+			if err := runSecurity("add-trusted-cert", "-d", "-k", systemKeychain, path); err != nil {
+				return err
+			}
+			// Keep the existing explicit policy for macOS. Removing the export and
+			// import requires a native equivalence test across supported versions.
+			return applyExplicitMacTrust(hash)
+		})
+	}
+	target.remove = func() error {
+		return withPublicCA(m.caCert.Raw, func(path string) error {
+			return runSecurity("remove-trusted-cert", "-d", path)
+		})
+	}
+	return target
 }
 
-func (m *mkcert) uninstallPlatform() bool {
-	cmd := commandWithSudo("security", "remove-trusted-cert", "-d", filepath.Join(m.CAROOT, rootName))
-	out, err := cmd.CombinedOutput()
-	fatalIfCmdErr(err, "security remove-trusted-cert", out)
+type adminTrustSettings struct {
+	document map[string]interface{}
+	entries  map[string]interface{}
+}
 
-	return true
+func readAdminTrustSettings() (adminTrustSettings, error) {
+	var settings adminTrustSettings
+	// -q suppresses the success message so stdout contains only the plist.
+	// Reading the admin domain does not require running security with sudo.
+	out, err := exec.Command("/usr/bin/security", "-q", "trust-settings-export", "-d", "/dev/stdout").Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			if strings.Contains(string(exit.Stderr), "No Trust Settings were found") {
+				return settings, nil
+			}
+			return settings, commandError("security trust-settings-export", exit.Stderr, err)
+		}
+		return settings, err
+	}
+	if _, err := plist.Unmarshal(out, &settings.document); err != nil {
+		return settings, fmt.Errorf("parse admin trust settings: %w", err)
+	}
+	if settings.document["trustVersion"] != uint64(1) {
+		return settings, fmt.Errorf("unsupported admin trust settings version %v", settings.document["trustVersion"])
+	}
+	settings.entries, _ = settings.document["trustList"].(map[string]interface{})
+	return settings, nil
+}
+
+func applyExplicitMacTrust(hash string) error {
+	settings, err := readAdminTrustSettings()
+	if err != nil {
+		return err
+	}
+	entry, exists := settings.entries[hash].(map[string]interface{})
+	if !exists {
+		return fmt.Errorf("the CA was not found in the exported admin trust settings")
+	}
+	entry["trustSettings"] = trustSettings
+	data, err := plist.MarshalIndent(settings.document, plist.XMLFormat, "\t")
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp("", "mkcert-trust-settings-*.plist")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.Write(data)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return runSecurity("trust-settings-import", "-d", file.Name())
+}
+
+func runSecurity(args ...string) error {
+	cmd := commandWithSudo(append([]string{"/usr/bin/security"}, args...)...)
+	out, err := cmd.CombinedOutput()
+	return commandError("security "+args[0], out, err)
 }

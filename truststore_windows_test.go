@@ -6,7 +6,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestWindowsStoreAddAndDelete(t *testing.T) {
+func TestWindowsStoreDeletesExactCertificate(t *testing.T) {
 	handle, err := windows.CertOpenStore(windows.CERT_STORE_PROV_MEMORY, 0, 0, windows.CERT_STORE_CREATE_NEW_FLAG, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -14,19 +14,20 @@ func TestWindowsStoreAddAndDelete(t *testing.T) {
 	store := windowsRootStore(handle)
 	defer store.close()
 
-	for i := 0; i < 2; i++ {
-		m := &mkcert{CAROOT: t.TempDir(), ecdsa: true}
-		if _, err := m.loadCA(true, true); err != nil {
+	ca := testTrustCA(t, "first CA")
+	other := testTrustCA(t, "second CA")
+	for _, der := range [][]byte{ca, other, ca} {
+		if err := store.addCert(der); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.addCert(m.caCert.Raw); err != nil {
-			t.Fatal(err)
-		}
-		if removed, err := store.deleteCertsWithSerial(m.caCert.SerialNumber); !removed || err != nil {
-			t.Fatalf("delete existing CA: removed %v, error %v", removed, err)
-		}
-		if removed, err := store.deleteCertsWithSerial(m.caCert.SerialNumber); removed || err != nil {
-			t.Fatalf("delete absent CA: removed %v, error %v", removed, err)
-		}
+	}
+	if removed, err := store.findCert(ca, true); !removed || err != nil {
+		t.Fatalf("delete existing CA: removed %v, error %v", removed, err)
+	}
+	if removed, err := store.findCert(ca, true); removed || err != nil {
+		t.Fatalf("delete absent CA: removed %v, error %v", removed, err)
+	}
+	if found, err := store.findCert(other, false); !found || err != nil {
+		t.Fatalf("unrelated CA with the same serial: found %v, error %v", found, err)
 	}
 }

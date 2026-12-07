@@ -132,12 +132,51 @@ mkcert supports the following root stores:
 * Chrome and Chromium
 * Java (when `JAVA_HOME` is set)
 
-To only install the local root CA into a subset of them, you can set the `TRUST_STORES` environment variable to a comma-separated list. Options are: "system", "java" and "nss" (includes Firefox).
+Set `TRUST_STORES` to a comma-separated list of `system`, `java`, and `nss`
+to select the stores to check or update. Spaces around names are allowed and
+unknown names are rejected. Use `none` to skip trust store work.
 
 On Linux, Chromium M146 and later default to `$XDG_DATA_HOME/pki/nssdb`,
 usually `~/.local/share/pki/nssdb`. An existing `~/.pki/nssdb` directory
 takes precedence, including before Chromium initializes its database there.
 Uninstall checks both locations.
+
+### Checking trust
+
+`mkcert -status` reports the CA path, SHA-256 fingerprint, expiration, and
+the results for each selected store and detected NSS profile. It only needs
+the public CA certificate. It does not create a CA, read its private key, or
+modify any trust store.
+
+```sh
+mkcert -status
+TRUST_STORES=system,nss mkcert -status -json
+```
+
+`-status -json` writes one object with `schema_version` (currently `1`),
+`ca`, and `stores` to stdout. `registered` reports whether the exact CA
+occupies mkcert's managed entry. `trusted` reports the result of the store's
+check. An independently installed CA can be trusted while its managed entry
+is absent. The `verification` field identifies the check:
+
+- `system_x509` verifies the CA against the current system roots.
+- `nss_ssl_ca` validates the CA at mkcert's nickname for SSL in the listed
+  NSS database.
+- `java_trusted_entry` checks for the CA as a trusted certificate entry in
+  the selected Java `cacerts`. Applications using another Java truststore
+  use that truststore's own configuration.
+
+Unknown registration or trust is represented by `null`. A missing local CA,
+an absent entry, or a store that does not apply is reported as a status. A
+missing required tool, a corrupt CA, or a failed inspection returns a
+nonzero exit code.
+
+`-install` and `-uninstall` report results per store or NSS profile and
+continue after a failure in another store. Both return a nonzero exit code
+when any selected store fails. Rerun the command after resolving the
+reported failure. An already removed entry is a successful no-op. On
+Windows, mkcert removes only matching entries in the current user's store.
+On macOS, removal clears the matching administrator trust setting.
 
 ## Advanced topics
 

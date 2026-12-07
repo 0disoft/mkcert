@@ -6,94 +6,165 @@ package main
 
 import (
 	"bytes"
+	"encoding/pem"
+	"errors"
 	"fmt"
-	"io/ioutil"
-	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
 
-var (
-	FirefoxProfiles = []string{os.Getenv("HOME") + "/.mozilla/firefox/*",
-		os.Getenv("HOME") + "/snap/firefox/common/.mozilla/firefox/*"}
-	NSSBrowsers = "Firefox and/or Chrome/Chromium"
-
-	SystemTrustFilename string
-	SystemTrustCommand  []string
-	CertutilInstallHelp string
-)
-
-func init() {
+func linuxStore() (string, []string) {
 	switch {
-	case binaryExists("apt"):
-		CertutilInstallHelp = "apt install libnss3-tools"
-	case binaryExists("yum"):
-		CertutilInstallHelp = "yum install nss-tools"
-	case binaryExists("zypper"):
-		CertutilInstallHelp = "zypper install mozilla-nss-tools"
-	}
-	if pathExists("/etc/pki/ca-trust/source/anchors/") {
-		SystemTrustFilename = "/etc/pki/ca-trust/source/anchors/%s.pem"
-		SystemTrustCommand = []string{"update-ca-trust", "extract"}
-	} else if pathExists("/usr/local/share/ca-certificates/") {
-		SystemTrustFilename = "/usr/local/share/ca-certificates/%s.crt"
-		SystemTrustCommand = []string{"update-ca-certificates"}
-	} else if pathExists("/etc/ca-certificates/trust-source/anchors/") {
-		SystemTrustFilename = "/etc/ca-certificates/trust-source/anchors/%s.crt"
-		SystemTrustCommand = []string{"trust", "extract-compat"}
-	} else if pathExists("/usr/share/pki/trust/anchors") {
-		SystemTrustFilename = "/usr/share/pki/trust/anchors/%s.pem"
-		SystemTrustCommand = []string{"update-ca-certificates"}
+	case pathExists("/etc/pki/ca-trust/source/anchors/"):
+		return "/etc/pki/ca-trust/source/anchors/%s.pem", []string{"update-ca-trust", "extract"}
+	case pathExists("/usr/local/share/ca-certificates/"):
+		return "/usr/local/share/ca-certificates/%s.crt", []string{"update-ca-certificates"}
+	case pathExists("/etc/ca-certificates/trust-source/anchors/"):
+		return "/etc/ca-certificates/trust-source/anchors/%s.crt", []string{"trust", "extract-compat"}
+	case pathExists("/usr/share/pki/trust/anchors"):
+		return "/usr/share/pki/trust/anchors/%s.pem", []string{"update-ca-certificates"}
+	default:
+		return "", nil
 	}
 }
 
-func (m *mkcert) systemTrustFilename() string {
-	return fmt.Sprintf(SystemTrustFilename, strings.Replace(m.caUniqueName(), " ", "_", -1))
-}
-
-func (m *mkcert) installPlatform() bool {
-	if SystemTrustCommand == nil {
-		log.Printf("Installing to the system store is not yet supported on this Linux 😣 but %s will still work.", NSSBrowsers)
-		log.Printf("You can also manually install the root certificate at %q.", filepath.Join(m.CAROOT, rootName))
-		return false
+func (m *mkcert) platformTarget() trustTarget {
+	pattern, refresh := linuxStore()
+	if pattern == "" {
+		return trustTarget{store: "system", unsupported: "no supported Linux anchor directory was found"}
 	}
-
-	cert, err := ioutil.ReadFile(filepath.Join(m.CAROOT, rootName))
-	fatalIfErr(err, "failed to read root certificate")
-
-	cmd := commandWithSudo("tee", m.systemTrustFilename())
-	cmd.Stdin = bytes.NewReader(cert)
-	out, err := cmd.CombinedOutput()
-	fatalIfCmdErr(err, "tee", out)
-
-	cmd = commandWithSudo(SystemTrustCommand...)
-	out, err = cmd.CombinedOutput()
-	fatalIfCmdErr(err, strings.Join(SystemTrustCommand, " "), out)
-
-	return true
-}
-
-func (m *mkcert) uninstallPlatform() bool {
-	if SystemTrustCommand == nil {
-		return false
+	target := trustTarget{store: "system", path: filepath.Dir(pattern), verification: "system_x509"}
+	if m.caCert == nil {
+		return target
 	}
-
-	cmd := commandWithSudo("rm", "-f", m.systemTrustFilename())
-	out, err := cmd.CombinedOutput()
-	fatalIfCmdErr(err, "rm", out)
-
-	// We used to install under non-unique filenames.
-	legacyFilename := fmt.Sprintf(SystemTrustFilename, "mkcert-rootCA")
-	if pathExists(legacyFilename) {
-		cmd := commandWithSudo("rm", "-f", legacyFilename)
+	current := fmt.Sprintf(pattern, strings.ReplaceAll(m.caUniqueName(), " ", "_"))
+	legacy := fmt.Sprintf(pattern, "mkcert-rootCA")
+	sha256 := fingerprint(m.caCert.Raw)
+	// Go caches Linux system roots per process, so the post-change check must
+	// run in a fresh process to inspect the updated system bundle.
+	changed := false
+	target.inspect = func() (trustState, error) {
+		var registered bool
+		for _, path := range []string{current, legacy} {
+			_, matches, err := linuxAnchor(path, sha256)
+			if err != nil {
+				return trustState{}, err
+			}
+			registered = registered || matches
+		}
+		if !changed {
+			return m.systemTrust(registered)
+		}
+		s := trustState{registered: registered}
+		executable, err := os.Executable()
+		if err != nil {
+			return s, err
+		}
+		cmd := exec.Command(executable, "-internal-system-trust")
+		cmd.Stdin = bytes.NewReader(m.caCert.Raw)
 		out, err := cmd.CombinedOutput()
-		fatalIfCmdErr(err, "rm (legacy filename)", out)
+		if err != nil {
+			return s, commandError("verify updated system trust", out, err)
+		}
+		s.detail = strings.TrimSpace(string(out))
+		if s.detail == "trusted" {
+			s.trusted = true
+			s.detail = ""
+		}
+		return s, nil
 	}
+	target.install = func() error {
+		changed = true
+		return withPublicCA(m.caCert.Raw, func(source string) error {
+			if err := copyLinuxAnchor(source, current, sha256); err != nil {
+				return err
+			}
+			return runLinuxStoreCommand(refresh...)
+		})
+	}
+	target.remove = func() error {
+		changed = true
+		return withPublicCA(m.caCert.Raw, func(source string) error {
+			var removed []string
+			var operationErr error
+			for _, path := range []string{current, legacy} {
+				_, matches, err := linuxAnchor(path, sha256)
+				if err != nil {
+					operationErr = err
+					break
+				}
+				if !matches {
+					continue
+				}
+				if err := runLinuxStoreCommand("rm", "-f", "--", path); err != nil {
+					operationErr = err
+					break
+				}
+				removed = append(removed, path)
+			}
+			if len(removed) > 0 && operationErr == nil {
+				operationErr = runLinuxStoreCommand(refresh...)
+			}
+			// Keep the matching anchors available for an idempotent retry if the
+			// partial removal or the bundle update failed.
+			if operationErr != nil {
+				for _, path := range removed {
+					operationErr = errors.Join(operationErr, copyLinuxAnchor(source, path, sha256))
+				}
+			}
+			return operationErr
+		})
+	}
+	return target
+}
 
-	cmd = commandWithSudo(SystemTrustCommand...)
-	out, err = cmd.CombinedOutput()
-	fatalIfCmdErr(err, strings.Join(SystemTrustCommand, " "), out)
+func linuxAnchor(path, sha256 string) (exists, matches bool, err error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return true, false, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return true, false, err
+	}
+	data = bytes.TrimSpace(data)
+	if !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) {
+		return true, false, nil
+	}
+	cert, rest := pem.Decode(data)
+	return true, cert != nil && cert.Type == "CERTIFICATE" && fingerprint(cert.Bytes) == sha256 &&
+		len(bytes.TrimSpace(rest)) == 0, nil
+}
 
-	return true
+func copyLinuxAnchor(source, dest, sha256 string) error {
+	exists, matches, err := linuxAnchor(dest, sha256)
+	if err != nil || matches {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("Linux anchor path %q is occupied by a different file", dest)
+	}
+	if err := runLinuxStoreCommand("cp", "-nT", "--", source, dest); err != nil {
+		return err
+	}
+	if _, matches, err := linuxAnchor(dest, sha256); err != nil {
+		return err
+	} else if !matches {
+		return fmt.Errorf("could not confirm the CA at %q", dest)
+	}
+	return nil
+}
+
+func runLinuxStoreCommand(args ...string) error {
+	cmd := commandWithSudo(args...)
+	out, err := cmd.CombinedOutput()
+	return commandError(strings.Join(args, " "), out, err)
 }

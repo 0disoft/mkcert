@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
-	"strings"
 	"sync"
 
 	"golang.org/x/net/idna"
@@ -44,6 +43,9 @@ const shortUsage = `Usage of mkcert:
 	$ mkcert -uninstall
 	Uninstall the local CA (but do not delete it).
 
+	$ mkcert -status
+	Check the local CA and its trust stores.
+
 `
 
 const advancedUsage = `Advanced options:
@@ -65,6 +67,10 @@ const advancedUsage = `Advanced options:
 	    Generate a certificate based on the supplied CSR. Conflicts with
 	    all other flags and arguments except -install and -cert-file.
 
+	-status [-json]
+	    Report the local CA and trust store status without changing them.
+	    Use -json for machine-readable output.
+
 	-CAROOT
 	    Print the CA certificate and key storage location.
 
@@ -75,7 +81,7 @@ const advancedUsage = `Advanced options:
 	$TRUST_STORES (environment variable)
 	    A comma-separated list of trust stores to install the local
 	    root CA into. Options are: "system", "java" and "nss" (includes
-	    Firefox). Autodetected by default.
+	    Firefox). Autodetected by default. Use "none" to skip trust stores.
 
 `
 
@@ -85,11 +91,17 @@ const advancedUsage = `Advanced options:
 var Version string
 
 func main() {
+	log.SetFlags(0)
+	if len(os.Args) == 2 && os.Args[1] == "-internal-system-trust" {
+		if err := verifySystemTrustInput(os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 1 {
 		fmt.Print(shortUsage)
 		return
 	}
-	log.SetFlags(0)
 	var (
 		installFlag   = flag.Bool("install", false, "")
 		uninstallFlag = flag.Bool("uninstall", false, "")
@@ -103,12 +115,27 @@ func main() {
 		keyFileFlag   = flag.String("key-file", "", "")
 		p12FileFlag   = flag.String("p12-file", "", "")
 		versionFlag   = flag.Bool("version", false, "")
+		statusFlag    = flag.Bool("status", false, "")
+		jsonFlag      = flag.Bool("json", false, "")
 	)
 	flag.Usage = func() {
 		fmt.Fprint(flag.CommandLine.Output(), shortUsage)
 		fmt.Fprintln(flag.CommandLine.Output(), `For more options, run "mkcert -help".`)
 	}
 	flag.Parse()
+	if *jsonFlag && !*statusFlag {
+		log.Fatal("ERROR: -json requires -status")
+	}
+	if *statusFlag {
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name != "status" && f.Name != "json" {
+				log.Fatal("ERROR: -status can only be combined with -json")
+			}
+		})
+		if flag.NArg() != 0 {
+			log.Fatal("ERROR: -status does not take positional arguments")
+		}
+	}
 	if *helpFlag {
 		fmt.Print(shortUsage)
 		fmt.Print(advancedUsage)
@@ -144,6 +171,7 @@ func main() {
 	}
 	err := (&mkcert{
 		installMode: *installFlag, uninstallMode: *uninstallFlag, csrPath: *csrFlag,
+		statusMode: *statusFlag, jsonOutput: *jsonFlag,
 		pkcs12: *pkcs12Flag, ecdsa: *ecdsaFlag, client: *clientFlag,
 		certFile: *certFileFlag, keyFile: *keyFileFlag, p12File: *p12FileFlag,
 	}).run(flag.Args())
@@ -159,6 +187,7 @@ const caLockName = ".mkcert-ca.lock"
 
 type mkcert struct {
 	installMode, uninstallMode bool
+	statusMode, jsonOutput     bool
 	pkcs12, ecdsa, client      bool
 	keyFile, certFile, p12File string
 	csrPath                    string
@@ -169,13 +198,20 @@ type mkcert struct {
 }
 
 func (m *mkcert) run(args []string) error {
-	if len(args) == 0 && m.csrPath == "" && !m.installMode && !m.uninstallMode {
+	if len(args) == 0 && m.csrPath == "" && !m.installMode && !m.uninstallMode && !m.statusMode {
 		flag.Usage()
 		return nil
 	}
 	m.CAROOT = getCAROOT()
 	if m.CAROOT == "" {
 		return fmt.Errorf("failed to find the default CA location, set CAROOT")
+	}
+	selection, err := parseTrustStores(os.Getenv("TRUST_STORES"))
+	if err != nil {
+		return err
+	}
+	if m.statusMode {
+		return m.status(os.Stdout, selection, m.jsonOutput)
 	}
 
 	if m.uninstallMode {
@@ -184,8 +220,9 @@ func (m *mkcert) run(args []string) error {
 			return err
 		}
 		if found {
-			m.uninstall()
+			return m.reportTrust(selection, uninstallTrust)
 		}
+		log.Print("No local CA certificate found; no trust stores changed.")
 		return nil
 	}
 
@@ -212,27 +249,14 @@ func (m *mkcert) run(args []string) error {
 		return err
 	}
 	if m.installMode {
-		m.install()
+		if err := m.reportTrust(selection, installTrust); err != nil {
+			return err
+		}
 		if !signing {
 			return nil
 		}
 	} else {
-		var warning bool
-		if storeEnabled("system") && !m.checkPlatform() {
-			warning = true
-			log.Println("Note: the local CA is not installed in the system trust store.")
-		}
-		if storeEnabled("nss") && hasNSS && CertutilInstallHelp != "" && !m.checkNSS() {
-			warning = true
-			log.Printf("Note: the local CA is not installed in the %s trust store.", NSSBrowsers)
-		}
-		if storeEnabled("java") && hasJava && !m.checkJava() {
-			warning = true
-			log.Println("Note: the local CA is not installed in the Java trust store.")
-		}
-		if warning {
-			log.Println("Run \"mkcert -install\" for certificates to be trusted automatically ⚠️")
-		}
+		m.warnIfUntrusted(selection)
 	}
 
 	if csr != nil {
@@ -292,104 +316,6 @@ func getCAROOT() string {
 		dir = filepath.Join(dir, ".local", "share")
 	}
 	return filepath.Join(dir, "mkcert")
-}
-
-func (m *mkcert) install() {
-	if storeEnabled("system") {
-		if m.checkPlatform() {
-			log.Print("The local CA is already installed in the system trust store! 👍")
-		} else {
-			if m.installPlatform() {
-				log.Print("The local CA is now installed in the system trust store! ⚡️")
-			}
-		}
-	}
-	if storeEnabled("nss") && hasNSS {
-		if m.checkNSS() {
-			log.Printf("The local CA is already installed in the %s trust store! 👍", NSSBrowsers)
-		} else {
-			if hasCertutil && m.installNSS() {
-				log.Printf("The local CA is now installed in the %s trust store (requires browser restart)! 🦊", NSSBrowsers)
-			} else if CertutilInstallHelp == "" {
-				log.Printf(`Note: %s support is not available on your platform. ℹ️`, NSSBrowsers)
-			} else if !hasCertutil {
-				log.Printf(`Warning: "certutil" is not available, so the CA can't be automatically installed in %s! ⚠️`, NSSBrowsers)
-				log.Printf(`Install "certutil" with "%s" and re-run "mkcert -install" 👈`, CertutilInstallHelp)
-			}
-		}
-	}
-	if storeEnabled("java") && hasJava {
-		if m.checkJava() {
-			log.Println("The local CA is already installed in Java's trust store! 👍")
-		} else {
-			if hasKeytool {
-				m.installJava()
-				log.Println("The local CA is now installed in Java's trust store! ☕️")
-			} else {
-				log.Println(`Warning: "keytool" is not available, so the CA can't be automatically installed in Java's trust store! ⚠️`)
-			}
-		}
-	}
-	log.Print("")
-}
-
-func (m *mkcert) uninstall() {
-	if storeEnabled("nss") && hasNSS {
-		if hasCertutil {
-			m.uninstallNSS()
-		} else if CertutilInstallHelp != "" {
-			log.Print("")
-			log.Printf(`Warning: "certutil" is not available, so the CA can't be automatically uninstalled from %s (if it was ever installed)! ⚠️`, NSSBrowsers)
-			log.Printf(`You can install "certutil" with "%s" and re-run "mkcert -uninstall" 👈`, CertutilInstallHelp)
-			log.Print("")
-		}
-	}
-	if storeEnabled("java") && hasJava {
-		if hasKeytool {
-			m.uninstallJava()
-		} else {
-			log.Print("")
-			log.Println(`Warning: "keytool" is not available, so the CA can't be automatically uninstalled from Java's trust store (if it was ever installed)! ⚠️`)
-			log.Print("")
-		}
-	}
-	if storeEnabled("system") && m.uninstallPlatform() {
-		log.Print("The local CA is now uninstalled from the system trust store(s)! 👋")
-		log.Print("")
-	} else if storeEnabled("nss") && hasCertutil {
-		log.Printf("The local CA is now uninstalled from the %s trust store(s)! 👋", NSSBrowsers)
-		log.Print("")
-	}
-}
-
-func (m *mkcert) checkPlatform() bool {
-	_, err := m.caCert.Verify(x509.VerifyOptions{})
-	return err == nil
-}
-
-func storeEnabled(name string) bool {
-	stores := os.Getenv("TRUST_STORES")
-	if stores == "" {
-		return true
-	}
-	for _, store := range strings.Split(stores, ",") {
-		if store == name {
-			return true
-		}
-	}
-	return false
-}
-
-func fatalIfErr(err error, msg string) {
-	if err != nil {
-		log.Fatalf("ERROR: %s: %s", msg, err)
-	}
-}
-
-func fatalIfCmdErr(err error, cmd string, out []byte) {
-	if err != nil {
-		log.Fatalf("ERROR: failed to execute \"%s\": %s\n\n%s\n", cmd, err, out)
-	}
 }
 
 func pathExists(path string) bool {
