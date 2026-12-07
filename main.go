@@ -70,6 +70,12 @@ const advancedUsage = `Advanced options:
 	    Reuse a valid, matching pair of separate certificate and key PEM files.
 	    Issue a new pair when the files are missing, unsuitable or near expiry.
 
+	-plan [-json] NAME...
+	    Preview the decision -ensure would make for a PEM pair.
+
+	[-plan] -config FILE [-json]
+	    Apply or preview a versioned project JSON configuration.
+
 	-status [-json]
 	    Report the local CA and trust store status without changing them.
 	    Use -json for machine-readable output.
@@ -139,6 +145,8 @@ type mkcert struct {
 	repairMacTrust                       bool
 	statusMode, diagnoseMode, jsonOutput bool
 	ensureMode, exportMode               bool
+	planMode                             bool
+	configFile                           string
 	days                                 int
 	pkcs12, ecdsa, client                bool
 	keyFile, certFile, p12File           string
@@ -157,7 +165,7 @@ func (m *mkcert) isSigning(args []string) bool {
 }
 
 func (m *mkcert) hasWork(args []string) bool {
-	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode
+	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode || m.planMode || m.configFile != ""
 }
 
 func (m *mkcert) validateMacRepair(args []string) error {
@@ -171,8 +179,14 @@ func (m *mkcert) validateMacRepair(args []string) error {
 }
 
 func (m *mkcert) validateIssuance(args []string) error {
+	if m.configFile != "" {
+		return nil // project entries validate their own issuance options
+	}
 	if m.ensureMode && (len(args) == 0 || m.csrPath != "" || m.pkcs12 || m.p12File != "" || m.uninstallMode) {
 		return fmt.Errorf("-ensure requires names and separate certificate and key PEM files")
+	}
+	if m.planMode && (len(args) == 0 || m.csrPath != "" || m.pkcs12 || m.p12File != "") {
+		return fmt.Errorf("-plan requires names and separate certificate and key PEM files")
 	}
 	if m.days != 0 && (!m.isSigning(args) || m.uninstallMode || m.days < 0 || m.days > maxLeafDays) {
 		return fmt.Errorf("-days requires certificate issuance and must be between 1 and %d", maxLeafDays)
@@ -201,9 +215,26 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 	if m.exportMode {
 		return m.exportCA(stdout)
 	}
+	if m.planMode && m.configFile != "" {
+		return m.runProject(nil, stdout)
+	}
+	if m.planMode {
+		tpl, hosts, err := m.leafTemplate(args)
+		if err != nil {
+			return err
+		}
+		out, err := m.pemPairOutput(hosts, "-plan")
+		if err != nil {
+			return err
+		}
+		return m.planCertificate(tpl, out, stdout)
+	}
 	selection, err := parseTrustStores(os.Getenv("TRUST_STORES"))
 	if err != nil {
 		return err
+	}
+	if m.configFile != "" {
+		return m.runProject(selection, stdout)
 	}
 	if m.repairMacTrust {
 		if !selection["system"] {
@@ -259,7 +290,7 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 		if out.format != formatPEMPair {
 			return fmt.Errorf("-ensure requires separate certificate and key PEM files")
 		}
-		return m.ensureCertificate(tpl, hosts, out, selection, stdout)
+		return m.ensureCertificate(tpl, out, selection, stdout)
 	}
 	if !signing {
 		if _, err := m.loadPublicCA(true); err != nil {

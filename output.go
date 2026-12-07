@@ -85,6 +85,14 @@ func (m *mkcert) planCertificateOutput(hosts []string) (certificateOutput, error
 	return out, nil
 }
 
+func (m *mkcert) pemPairOutput(hosts []string, command string) (certificateOutput, error) {
+	out, err := m.planCertificateOutput(hosts)
+	if err == nil && out.format != formatPEMPair {
+		err = fmt.Errorf("%s requires separate certificate and key PEM files", command)
+	}
+	return out, err
+}
+
 func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
 	caDir, err := resolvedPath(m.CAROOT)
 	if err != nil {

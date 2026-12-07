@@ -244,15 +244,15 @@ func TestEnsureRenewsNearExpiryWithFixedClock(t *testing.T) {
 	if err := setLeafValidity(wanted, m.caCert, now, m.days); err != nil {
 		t.Fatal(err)
 	}
-	if canReuseCertificate(leaf, wanted, m.caCert, m.days, true) {
-		t.Fatal("reused near-expiry certificate that could be extended")
+	if reason := certificateReuseReason(leaf, wanted, m.caCert, m.days, true); reason != "renewal_due" {
+		t.Fatalf("near-expiry certificate: got %q, want renewal_due", reason)
 	}
 	capped := sign(m.caCert.NotAfter.AddDate(0, 0, -7), m.caCert.NotAfter)
 	if err := setLeafValidity(wanted, m.caCert, m.caCert.NotAfter.Add(-time.Hour), m.days); err != nil {
 		t.Fatal(err)
 	}
-	if !canReuseCertificate(capped, wanted, m.caCert, m.days, true) {
-		t.Fatal("would reissue certificate that already reaches the CA's expiration")
+	if reason := certificateReuseReason(capped, wanted, m.caCert, m.days, true); reason != "valid_pair" {
+		t.Fatalf("certificate capped by its CA: got %q, want valid_pair", reason)
 	}
 }
 

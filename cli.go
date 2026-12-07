@@ -35,6 +35,8 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.diagnoseMode, "diagnose", false, "")
 	flags.BoolVar(&command.jsonOutput, "json", false, "")
 	flags.BoolVar(&command.ensureMode, "ensure", false, "")
+	flags.BoolVar(&command.planMode, "plan", false, "")
+	flags.StringVar(&command.configFile, "config", "", "")
 	flags.BoolVar(&command.exportMode, "export-ca", false, "")
 	flags.IntVar(&command.days, "days", 0, "")
 	if err := flags.Parse(args); err != nil {
@@ -47,7 +49,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
-	if c.jsonOutput && !c.statusMode && !c.ensureMode && !c.diagnoseMode {
+	if c.jsonOutput && !c.statusMode && !c.ensureMode && !c.diagnoseMode && !c.planMode && c.configFile == "" {
 		return fmt.Errorf("-json requires -status or -ensure")
 	}
 	for _, mode := range []struct {
@@ -73,6 +75,32 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 	}
 	if supplied["days"] && (c.days < 1 || c.days > maxLeafDays) {
 		return fmt.Errorf("-days must be between 1 and %d", maxLeafDays)
+	}
+	if supplied["config"] {
+		if c.configFile == "" {
+			return fmt.Errorf("-config requires a project file")
+		}
+		for name := range supplied {
+			switch name {
+			case "config", "plan", "json":
+			default:
+				return fmt.Errorf("-config can only be combined with -plan and -json")
+			}
+		}
+		if len(c.args) != 0 {
+			return fmt.Errorf("-config does not take positional arguments")
+		}
+		return nil
+	}
+	if c.planMode {
+		for name := range supplied {
+			switch name {
+			case "plan", "json", "ecdsa", "client", "days", "cert-file", "key-file":
+			default:
+				return fmt.Errorf("-plan only accepts separate PEM certificate options")
+			}
+		}
+		return c.validateIssuance(c.args)
 	}
 	if c.repairMacTrust {
 		for name := range supplied {

@@ -52,7 +52,7 @@ architecture. On Linux or macOS, use `sha256sum` or `shasum -a 256`;
 on Windows use PowerShell's `Get-FileHash -Algorithm SHA256`. Compare the
 result with the asset's entry in `SHA256SUMS`, then run the downloaded
 binary by its explicit path with `-version`. It should report the release
-tag, for example `v1.9.0`. On Linux and macOS, make it executable with
+tag, for example `v1.10.0`. On Linux and macOS, make it executable with
 `chmod +x` if needed.
 
 ### macOS
@@ -244,6 +244,12 @@ explicit policies in a single per-certificate update.
 	    Reuse a valid pair of separate PEM certificate and key files.
 	    Generate or renew the pair when needed.
 
+	-plan [-json] NAME...
+	    Preview the -ensure decision for a PEM pair.
+
+	[-plan] -config FILE [-json]
+	    Apply or preview the pairs in a project JSON configuration.
+
 	-diagnose [-json]
 	    Inspect local trust and report reasons and suggested next steps.
 
@@ -289,6 +295,79 @@ new pair on each run. Concurrent separate PEM writers coordinate through
 `-ensure -json` writes one object to stdout with `schema_version` (currently
 `1`), `action` (`reused`, `created`, or `renewed`), `cert_file`, `key_file`,
 and `not_after` (RFC 3339). Diagnostic messages go to stderr.
+
+### Previewing certificate changes
+
+Use `-plan` with the same names and PEM options you would pass to
+`-ensure`.
+
+```sh
+mkcert -plan -json -ecdsa -days 7 -cert-file localhost.pem -key-file localhost-key.pem localhost 127.0.0.1
+```
+
+The plan reads the existing PEM pair and public CA. It does not initialize
+the CA, read its signing key, create lock files, or check trust stores.
+JSON schema version 1 reports an `action` of `create`, `renew`, `reuse`,
+or `failed`, with the output paths, a `reason_code`, optional `ca_state`,
+and `not_after` for the resulting certificate when available. An existing
+pair also reports `current_not_after` and `renewal_window_start`.
+Reasons include
+`pair_missing`, `pair_incomplete`, `san_changed`, `signer_changed`, and
+`renewal_due`. An inspection error exits nonzero. A planned change is
+advisory. Issuance rechecks the pair while holding its output locks.
+
+### Managing a project's certificates
+
+Save a configuration such as `mkcert.json` alongside your project.
+
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "web",
+      "names": ["localhost", "127.0.0.1"],
+      "ecdsa": true,
+      "days": 30,
+      "cert_file": "web.pem",
+      "key_file": "web-key.pem"
+    },
+    {
+      "id": "api-client",
+      "names": ["client.localhost"],
+      "client": true,
+      "cert_file": "api-client.pem",
+      "key_file": "api-client-key.pem"
+    }
+  ]
+}
+```
+
+```sh
+mkcert -plan -config mkcert.json -json
+mkcert -config mkcert.json -json
+```
+
+Each entry needs a unique `id`, one or more `names`, and two distinct
+output paths relative to the configuration file. Output directories must
+already exist inside the project. Use paths that remain distinct when
+compared case-insensitively. Set `client` to include client
+authentication. Set `ecdsa` to use a P-256 leaf key. Omit `days` or set it
+to zero for the default lifetime.
+
+mkcert validates the entire configuration and its output paths before
+writing any pair. One invocation uses the CA selected by `CAROOT` for
+all entries. Apply reuses valid pairs, creates or renews other pairs
+independently, and continues after individual failures. It can initialize
+the local CA when needed. Configure system trust separately with
+`mkcert -install`.
+
+Project JSON output has `schema_version` 1, `mode` (`plan` or `apply`), and
+an `entries` array in configuration order. Each entry has the same
+fields as a single plan plus its `id`. In apply mode, `create` and `renew`
+mean the new pair was written. A failed entry contains `error` and makes
+the command exit nonzero. Configuration errors abort before processing and
+are reported on stderr.
 
 ### S/MIME
 
@@ -349,13 +428,14 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
 To verify the release build locally, run
-`bash scripts/build-release.sh v1.9.0 /tmp/mkcert-release` on Linux using
+`bash scripts/build-release.sh v1.10.0 /tmp/mkcert-release` on Linux using
 Go 1.27.4 and a fresh output directory. The script checks the build host's
 binary version and the SHA-256 manifest for all seven binaries.
 
 The **Prepare release** workflow can be run manually to build the assets
 and validate the same binaries on hosted Linux, macOS, and Windows runners.
-It checks the artifact hash, diagnostic schema, and certificate reuse.
+It checks the artifact hash, diagnostic schema, issuance plans, and project
+certificate reuse.
 It also checks trust installation and removal with disposable roots in
 Ubuntu, Windows, and macOS. Ubuntu also exercises rollback after an
 injected trust refresh failure in a private mount namespace.

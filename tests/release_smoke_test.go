@@ -100,6 +100,15 @@ func TestReleaseArtifact(t *testing.T) {
 	if report.SchemaVersion != 1 || report.CA.Present || report.CA.Reason != "ca_missing" {
 		t.Fatalf("unexpected diagnosis: %+v", report)
 	}
+	var plan struct {
+		SchemaVersion int `json:"schema_version"`
+		Action        string
+		Reason        string `json:"reason_code"`
+	}
+	decode(run(caroot, "none", "-plan", "-json", "-ecdsa", "localhost"), &plan)
+	if plan.SchemaVersion != 1 || plan.Action != "create" || plan.Reason != "pair_missing" {
+		t.Fatalf("unexpected issuance plan: %+v", plan)
+	}
 	if _, err := os.Stat(caroot); !os.IsNotExist(err) {
 		t.Fatalf("read-only command changed CAROOT: %v", err)
 	}
@@ -110,6 +119,37 @@ func TestReleaseArtifact(t *testing.T) {
 		decode(run(caroot, "none", "-ensure", "-json", "-ecdsa", "localhost"), &outcome)
 		if outcome.Action != expected {
 			t.Fatalf("ensure action = %q, want %q", outcome.Action, expected)
+		}
+	}
+	config := filepath.Join(workdir, "mkcert.json")
+	if err := os.WriteFile(config, []byte(`{"schema_version":1,"entries":[
+		{"id":"web","names":["localhost"],"ecdsa":true,"cert_file":"localhost.pem","key_file":"localhost-key.pem"},
+		{"id":"api","names":["api.test"],"ecdsa":true,"cert_file":"api.pem","key_file":"api-key.pem"}
+	]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i, args := range [][]string{{"-plan"}, {}, {}} {
+		var project struct {
+			SchemaVersion int `json:"schema_version"`
+			Entries       []struct{ ID, Action string }
+		}
+		decode(run(caroot, "none", append([]string{"-config", config, "-json"}, args...)...), &project)
+		apiAction := "create"
+		if i == 2 {
+			apiAction = "reuse"
+		}
+		if project.SchemaVersion != 1 || len(project.Entries) != 2 ||
+			project.Entries[0].ID != "web" || project.Entries[0].Action != "reuse" ||
+			project.Entries[1].ID != "api" || project.Entries[1].Action != apiAction {
+			t.Fatalf("unexpected project result: %+v", project)
+		}
+		apiPath := filepath.Join(workdir, "api.pem")
+		if i == 0 {
+			if _, err := os.Stat(apiPath); !os.IsNotExist(err) {
+				t.Fatalf("project plan changed output: %v", err)
+			}
+		} else if _, err := tls.LoadX509KeyPair(apiPath, filepath.Join(workdir, "api-key.pem")); err != nil {
+			t.Fatal(err)
 		}
 	}
 	pair, err := tls.LoadX509KeyPair(certFile, keyFile)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/tls"
@@ -34,53 +35,25 @@ type ensureReport struct {
 	NotAfter      time.Time `json:"not_after"`
 }
 
-func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts []string, out certificateOutput, selection trustSelection, stdout io.Writer) error {
-	paths, err := m.validateOutputPaths(out.paths())
+func (m *mkcert) ensureCertificate(tpl *x509.Certificate, out certificateOutput, selection trustSelection, stdout io.Writer) error {
+	session := issuanceSession{root: m, selection: selection}
+	decision, err := m.ensurePair(tpl, out, &session)
 	if err != nil {
 		return err
 	}
-	existing, hadFiles, err := m.reusablePair(paths, tpl, false)
-	if err != nil {
-		return err
-	}
-	if existing == nil {
-		unlock, err := lockPEMPair(paths)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		// Another process might have issued while we waited for the locks.
-		existing, hadFiles, err = m.reusablePair(paths, tpl, true)
-		if err != nil {
-			return err
-		}
-	}
-
-	report := ensureReport{SchemaVersion: 1, CertFile: out.file, KeyFile: out.keyFile, NotAfter: tpl.NotAfter}
-	if existing != nil {
+	action := "created"
+	switch decision.action {
+	case "reuse":
 		if m.installMode {
 			if err := m.reportTrust(selection, installTrust); err != nil {
 				return err
 			}
 		}
-		report.Action, report.NotAfter = "reused", existing.NotAfter
-	} else {
-		signer, err := m.loadCAKey()
-		if err != nil {
-			return err
-		}
-		if err := m.prepareTrust(selection); err != nil {
-			return err
-		}
-		out.file, out.keyFile = paths[0], paths[1]
-		if err := m.issueCert(tpl, hosts, out, signer); err != nil {
-			return err
-		}
-		report.Action = "created"
-		if hadFiles {
-			report.Action = "renewed"
-		}
+		action = "reused"
+	case "renew":
+		action = "renewed"
 	}
+	report := ensureReport{SchemaVersion: 1, Action: action, CertFile: out.file, KeyFile: out.keyFile, NotAfter: *decision.notAfter}
 	if m.jsonOutput {
 		encoder := json.NewEncoder(stdout)
 		encoder.SetIndent("", "  ")
@@ -91,24 +64,97 @@ func (m *mkcert) ensureCertificate(tpl *x509.Certificate, hosts []string, out ce
 	return nil
 }
 
-func (m *mkcert) reusablePair(paths []string, tpl *x509.Certificate, createCA bool) (*x509.Certificate, bool, error) {
-	existing, hadFiles, err := readExistingPair(paths)
-	// The warm path needs only the PEM files and public CA. Avoid creating
-	// lock files in a directory containing an already usable pair.
-	if err != nil || (!createCA && existing == nil) {
-		return nil, hadFiles, err
+type issuanceSession struct {
+	root          *mkcert
+	selection     trustSelection
+	project       bool
+	ca            *x509.Certificate
+	publicChecked bool
+	publicErr     error
+	signer        crypto.Signer
+	trustPrepared bool
+}
+
+func (s *issuanceSession) publicCA(create bool) (*x509.Certificate, error) {
+	if !s.publicChecked || (create && s.ca == nil && s.publicErr == nil) {
+		found, err := s.root.loadPublicCA(create)
+		s.publicChecked, s.publicErr = true, err
+		if found {
+			s.ca = s.root.caCert
+		}
 	}
-	found, err := m.loadPublicCA(createCA)
-	if err != nil || !found {
-		return nil, hadFiles, err
+	return s.ca, s.publicErr
+}
+
+func (s *issuanceSession) prepareSigning() (crypto.Signer, error) {
+	if s.signer == nil {
+		signer, err := s.root.loadCAKey()
+		if err != nil {
+			return nil, err
+		}
+		s.signer = signer
 	}
-	if err := setLeafValidity(tpl, m.caCert, time.Now(), m.days); err != nil {
-		return nil, hadFiles, err
+	if !s.trustPrepared {
+		if s.project {
+			s.root.warnIfUntrusted(s.selection)
+		} else if err := s.root.prepareTrust(s.selection); err != nil {
+			return nil, err
+		}
+		s.trustPrepared = true
 	}
-	if canReuseCertificate(existing, tpl, m.caCert, m.days, m.ecdsa) {
-		return existing, hadFiles, nil
+	return s.signer, nil
+}
+
+func (m *mkcert) ensurePair(tpl *x509.Certificate, out certificateOutput, session *issuanceSession) (pairDecision, error) {
+	paths, err := m.inspectPairPaths(out, session.project)
+	if err != nil {
+		return pairDecision{}, err
 	}
-	return nil, hadFiles, nil
+	pair, err := readExistingPair(paths)
+	if err != nil {
+		return pairDecision{}, err
+	}
+	if pair.leaf != nil {
+		decision, err := m.assessPair(pair, tpl, session, false)
+		if err != nil || decision.action == "reuse" {
+			return decision, err
+		}
+	}
+
+	unlock, err := lockPEMPair(paths)
+	if err != nil {
+		return pairDecision{}, err
+	}
+	defer unlock()
+	if session.project {
+		if _, err := m.inspectPairPaths(out, true); err != nil {
+			return pairDecision{}, err
+		}
+	} else {
+		// Preserve the single-command behavior of loading the current CA again
+		// after waiting for the output locks.
+		session.ca, session.publicChecked = nil, false
+	}
+	// Another process might have issued while we waited for the locks.
+	pair, err = readExistingPair(paths)
+	if err != nil {
+		return pairDecision{}, err
+	}
+	decision, err := m.assessPair(pair, tpl, session, true)
+	if err != nil || decision.action == "reuse" {
+		return decision, err
+	}
+	signer, err := session.prepareSigning()
+	if err != nil {
+		decision.reason = "signing_unavailable"
+		return decision, err
+	}
+	out.file, out.keyFile = paths[0], paths[1]
+	if err := m.issueCert(tpl, nil, out, signer); err != nil {
+		decision.reason = "issuance_failed"
+		return decision, err
+	}
+	return decision, nil
 }
 
 func lockPEMPair(paths []string) (func(), error) {
@@ -118,6 +164,14 @@ func lockPEMPair(paths []string) (func(), error) {
 	dirs := []string{filepath.Dir(paths[0]), filepath.Dir(paths[1])}
 	if samePath(dirs[0], dirs[1]) {
 		dirs = dirs[:1]
+	} else {
+		// Case-folding mounts can expose the same directory through different
+		// path spellings even on Linux. Lock it only once.
+		first, firstErr := os.Stat(dirs[0])
+		second, secondErr := os.Stat(dirs[1])
+		if firstErr == nil && secondErr == nil && os.SameFile(first, second) {
+			dirs = dirs[:1]
+		}
 	}
 	slices.SortFunc(dirs, func(a, b string) int {
 		if order := cmp.Compare(strings.ToLower(a), strings.ToLower(b)); order != 0 {
@@ -153,7 +207,12 @@ func lockPEMPair(paths []string) (func(), error) {
 	return unlock, nil
 }
 
-func readExistingPair(paths []string) (*x509.Certificate, bool, error) {
+type existingPair struct {
+	leaf   *x509.Certificate
+	reason string
+}
+
+func readExistingPair(paths []string) (existingPair, error) {
 	var data [2][]byte
 	var found [2]bool
 	for i, path := range paths {
@@ -162,7 +221,7 @@ func readExistingPair(paths []string) (*x509.Certificate, bool, error) {
 			continue
 		}
 		if err != nil {
-			return nil, false, fmt.Errorf("read existing PEM %q: %w", path, err)
+			return existingPair{}, fmt.Errorf("read existing PEM %q: %w", path, err)
 		}
 		block, rest := pem.Decode(bytes.TrimSpace(content))
 		if block != nil && len(bytes.TrimSpace(rest)) == 0 {
@@ -170,59 +229,81 @@ func readExistingPair(paths []string) (*x509.Certificate, bool, error) {
 		}
 		found[i] = true
 	}
-	if data[0] == nil || data[1] == nil {
-		return nil, found[0] || found[1], nil
+	switch {
+	case !found[0] && !found[1]:
+		return existingPair{reason: "pair_missing"}, nil
+	case !found[0] || !found[1]:
+		return existingPair{reason: "pair_incomplete"}, nil
+	case data[0] == nil || data[1] == nil:
+		return existingPair{reason: "pair_invalid"}, nil
 	}
 	pair, err := tls.X509KeyPair(data[0], data[1])
 	if err != nil {
-		return nil, true, nil
+		return existingPair{reason: "pair_invalid"}, nil
 	}
 	leaf := pair.Leaf
 	if leaf == nil {
 		// GODEBUG can disable tls.X509KeyPair's parsed certificate result.
 		leaf, err = x509.ParseCertificate(pair.Certificate[0])
 		if err != nil {
-			return nil, true, nil
+			return existingPair{reason: "pair_invalid"}, nil
 		}
 	}
-	return leaf, true, nil
+	return existingPair{leaf: leaf}, nil
 }
 
-func canReuseCertificate(leaf, wanted, ca *x509.Certificate, days int, ecdsaKey bool) bool {
-	if leaf == nil || leaf.IsCA || leaf.NotAfter.After(ca.NotAfter) ||
-		leaf.KeyUsage != wanted.KeyUsage || len(leaf.UnknownExtKeyUsage) > 0 ||
-		!equalSet(leaf.ExtKeyUsage, wanted.ExtKeyUsage) || !matchingSANs(leaf, wanted) {
-		return false
+func certificateReuseReason(leaf, wanted, ca *x509.Certificate, days int, ecdsaKey bool) string {
+	if leaf == nil || leaf.IsCA {
+		return "pair_invalid"
+	}
+	if !matchingSANs(leaf, wanted) {
+		return "san_changed"
+	}
+	if leaf.KeyUsage != wanted.KeyUsage || len(leaf.UnknownExtKeyUsage) > 0 || !equalSet(leaf.ExtKeyUsage, wanted.ExtKeyUsage) {
+		return "usage_changed"
 	}
 	switch key := leaf.PublicKey.(type) {
 	case *ecdsa.PublicKey:
 		if !ecdsaKey || key.Params().BitSize != 256 {
-			return false
+			return "key_type_changed"
 		}
 	case *rsa.PublicKey:
 		if ecdsaKey || key.N.BitLen() < 2048 {
-			return false
+			return "key_type_changed"
 		}
 	default:
-		return false
-	}
-	lifetime := leaf.NotAfter.Sub(leaf.NotBefore)
-	if days > 0 && lifetime > time.Duration(days)*certificateDay {
-		return false
+		return "key_type_changed"
 	}
 	now := wanted.NotBefore
-	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
-		return false
-	}
-	// Short certificates get a proportionally shorter renewal window.
-	renewBefore := min(30*certificateDay, lifetime/10)
-	if leaf.NotAfter.Sub(now) <= renewBefore && wanted.NotAfter.After(leaf.NotAfter) {
-		return false
-	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
+	if now.Before(leaf.NotBefore) {
+		return "not_yet_valid"
+	}
+	if !now.Before(leaf.NotAfter) {
+		return "expired"
+	}
 	_, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
-	return err == nil
+	if err != nil {
+		if !bytes.Equal(leaf.RawIssuer, ca.RawSubject) || leaf.CheckSignatureFrom(ca) != nil {
+			return "signer_changed"
+		}
+		return "pair_invalid"
+	}
+	lifetime := leaf.NotAfter.Sub(leaf.NotBefore)
+	if leaf.NotAfter.After(ca.NotAfter) || (days > 0 && lifetime > time.Duration(days)*certificateDay) {
+		return "lifetime_changed"
+	}
+	if !now.Before(renewalWindowStart(leaf)) && wanted.NotAfter.After(leaf.NotAfter) {
+		return "renewal_due"
+	}
+	return "valid_pair"
+}
+
+func renewalWindowStart(leaf *x509.Certificate) time.Time {
+	// Short certificates get a proportionally shorter renewal window.
+	window := min(30*certificateDay, leaf.NotAfter.Sub(leaf.NotBefore)/10)
+	return leaf.NotAfter.Add(-window)
 }
 
 func equalSet[T cmp.Ordered](a, b []T) bool {
