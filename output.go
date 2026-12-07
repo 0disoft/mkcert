@@ -139,14 +139,32 @@ func writeFiles(outputs []outputFile) error {
 	return writeFilesWithRollback(outputs, nil)
 }
 
-func writePEMPair(outputs []outputFile) error {
+func writePEMPair(outputs []outputFile, acquireLock bool) error {
+	// Sync both new files before ordinary issuance joins the publication queue.
+	// Ensure already holds the directory locks for its reuse decision.
+	return withStagedOutputs(outputs, func(staged []string) error {
+		if acquireLock {
+			unlock, err := lockPEMPair([]string{outputs[0].path, outputs[1].path})
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			if err := validateOutput(outputs[1].path); err != nil {
+				return err
+			}
+		}
+		return publishPEMPair(outputs, staged)
+	})
+}
+
+func publishPEMPair(outputs []outputFile, staged []string) error {
 	certPath := outputs[0].path
 	if err := validateOutput(certPath); err != nil {
 		return err
 	}
 	info, err := os.Stat(certPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return writeFilesWithRollback(outputs, func() error { return os.Remove(certPath) })
+		return publishOutputs(outputs, staged, func() error { return os.Remove(certPath) })
 	}
 	if err != nil {
 		return fmt.Errorf("inspect certificate before publishing the PEM pair: %w", err)
@@ -165,7 +183,7 @@ func writePEMPair(outputs []outputFile) error {
 			_ = os.Remove(backup)
 		}
 	}()
-	return writeFilesWithRollback(outputs, func() error {
+	return publishOutputs(outputs, staged, func() error {
 		if err := os.Rename(backup, certPath); err != nil {
 			keepBackup = true
 			return fmt.Errorf("restore previous certificate from %q: %w", backup, err)
@@ -177,9 +195,14 @@ func writePEMPair(outputs []outputFile) error {
 	})
 }
 
-// Stage every file before replacing any destination. PEM pairs also supply a
-// way to restore its first file if publication of the second file fails.
 func writeFilesWithRollback(outputs []outputFile, rollback func() error) error {
+	return withStagedOutputs(outputs, func(staged []string) error {
+		return publishOutputs(outputs, staged, rollback)
+	})
+}
+
+// Stage every file before replacing any destination.
+func withStagedOutputs(outputs []outputFile, publish func([]string) error) error {
 	staged := make([]string, len(outputs))
 	defer func() {
 		for _, path := range staged {
@@ -198,7 +221,7 @@ func writeFilesWithRollback(outputs []outputFile, rollback func() error) error {
 		}
 		staged[i] = temp
 	}
-	return publishOutputs(outputs, staged, rollback)
+	return publish(staged)
 }
 
 func publishOutputs(outputs []outputFile, staged []string, rollback func() error) error {

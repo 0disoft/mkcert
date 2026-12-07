@@ -77,17 +77,12 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts, outputs []string) error
 		if err != nil {
 			return err
 		}
-		unlock, err := lockPEMPair(paths)
-		if err != nil {
-			return err
-		}
-		defer unlock()
 		for i := range files {
 			files[i].path = paths[i]
 		}
 	}
 	if len(files) == 2 {
-		err = writePEMPair(files)
+		err = writePEMPair(files, !m.ensureMode)
 	} else {
 		err = writeFiles(files)
 	}
