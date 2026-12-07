@@ -334,7 +334,13 @@ func TestReleaseArtifact(t *testing.T) {
 
 	other := filepath.Join(workdir, "other-ca")
 	run(other, "none", "-ecdsa", "-install")
-	registerCleanup(other)
+	if runtime.GOOS == "darwin" && os.Getenv("RUNNER_ENVIRONMENT") == "github-hosted" {
+		// The hosted runner can hang when removing its last test trust entry.
+		// The VM teardown disposes of this control CA after the preservation checks.
+		t.Log("The macOS runner will dispose of the unrelated control CA at teardown")
+	} else {
+		registerCleanup(other)
+	}
 	run(other, "system", "-install")
 	expect(other, true, true, "ready")
 

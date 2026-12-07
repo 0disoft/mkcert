@@ -588,7 +588,9 @@ macOS exercise CA rotation in the system trust store. Ubuntu also
 exercises interruption recovery in a private mount namespace. Windows
 reads the system store and exercises CA rotation in a disposable Java
 keystore. All three check that existing unowned registrations are
-preserved. To exercise Windows system-store writes, run the smoke test
+preserved. The GitHub-hosted macOS runner disposes of the unrelated control
+CA with its VM after the test confirms that the CA is still trusted. To
+exercise Windows system-store writes, run the smoke test
 on an interactive disposable Windows machine with
 `MKCERT_TEST_DISPOSABLE_TRUST=1` and review the Windows approval dialog.
 
