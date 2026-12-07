@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"time"
+	"unicode"
 
 	"golang.org/x/net/idna"
 )
@@ -31,6 +32,11 @@ func (m *mkcert) leafTemplate(args []string) (*x509.Certificate, []string, error
 		if ip := net.ParseIP(name); ip != nil {
 			tpl.IPAddresses = append(tpl.IPAddresses, ip)
 		} else if email, err := mail.ParseAddress(name); err == nil && email.Address == name {
+			for _, r := range name {
+				if r > unicode.MaxASCII {
+					return nil, nil, fmt.Errorf("email address %q must be ASCII for an X.509 email SAN", name)
+				}
+			}
 			tpl.EmailAddresses = append(tpl.EmailAddresses, name)
 		} else if uri, err := url.Parse(name); err == nil && uri.Scheme != "" && uri.Host != "" {
 			tpl.URIs = append(tpl.URIs, uri)

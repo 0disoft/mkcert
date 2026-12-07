@@ -41,6 +41,7 @@ func TestReadOnlyAndInvalidRequestsDoNotCreateCA(t *testing.T) {
 	}{
 		{name: "empty uninstall", m: mkcert{uninstallMode: true}},
 		{name: "invalid host", args: []string{"invalid domain"}, fail: true},
+		{name: "non-ASCII email SAN", args: []string{"caf\u00e9@example.com"}, fail: true},
 		{name: "unreadable CSR with install", m: mkcert{installMode: true, csrPath: filepath.Join(dir, "absent.csr")}, fail: true},
 		{name: "missing output directory", m: mkcert{certFile: filepath.Join(dir, "absent", "cert.pem")}, args: []string{"localhost"}, fail: true},
 	} {
