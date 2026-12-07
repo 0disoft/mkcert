@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"os"
 	"path/filepath"
@@ -16,18 +17,24 @@ func TestConcurrentOrdinaryPEMIssuanceKeepsMatchingPair(t *testing.T) {
 	}
 	cert := filepath.Join(dir, "cert.pem")
 	key := filepath.Join(dir, "key.pem")
-	const workers = 12
-	for round := 0; round < 4; round++ {
+	// Run 48 issuances as pairs so each lock waiter contends with one publisher.
+	const workers, rounds = 2, 24
+	var previousCertificate []byte
+	for round := 0; round < rounds; round++ {
 		var pending sync.WaitGroup
+		var ready sync.WaitGroup
+		ready.Add(workers)
 		errs := make(chan error, workers)
 		start := make(chan struct{})
 		for i := 0; i < workers; i++ {
 			pending.Go(func() {
+				ready.Done()
 				<-start
 				m := &mkcert{ecdsa: true, certFile: cert, keyFile: key}
 				errs <- m.run([]string{"localhost"})
 			})
 		}
+		ready.Wait()
 		close(start)
 		pending.Wait()
 		close(errs)
@@ -36,9 +43,14 @@ func TestConcurrentOrdinaryPEMIssuanceKeepsMatchingPair(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+		pair, err := tls.LoadX509KeyPair(cert, key)
+		if err != nil {
 			t.Fatalf("round %d: %v", round+1, err)
 		}
+		if bytes.Equal(pair.Certificate[0], previousCertificate) {
+			t.Fatalf("round %d: ordinary issuance kept the previous certificate", round+1)
+		}
+		previousCertificate = pair.Certificate[0]
 	}
 }
 
