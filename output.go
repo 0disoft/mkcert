@@ -32,7 +32,7 @@ func (m *mkcert) outputFiles(hosts []string) ([]string, error) {
 		if runtime.GOOS != "windows" && canonical[0] != canonical[1] {
 			return nil, fmt.Errorf("use exactly the same certificate and key path for combined PEM output")
 		}
-		return paths[:1], nil
+		return canonical[:1], nil
 	}
 	if m.csrPath != "" {
 		request, err := resolvedPath(m.csrPath)
@@ -42,6 +42,11 @@ func (m *mkcert) outputFiles(hosts []string) ([]string, error) {
 		if samePath(canonical[0], request) {
 			return nil, fmt.Errorf("output %q would replace the CSR", paths[0])
 		}
+	}
+	// Single-file publication uses these paths directly. Pair publication
+	// revalidates and locks both destinations before writing.
+	if len(canonical) == 1 {
+		return canonical, nil
 	}
 	return paths, nil
 }

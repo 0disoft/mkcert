@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/tls"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -37,5 +39,42 @@ func TestConcurrentOrdinaryPEMIssuanceKeepsMatchingPair(t *testing.T) {
 		if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
 			t.Fatalf("round %d: %v", round+1, err)
 		}
+	}
+}
+
+func TestSingleOutputUsesTheValidatedDirectory(t *testing.T) {
+	dir, caDir := setupIssuance(t)
+	actual := filepath.Join(dir, "destination")
+	if err := os.Mkdir(actual, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(dir, "alias")
+	if err := os.Symlink(actual, linked); err != nil {
+		if runtime.GOOS == "windows" && os.IsPermission(err) {
+			t.Skipf("creating directory links requires Windows developer mode or privilege: %v", err)
+		}
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(actual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  mkcert
+		want string
+	}{
+		{"CSR", mkcert{csrPath: filepath.Join(dir, "request.csr"), certFile: filepath.Join(linked, "leaf.pem")}, "leaf.pem"},
+		{"PKCS12", mkcert{pkcs12: true, p12File: filepath.Join(linked, "bundle.p12")}, "bundle.p12"},
+		{"combined PEM", mkcert{certFile: filepath.Join(linked, "combined.pem"), keyFile: filepath.Join(linked, "combined.pem")}, "combined.pem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.CAROOT = caDir
+			paths, err := tc.cfg.outputFiles([]string{"localhost"})
+			want := filepath.Join(resolved, tc.want)
+			if err != nil || len(paths) != 1 || !samePath(paths[0], want) {
+				t.Fatalf("output paths = %v, error = %v; want %q", paths, err, want)
+			}
+		})
 	}
 }
