@@ -47,6 +47,14 @@ go build .
 The package-manager commands and `dl.filippo.io` downloads below install
 upstream mkcert.
 
+For a fork release, select the asset matching your operating system and
+architecture. On Linux or macOS, use `sha256sum` or `shasum -a 256`;
+on Windows use PowerShell's `Get-FileHash -Algorithm SHA256`. Compare the
+result with the asset's entry in `SHA256SUMS`, then run the downloaded
+binary by its explicit path with `-version`. It should report the release
+tag, for example `v1.9.0`. On Linux and macOS, make it executable with
+`chmod +x` if needed.
+
 ### macOS
 
 On macOS, use [Homebrew](https://brew.sh/)
@@ -181,6 +189,32 @@ NSS and Java helpers run with mkcert's current privileges. For a protected
 NSS database or Java keystore, use the store's administrative procedure
 with the system's trusted tool.
 
+### Diagnosing trust
+
+`mkcert -diagnose` inspects the same public CA and selected trust stores
+as `-status` and adds reason codes and suggested next steps. It performs
+no installation, CA creation, or access to the private signing key.
+
+```sh
+mkcert -diagnose
+TRUST_STORES=system,nss mkcert -diagnose -json
+```
+
+`-diagnose -json` has its own schema version 1. The `ca` object and each
+entry in `stores` expose a `reason_code` and, when applicable, a
+`next_action`. Examples include `ca_missing`, `profile_missing`,
+`tool_missing`, `permission_denied`, and `trusted_elsewhere`. Exit
+status follows `-status`: inspection errors are nonzero, while findings
+such as a missing CA, absent registration, or inapplicable store can
+be reported successfully.
+
+On macOS, a `trust_policy_incomplete` result means the administrator
+entry for this CA has default-only trust settings. Review the entry before
+using `mkcert -install -repair-macos-trust` to replace those defaults with
+the SSL and basic X.509 policies. The repair operates on the macOS system
+store and preserves customized settings. Fresh installations use both
+explicit policies in a single per-certificate update.
+
 ## Advanced topics
 
 ### Advanced options
@@ -209,6 +243,9 @@ with the system's trusted tool.
 	-ensure [-json]
 	    Reuse a valid pair of separate PEM certificate and key files.
 	    Generate or renew the pair when needed.
+
+	-diagnose [-json]
+	    Inspect local trust and report reasons and suggested next steps.
 
 	-export-ca [-cert-file FILE]
 	    Write the public CA certificate as PEM to stdout or to FILE.
@@ -272,7 +309,11 @@ For Android, you will have to install the CA and then enable user roots in the d
 
 ### Using the root with Node.js
 
-Node does not use the system root store, so it won't accept mkcert certificates automatically. Instead, you will have to set the [`NODE_EXTRA_CA_CERTS`](https://nodejs.org/api/cli.html#cli_node_extra_ca_certs_file) environment variable.
+Node.js can use the system trust store when system CA support is enabled
+in versions that support [`--use-system-ca`](https://nodejs.org/api/cli.html#--use-system-ca).
+To add the selected mkcert CA to an individual Node.js process, set
+[`NODE_EXTRA_CA_CERTS`](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+before launching it:
 
 ```
 export NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem"
@@ -308,10 +349,17 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
 To verify the release build locally, run
-`bash scripts/build-release.sh v1.7.0 /tmp/mkcert-release` on Linux using
-Go 1.27.4 and a fresh output directory. The script checks the native binary's
-version and the SHA-256 manifest for all seven binaries.
+`bash scripts/build-release.sh v1.9.0 /tmp/mkcert-release` on Linux using
+Go 1.27.4 and a fresh output directory. The script checks the build host's
+binary version and the SHA-256 manifest for all seven binaries.
 
-Pushing a version tag runs the CI matrix, builds the release files, and
-prepares a GitHub **draft** release. Review the draft and its assets before
-publishing it.
+The **Prepare release** workflow can be run manually to build the assets
+and validate the same binaries on hosted Linux, macOS, and Windows runners.
+It checks the artifact hash, diagnostic schema, and certificate reuse.
+It also checks trust installation and removal with disposable roots in
+Ubuntu, Windows, and macOS. Ubuntu also exercises rollback after an
+injected trust refresh failure in a private mount namespace.
+
+Pushing a version tag runs the same verification and prepares a GitHub
+**draft** release after the checks succeed. Review the draft and its assets
+before publishing it.

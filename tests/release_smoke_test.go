@@ -1,0 +1,222 @@
+package releasecheck
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Set MKCERT_RELEASE_DIR and MKCERT_RELEASE_VERSION to exercise a release asset.
+// MKCERT_TEST_DISPOSABLE_TRUST=1 enables OS store tests in disposable runners.
+func TestReleaseArtifact(t *testing.T) {
+	dir := os.Getenv("MKCERT_RELEASE_DIR")
+	if dir == "" {
+		t.Skip("set MKCERT_RELEASE_DIR to test a built release")
+	}
+	version := os.Getenv("MKCERT_RELEASE_VERSION")
+	if version == "" {
+		t.Fatal("set MKCERT_RELEASE_VERSION")
+	}
+	name := "mkcert-" + version + "-" + runtime.GOOS + "-" + runtime.GOARCH
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	asset, err := filepath.Abs(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary := readReleaseFile(t, asset)
+	sum := fmt.Sprintf("%x", sha256.Sum256(binary))
+	manifest := string(readReleaseFile(t, filepath.Join(dir, "SHA256SUMS")))
+	matches := 0
+	for _, line := range strings.Split(manifest, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == sum && fields[1] == name {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("checksum missing, duplicated or incorrect for %s", name)
+	}
+	if runtime.GOOS != "windows" {
+		// Uploading the release files as a workflow artifact strips executable bits.
+		if err := os.Chmod(asset, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	workdir := t.TempDir()
+	caroot := filepath.Join(workdir, "ca")
+	run := func(root, stores string, args ...string) []byte {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, asset, args...)
+		cmd.Dir = workdir
+		cmd.Env = append(os.Environ(), "CAROOT="+root, "TRUST_STORES="+stores)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		result, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("mkcert %v: %v: %s", args, err, &stderr)
+		}
+		return result
+	}
+
+	if got := strings.TrimSpace(string(run(caroot, "none", "-version"))); got != version {
+		t.Fatalf("version = %q, want %q", got, version)
+	}
+	var report struct {
+		SchemaVersion int `json:"schema_version"`
+		CA            struct {
+			Present bool   `json:"present"`
+			Reason  string `json:"reason_code"`
+		}
+		Stores []json.RawMessage
+	}
+	decode := func(raw []byte, dst any) {
+		t.Helper()
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("invalid JSON %q: %v", raw, err)
+		}
+	}
+	decode(run(caroot, "none", "-status", "-json"), &report)
+	if report.SchemaVersion != 1 || report.CA.Present || report.CA.Reason != "" || report.Stores == nil || len(report.Stores) != 0 {
+		t.Fatalf("unexpected status: %+v", report)
+	}
+	decode(run(caroot, "none", "-diagnose", "-json"), &report)
+	if report.SchemaVersion != 1 || report.CA.Present || report.CA.Reason != "ca_missing" {
+		t.Fatalf("unexpected diagnosis: %+v", report)
+	}
+	if _, err := os.Stat(caroot); !os.IsNotExist(err) {
+		t.Fatalf("read-only command changed CAROOT: %v", err)
+	}
+
+	certFile, keyFile := filepath.Join(workdir, "localhost.pem"), filepath.Join(workdir, "localhost-key.pem")
+	for _, expected := range []string{"created", "reused"} {
+		var outcome struct{ Action string }
+		decode(run(caroot, "none", "-ensure", "-json", "-ecdsa", "localhost"), &outcome)
+		if outcome.Action != expected {
+			t.Fatalf("ensure action = %q, want %q", outcome.Action, expected)
+		}
+	}
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPath := filepath.Join(caroot, "rootCA.pem")
+	if !bytes.Equal(run(caroot, "none", "-export-ca"), readReleaseFile(t, rootPath)) {
+		t.Fatal("exported public CA did not match the installed certificate file")
+	}
+	if os.Getenv("MKCERT_TEST_DISPOSABLE_TRUST") != "1" {
+		return
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		t.Fatal("use the isolated Linux trust test for the Linux system store")
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyLeafTrust := func() {
+		t.Helper()
+		if _, err := leaf.Verify(x509.VerifyOptions{DNSName: "localhost"}); err != nil {
+			t.Fatalf("system verification of localhost failed: %v", err)
+		}
+	}
+
+	registerCleanup := func(root string) {
+		t.Helper()
+		if runtime.GOOS == "darwin" {
+			block, _ := pem.Decode(readReleaseFile(t, filepath.Join(root, "rootCA.pem")))
+			if block == nil {
+				t.Fatal("could not decode the disposable CA")
+			}
+			fingerprint := fmt.Sprintf("%X", sha256.Sum256(block.Bytes))
+			t.Cleanup(func() {
+				// The runner is disposable. Delete only the test CA's keychain item.
+				macCommand(t, false, "delete-certificate", "-Z", fingerprint, "/Library/Keychains/System.keychain")
+			})
+		}
+		// Uninstall before deleting the macOS certificate item.
+		t.Cleanup(func() { run(root, "system", "-uninstall") })
+	}
+
+	expect := func(root string, registered, trusted bool, reason string) {
+		t.Helper()
+		var d struct {
+			Stores []struct {
+				Registered *bool
+				Trusted    *bool
+				Reason     string `json:"reason_code"`
+			}
+		}
+		decode(run(root, "system", "-diagnose", "-json"), &d)
+		if len(d.Stores) != 1 || d.Stores[0].Registered == nil || *d.Stores[0].Registered != registered ||
+			d.Stores[0].Trusted == nil || *d.Stores[0].Trusted != trusted || d.Stores[0].Reason != reason {
+			t.Fatalf("unexpected OS trust for %s: %+v", root, d)
+		}
+	}
+
+	other := filepath.Join(workdir, "other-ca")
+	run(other, "none", "-ecdsa", "-install")
+	registerCleanup(other)
+	run(other, "system", "-install")
+	expect(other, true, true, "ready")
+
+	registerCleanup(caroot)
+	run(caroot, "system", "-install")
+	expect(caroot, true, true, "ready")
+	verifyLeafTrust()
+	run(caroot, "system", "-uninstall")
+	run(caroot, "system", "-uninstall")
+	expect(caroot, false, false, "not_registered")
+	expect(other, true, true, "ready")
+
+	if runtime.GOOS == "darwin" {
+		// Reproduce the default-only entry created by the old two-step install.
+		macCommand(t, true, "add-trusted-cert", "-d", "-k", "/Library/Keychains/System.keychain", rootPath)
+		expect(caroot, true, true, "trust_policy_incomplete")
+		run(caroot, "system", "-install")
+		expect(caroot, true, true, "trust_policy_incomplete")
+		run(caroot, "system", "-install", "-repair-macos-trust")
+		run(caroot, "system", "-install", "-repair-macos-trust")
+		expect(caroot, true, true, "ready")
+		verifyLeafTrust()
+		expect(other, true, true, "ready")
+	}
+}
+
+func macCommand(t *testing.T, required bool, args ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sudo", append([]string{"-n", "/usr/bin/security"}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if required {
+			t.Fatalf("security %v: %v: %s", args, err, out)
+		}
+		t.Logf("clean up disposable keychain item: %v: %s", err, out)
+	}
+}
+
+func readReleaseFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}

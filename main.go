@@ -7,6 +7,7 @@ package main
 
 import (
 	"crypto/x509"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"time"
 )
 
@@ -74,6 +74,12 @@ const advancedUsage = `Advanced options:
 	    Report the local CA and trust store status without changing them.
 	    Use -json for machine-readable output.
 
+	-diagnose [-json]
+	    Inspect local trust and report reasons and suggested next steps.
+
+	-install -repair-macos-trust
+	    Complete a legacy default-only trust entry for the local CA on macOS.
+
 	-export-ca [-cert-file FILE]
 	    Write the public local CA as PEM to stdout or to FILE.
 
@@ -108,106 +114,17 @@ func main() {
 		fmt.Print(shortUsage)
 		return
 	}
-	var (
-		installFlag   = flag.Bool("install", false, "")
-		uninstallFlag = flag.Bool("uninstall", false, "")
-		pkcs12Flag    = flag.Bool("pkcs12", false, "")
-		ecdsaFlag     = flag.Bool("ecdsa", false, "")
-		clientFlag    = flag.Bool("client", false, "")
-		helpFlag      = flag.Bool("help", false, "")
-		carootFlag    = flag.Bool("CAROOT", false, "")
-		csrFlag       = flag.String("csr", "", "")
-		certFileFlag  = flag.String("cert-file", "", "")
-		keyFileFlag   = flag.String("key-file", "", "")
-		p12FileFlag   = flag.String("p12-file", "", "")
-		versionFlag   = flag.Bool("version", false, "")
-		statusFlag    = flag.Bool("status", false, "")
-		jsonFlag      = flag.Bool("json", false, "")
-		ensureFlag    = flag.Bool("ensure", false, "")
-		exportCAFlag  = flag.Bool("export-ca", false, "")
-		daysFlag      = flag.Int("days", 0, "")
-	)
-	flag.Usage = func() {
-		fmt.Fprint(flag.CommandLine.Output(), shortUsage)
-		fmt.Fprintln(flag.CommandLine.Output(), `For more options, run "mkcert -help".`)
-	}
-	flag.Parse()
-	if *jsonFlag && !*statusFlag && !*ensureFlag {
-		log.Fatal("ERROR: -json requires -status or -ensure")
-	}
-	if *statusFlag {
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name != "status" && f.Name != "json" {
-				log.Fatal("ERROR: -status can only be combined with -json")
-			}
-		})
-		if flag.NArg() != 0 {
-			log.Fatal("ERROR: -status does not take positional arguments")
-		}
-	}
-	if *exportCAFlag {
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name != "export-ca" && f.Name != "cert-file" {
-				log.Fatal("ERROR: -export-ca can only be combined with -cert-file")
-			}
-		})
-		if flag.NArg() != 0 {
-			log.Fatal("ERROR: -export-ca does not take positional arguments")
-		}
-	}
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "days" && (*daysFlag < 1 || *daysFlag > maxLeafDays) {
-			log.Fatalf("ERROR: -days must be between 1 and %d", maxLeafDays)
-		}
-	})
-	if *ensureFlag && (*carootFlag || *helpFlag || *versionFlag) {
-		log.Fatal("ERROR: -ensure is a certificate issuance option")
-	}
-	if *helpFlag {
-		fmt.Print(shortUsage)
-		fmt.Print(advancedUsage)
-		return
-	}
-	if *versionFlag {
-		if Version != "" {
-			fmt.Println(Version)
-			return
-		}
-		if buildInfo, ok := debug.ReadBuildInfo(); ok {
-			fmt.Println(buildInfo.Main.Version)
-			return
-		}
-		fmt.Println("(unknown)")
-		return
-	}
-	if *carootFlag {
-		if *installFlag || *uninstallFlag {
-			log.Fatalln("ERROR: you can't set -[un]install and -CAROOT at the same time")
-		}
-		caroot := getCAROOT()
-		if caroot == "" {
-			log.Fatal("ERROR: failed to find the default CA location, set CAROOT")
-		}
-		fmt.Println(caroot)
-		return
-	}
-	if *installFlag && *uninstallFlag {
-		log.Fatalln("ERROR: you can't set -install and -uninstall at the same time")
-	}
-	if *csrFlag != "" && (*pkcs12Flag || *ecdsaFlag || *clientFlag || *keyFileFlag != "" || *p12FileFlag != "" || *uninstallFlag) {
-		log.Fatalln("ERROR: can only combine -csr with -install, -cert-file and -days")
-	}
-	if *csrFlag != "" && flag.NArg() != 0 {
-		log.Fatalln("ERROR: can't specify extra arguments when using -csr")
-	}
-	err := (&mkcert{
-		installMode: *installFlag, uninstallMode: *uninstallFlag, csrPath: *csrFlag,
-		statusMode: *statusFlag, jsonOutput: *jsonFlag,
-		ensureMode: *ensureFlag, exportMode: *exportCAFlag, days: *daysFlag,
-		pkcs12: *pkcs12Flag, ecdsa: *ecdsaFlag, client: *clientFlag,
-		certFile: *certFileFlag, keyFile: *keyFileFlag, p12File: *p12FileFlag,
-	}).run(flag.Args())
+	command, err := parseCommand(os.Args[1:], os.Stderr)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		if command == nil {
+			os.Exit(2) // flag parsing already printed its diagnostic and usage
+		}
+		log.Fatalf("ERROR: %s", err)
+	}
+	if err := command.run(os.Stdout, os.Stderr); err != nil {
 		log.Printf("ERROR: %s", err)
 		os.Exit(1)
 	}
@@ -218,13 +135,14 @@ const rootKeyName = "rootCA-key.pem"
 const caLockName = ".mkcert-ca.lock"
 
 type mkcert struct {
-	installMode, uninstallMode bool
-	statusMode, jsonOutput     bool
-	ensureMode, exportMode     bool
-	days                       int
-	pkcs12, ecdsa, client      bool
-	keyFile, certFile, p12File string
-	csrPath                    string
+	installMode, uninstallMode           bool
+	repairMacTrust                       bool
+	statusMode, diagnoseMode, jsonOutput bool
+	ensureMode, exportMode               bool
+	days                                 int
+	pkcs12, ecdsa, client                bool
+	keyFile, certFile, p12File           string
+	csrPath                              string
 
 	CAROOT string
 	caCert *x509.Certificate
@@ -234,18 +152,48 @@ func (m *mkcert) run(args []string) error {
 	return m.runTo(args, os.Stdout)
 }
 
-func (m *mkcert) runTo(args []string, stdout io.Writer) error {
-	signing := len(args) > 0 || m.csrPath != ""
+func (m *mkcert) isSigning(args []string) bool {
+	return len(args) > 0 || m.csrPath != ""
+}
+
+func (m *mkcert) hasWork(args []string) bool {
+	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode
+}
+
+func (m *mkcert) validateMacRepair(args []string) error {
+	if !m.installMode || len(args) != 0 || m.csrPath != "" {
+		return fmt.Errorf("-repair-macos-trust requires -install without issuance arguments")
+	}
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("-repair-macos-trust is available only on macOS")
+	}
+	return nil
+}
+
+func (m *mkcert) validateIssuance(args []string) error {
 	if m.ensureMode && (len(args) == 0 || m.csrPath != "" || m.pkcs12 || m.p12File != "" || m.uninstallMode) {
 		return fmt.Errorf("-ensure requires names and separate certificate and key PEM files")
 	}
-	if m.days != 0 && (!signing || m.uninstallMode || m.days < 0 || m.days > maxLeafDays) {
+	if m.days != 0 && (!m.isSigning(args) || m.uninstallMode || m.days < 0 || m.days > maxLeafDays) {
 		return fmt.Errorf("-days requires certificate issuance and must be between 1 and %d", maxLeafDays)
 	}
-	if !signing && !m.installMode && !m.uninstallMode && !m.statusMode && !m.exportMode {
-		flag.Usage()
+	return nil
+}
+
+func (m *mkcert) runTo(args []string, stdout io.Writer) error {
+	if m.repairMacTrust {
+		if err := m.validateMacRepair(args); err != nil {
+			return err
+		}
+	}
+	if err := m.validateIssuance(args); err != nil {
+		return err
+	}
+	if !m.hasWork(args) {
+		writeUsage(os.Stderr)
 		return nil
 	}
+	signing := m.isSigning(args)
 	m.CAROOT = getCAROOT()
 	if m.CAROOT == "" {
 		return fmt.Errorf("failed to find the default CA location, set CAROOT")
@@ -257,8 +205,24 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if m.repairMacTrust {
+		if !selection["system"] {
+			return fmt.Errorf("-repair-macos-trust requires the system trust store")
+		}
+		found, err := m.loadPublicCA(false)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("no local CA certificate found in CAROOT; run mkcert -install first")
+		}
+		return m.reportTrust(trustSelection{"system": true}, installTrust)
+	}
 	if m.statusMode {
 		return m.status(stdout, selection, m.jsonOutput)
+	}
+	if m.diagnoseMode {
+		return m.diagnose(stdout, selection, m.jsonOutput)
 	}
 
 	if m.uninstallMode {

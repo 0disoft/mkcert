@@ -1,0 +1,139 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestCommandFlagCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-status", "-json"}, ""},
+		{[]string{"-status", "-json", "-install=false"}, "-status can only be combined with -json"},
+		{[]string{"-status", "localhost"}, "-status does not take positional arguments"},
+		{[]string{"-export-ca", "-cert-file", "public.pem"}, ""},
+		{[]string{"-export-ca", "-status=false"}, "-export-ca can only be combined with -cert-file"},
+		{[]string{"-json", "localhost"}, "-json requires -status or -ensure"},
+		{[]string{"-ensure", "-json", "localhost"}, ""},
+		{[]string{"-ensure", "-version"}, "-ensure is a certificate issuance option"},
+		{[]string{"-ensure", "-pkcs12", "localhost"}, "-ensure requires names and separate certificate and key PEM files"},
+		{[]string{"-days", "0", "localhost"}, "-days must be between 1 and 823"},
+		{[]string{"-install", "-uninstall"}, "you can't set -install and -uninstall at the same time"},
+		{[]string{"-csr", "a.csr", "localhost"}, "can't specify extra arguments when using -csr"},
+		{[]string{"-diagnose", "-json"}, ""},
+		{[]string{"-diagnose", "-install=false"}, "-diagnose can only be combined with -json"},
+		{[]string{"-diagnose", "localhost"}, "-diagnose does not take positional arguments"},
+		{[]string{"-repair-macos-trust"}, "-repair-macos-trust requires -install without issuance arguments"},
+		{[]string{"-install", "-repair-macos-trust", "localhost"}, "-repair-macos-trust requires -install without issuance arguments"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			_, err := parseCommand(tc.args, io.Discard)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatal(err)
+			case tc.want != "" && (err == nil || err.Error() != tc.want):
+				t.Fatalf("validation error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	if runtime.GOOS != "darwin" {
+		if _, err := parseCommand([]string{"-install", "-repair-macos-trust"}, io.Discard); err == nil || err.Error() != "-repair-macos-trust is available only on macOS" {
+			t.Fatalf("unexpected macOS repair error: %v", err)
+		}
+	}
+	var usage bytes.Buffer
+	if command, err := parseCommand([]string{"-h"}, &usage); command != nil || !errors.Is(err, flag.ErrHelp) || !strings.HasPrefix(usage.String(), shortUsage) {
+		t.Fatalf("unexpected help response: %v, %s", err, &usage)
+	}
+}
+
+func TestDiagnosisDoesNotCreateCAAndKeepsStatusSchema(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ca")
+	t.Setenv("CAROOT", dir)
+	t.Setenv("TRUST_STORES", "java")
+	t.Setenv("JAVA_HOME", "")
+	var output bytes.Buffer
+	for _, flagValue := range []string{"-status", "-diagnose"} {
+		command, err := parseCommand([]string{flagValue, "-json"}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Reset()
+		if err := command.run(&output, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		var report diagnosisReport
+		if err := json.Unmarshal(output.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.SchemaVersion != 1 || report.CA.Present || report.CA.Path != filepath.Join(dir, rootName) ||
+			len(report.Stores) != 1 || report.Stores[0].State != "not_applicable" {
+			t.Fatalf("unexpected report: %s", &output)
+		}
+		if flagValue == "-status" {
+			want, err := json.MarshalIndent(statusReport{SchemaVersion: 1, CA: caStatus{Path: filepath.Join(dir, rootName)},
+				Stores: []trustResult{{Store: "java", State: "not_applicable", Detail: "JAVA_HOME is not set"}}}, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := bytes.TrimSuffix(output.Bytes(), []byte("\n")); !bytes.Equal(got, want) {
+				t.Fatalf("status v1 changed:\n%s\nwant:\n%s", got, want)
+			}
+		} else if report.CA.ReasonCode != diagnosisNoCA || report.Stores[0].ReasonCode != diagnosisNoJavaHome ||
+			report.Stores[0].NextAction == "" {
+			t.Fatalf("diagnosis lacks actionable reasons: %s", &output)
+		}
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only operations changed CAROOT: %v", err)
+	}
+}
+
+func TestDiagnosisReportsInspectionErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code diagnosisCode
+	}{
+		{&fs.PathError{Op: "open", Path: "trust.db", Err: fs.ErrPermission}, diagnosisPermission},
+		{context.DeadlineExceeded, diagnosisTimeout},
+		{errors.New("database unavailable"), diagnosisInspectionFailed},
+	} {
+		target := trustTarget{store: "test", inspect: func() (trustState, error) {
+			return trustState{}, tc.err
+		}}
+		d := diagnoseStore(target.apply(checkTrust, true))
+		if d.State != "error" || d.ReasonCode != tc.code || d.NextAction == "" || d.Trusted != nil || d.Registered != nil {
+			t.Fatalf("unexpected diagnosis: %+v", d)
+		}
+	}
+}
+
+func TestInstallRechecksPendingPolicy(t *testing.T) {
+	var installed bool
+	target := trustTarget{store: "system", inspect: func() (trustState, error) {
+		return trustState{registered: true, trusted: true, repairNeeded: !installed}, nil
+	}, install: func() error {
+		installed = true
+		return nil
+	}}
+	if result := target.apply(installTrust, true); result.State != "installed" || !installed {
+		t.Fatalf("trusted entry with a pending policy was not repaired: %+v", result)
+	}
+	installed = false
+	target.install = func() error { return nil }
+	if result := target.apply(installTrust, true); result.State != "error" {
+		t.Fatalf("install acknowledged an unfinished policy: %+v", result)
+	}
+}

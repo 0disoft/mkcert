@@ -35,8 +35,23 @@ fi
 REFRESH
 chmod +x "$scratch/bin/update-ca-certificates"
 
+mkdir "$scratch/native-bin" "$scratch/native-certs" "$scratch/no-hooks"
+cat > "$scratch/native-bin/update-ca-certificates" <<'NATIVE'
+#!/bin/sh
+set -eu
+exec /usr/sbin/update-ca-certificates \
+    --etccertsdir "$MKCERT_TEST_STATE/native-certs" \
+    --hooksdir "$MKCERT_TEST_STATE/no-hooks"
+NATIVE
+chmod +x "$scratch/native-bin/update-ca-certificates"
+
 # Bind a test-only anchor directory inside a private mount namespace.
-unshare --user --map-root-user --mount --propagation private bash -eu <<'NAMESPACE'
+# Hosted runners can run this as root when unprivileged namespaces are disabled.
+namespace=(--mount --propagation private)
+if [[ $(id -u) != 0 ]]; then
+    namespace=(--user --map-root-user "${namespace[@]}")
+fi
+unshare "${namespace[@]}" bash -eu <<'NAMESPACE'
 mount --bind "$MKCERT_TEST_STATE/anchors" /usr/local/share/ca-certificates
 export PATH="$MKCERT_TEST_STATE/bin:$PATH" TRUST_STORES=system
 python3 -I - <<'PY'
@@ -81,5 +96,18 @@ expect_state(True)
 run("-uninstall")
 expect_state(False, False)
 print("Linux trust rollback verified for install and uninstall")
+
+# Use the distribution's updater with the same private anchor directory and
+# redirect the generated bundle and symlinks to test-only paths.
+scratch = Path(os.environ["MKCERT_TEST_STATE"])
+native = scratch / "native-certs"
+os.environ["PATH"] = str(scratch / "native-bin") + os.pathsep + os.environ["PATH"]
+os.environ["SSL_CERT_FILE"] = str(native / "ca-certificates.crt")
+os.environ["SSL_CERT_DIR"] = str(native)
+run("-install")
+expect_state(True, True)
+run("-uninstall")
+expect_state(False, False)
+print("Linux trust verified with the native certificate updater")
 PY
 NAMESPACE

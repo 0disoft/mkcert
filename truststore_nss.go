@@ -63,7 +63,7 @@ func (m *mkcert) nssTargets(includeInactive bool) []trustTarget {
 		if len(targets) > 0 {
 			return targets
 		}
-		return []trustTarget{{store: "nss", unsupported: "no browser security databases found; start the browser once to create its profile"}}
+		return []trustTarget{{store: "nss", reason: diagnosisNoProfile, unsupported: "no browser security databases found; start the browser once to create its profile"}}
 	}
 	if runtime.GOOS == "windows" {
 		for _, profile := range profiles {
@@ -82,6 +82,9 @@ func (m *mkcert) nssTargets(includeInactive bool) []trustTarget {
 	}
 	for _, profile := range profiles {
 		target := trustTarget{store: "nss", path: profile, verification: "nss_ssl_ca", unavailable: missing}
+		if path == "" {
+			target.reason = diagnosisMissingTool
+		}
 		if path != "" && m.caCert != nil {
 			target = m.nssTarget(path, profile)
 		}
@@ -95,7 +98,7 @@ func discoverNSSProfiles(includeInactive bool) ([]string, []trustTarget) {
 	paths := nssDatabasePaths(runtime.GOOS, home, os.Getenv("XDG_DATA_HOME"), includeInactive)
 	var failures []trustTarget
 	recordFailure := func(path string, err error) {
-		failures = append(failures, trustTarget{store: "nss", path: path, unavailable: err.Error()})
+		failures = append(failures, trustTarget{store: "nss", path: path, unavailable: err.Error(), reason: inspectionFailure(err)})
 	}
 	if home != "" {
 		var directories []string
@@ -167,6 +170,7 @@ func (m *mkcert) nssTarget(path, profile string) trustTarget {
 		}
 		if !matches {
 			state.detail = "nickname belongs to a different certificate"
+			state.reason = diagnosisAliasConflict
 			return state, nil
 		}
 		out, err := runTrustCommand(trustInspectTimeout, nil, path, "-V", "-d", profile, "-u", "L", "-n", alias)

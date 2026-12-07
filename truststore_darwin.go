@@ -5,10 +5,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 
@@ -17,33 +17,74 @@ import (
 
 const systemKeychain = "/Library/Keychains/System.keychain"
 
-// https://github.com/golang/go/issues/24652#issuecomment-399826583
-var trustSettings []interface{}
-var _, _ = plist.Unmarshal(trustSettingsData, &trustSettings)
-var trustSettingsData = []byte(`
-<array>
-	<dict>
-		<key>kSecTrustSettingsPolicy</key>
-		<data>
-		KoZIhvdjZAED
-		</data>
-		<key>kSecTrustSettingsPolicyName</key>
-		<string>sslServer</string>
-		<key>kSecTrustSettingsResult</key>
-		<integer>1</integer>
-	</dict>
-	<dict>
-		<key>kSecTrustSettingsPolicy</key>
-		<data>
-		KoZIhvdjZAEC
-		</data>
-		<key>kSecTrustSettingsPolicyName</key>
-		<string>basicX509</string>
-		<key>kSecTrustSettingsResult</key>
-		<integer>1</integer>
-	</dict>
-</array>
-`)
+type macPolicy int
+
+const (
+	macPolicyAbsent macPolicy = iota
+	macPolicyDefault
+	macPolicyExplicit
+	macPolicyCustom
+)
+
+var macBasicOID = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x01, 0x02}
+var macSSLOID = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x01, 0x03}
+
+func (settings adminTrustSettings) policy(hash string) macPolicy {
+	raw, present := settings.entries[hash]
+	if !present {
+		return macPolicyAbsent
+	}
+	entry, ok := raw.(map[string]interface{})
+	if !ok {
+		return macPolicyCustom
+	}
+	rawPolicies, present := entry["trustSettings"]
+	if !present {
+		return macPolicyDefault
+	}
+	policies, ok := rawPolicies.([]interface{})
+	if !ok {
+		return macPolicyCustom
+	}
+	if len(policies) == 0 {
+		return macPolicyDefault
+	}
+
+	var basic, ssl bool
+	for _, rawPolicy := range policies {
+		policy, ok := rawPolicy.(map[string]interface{})
+		if !ok {
+			return macPolicyCustom
+		}
+		for key := range policy {
+			switch key {
+			case "kSecTrustSettingsPolicy", "kSecTrustSettingsPolicyName", "kSecTrustSettingsResult":
+			default:
+				return macPolicyCustom
+			}
+		}
+		if result, present := policy["kSecTrustSettingsResult"]; present && result != uint64(1) && result != int64(1) {
+			return macPolicyCustom
+		}
+		oid, _ := policy["kSecTrustSettingsPolicy"].([]byte)
+		switch {
+		case bytes.Equal(oid, macBasicOID):
+			basic = true
+		case bytes.Equal(oid, macSSLOID):
+			ssl = true
+		case len(policies) == 1 && len(policy) == 0:
+			return macPolicyDefault
+		case len(policies) == 1 && len(policy) == 1 && (policy["kSecTrustSettingsResult"] == uint64(1) || policy["kSecTrustSettingsResult"] == int64(1)):
+			return macPolicyDefault
+		default:
+			return macPolicyCustom
+		}
+	}
+	if basic && ssl && len(policies) == 2 {
+		return macPolicyExplicit
+	}
+	return macPolicyCustom
+}
 
 func (m *mkcert) platformTarget() trustTarget {
 	target := trustTarget{store: "system", path: systemKeychain, verification: "system_x509"}
@@ -52,22 +93,51 @@ func (m *mkcert) platformTarget() trustTarget {
 	}
 	// macOS indexes admin trust records by the certificate's SHA-1 digest.
 	hash := fmt.Sprintf("%X", sha1.Sum(m.caCert.Raw))
-	target.inspect = func() (trustState, error) {
+	policy := func() (macPolicy, error) {
 		settings, err := readAdminTrustSettings()
+		return settings.policy(hash), err
+	}
+	target.inspect = func() (trustState, error) {
+		current, err := policy()
 		if err != nil {
 			return trustState{}, err
 		}
-		_, registered := settings.entries[hash]
-		return m.systemTrust(registered)
+		state, err := m.systemTrust(current != macPolicyAbsent)
+		if current == macPolicyDefault {
+			state.reason = diagnosisIncompletePolicy
+		}
+		state.repairNeeded = m.repairMacTrust && current != macPolicyExplicit
+		return state, err
 	}
 	target.install = func() error {
+		current, err := policy()
+		if err != nil {
+			return err
+		}
+		switch {
+		case current == macPolicyExplicit:
+			return nil
+		case current == macPolicyCustom:
+			return fmt.Errorf("the CA has custom macOS administrator trust settings; review them in Keychain Access")
+		case m.repairMacTrust && current == macPolicyAbsent:
+			return fmt.Errorf("no macOS administrator trust entry for this CA; run mkcert -install first")
+		case !m.repairMacTrust && current == macPolicyDefault:
+			return fmt.Errorf("the CA already has default-only administrator trust; use -install -repair-macos-trust to replace it explicitly")
+		}
 		return withPublicCA(m.caCert.Raw, func(path string) error {
-			if err := runSecurity("add-trusted-cert", "-d", "-k", systemKeychain, path); err != nil {
+			// Apply both per-certificate constraints in one update. The keychain
+			// may already hold the certificate if a previous attempt stopped early.
+			if err := runSecurity("add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-p", "basic", "-k", systemKeychain, path); err != nil {
 				return err
 			}
-			// Keep the existing explicit policy for macOS. Removing the export and
-			// import requires a native equivalence test across supported versions.
-			return applyExplicitMacTrust(hash)
+			updated, err := policy()
+			if err != nil {
+				return err
+			}
+			if updated != macPolicyExplicit {
+				return fmt.Errorf("could not confirm both macOS SSL and basic trust policies")
+			}
+			return nil
 		})
 	}
 	target.remove = func() error {
@@ -79,8 +149,7 @@ func (m *mkcert) platformTarget() trustTarget {
 }
 
 type adminTrustSettings struct {
-	document map[string]interface{}
-	entries  map[string]interface{}
+	entries map[string]interface{}
 }
 
 func readAdminTrustSettings() (adminTrustSettings, error) {
@@ -89,7 +158,8 @@ func readAdminTrustSettings() (adminTrustSettings, error) {
 	// Reading the admin domain does not require running security with sudo.
 	out, err := exec.Command("/usr/bin/security", "-q", "trust-settings-export", "-d", "/dev/stdout").Output()
 	if err != nil {
-		if exit, ok := err.(*exec.ExitError); ok {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
 			if strings.Contains(string(exit.Stderr), "No Trust Settings were found") {
 				return settings, nil
 			}
@@ -97,40 +167,21 @@ func readAdminTrustSettings() (adminTrustSettings, error) {
 		}
 		return settings, err
 	}
-	if _, err := plist.Unmarshal(out, &settings.document); err != nil {
+	var document map[string]interface{}
+	if _, err := plist.Unmarshal(out, &document); err != nil {
 		return settings, fmt.Errorf("parse admin trust settings: %w", err)
 	}
-	if settings.document["trustVersion"] != uint64(1) {
-		return settings, fmt.Errorf("unsupported admin trust settings version %v", settings.document["trustVersion"])
+	if document["trustVersion"] != uint64(1) {
+		return settings, fmt.Errorf("unsupported admin trust settings version %v", document["trustVersion"])
 	}
-	settings.entries, _ = settings.document["trustList"].(map[string]interface{})
+	if entry, present := document["trustList"]; present {
+		var ok bool
+		settings.entries, ok = entry.(map[string]interface{})
+		if !ok {
+			return settings, fmt.Errorf("unexpected macOS administrator trust list")
+		}
+	}
 	return settings, nil
-}
-
-func applyExplicitMacTrust(hash string) error {
-	settings, err := readAdminTrustSettings()
-	if err != nil {
-		return err
-	}
-	entry, exists := settings.entries[hash].(map[string]interface{})
-	if !exists {
-		return fmt.Errorf("the CA was not found in the exported admin trust settings")
-	}
-	entry["trustSettings"] = trustSettings
-	data, err := plist.MarshalIndent(settings.document, plist.XMLFormat, "\t")
-	if err != nil {
-		return err
-	}
-	file, err := os.CreateTemp("", "mkcert-trust-settings-*.plist")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = file.Write(data)
-	if err = errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	return runSecurity("trust-settings-import", "-d", file.Name())
 }
 
 func runSecurity(args ...string) error {

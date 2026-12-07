@@ -1,0 +1,144 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"runtime/debug"
+)
+
+type cliCommand struct {
+	mkcert
+	args                  []string
+	help, version, caroot bool
+}
+
+func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
+	command := &cliCommand{}
+	flags := flag.NewFlagSet("mkcert", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { writeUsage(stderr) }
+	flags.BoolVar(&command.installMode, "install", false, "")
+	flags.BoolVar(&command.repairMacTrust, "repair-macos-trust", false, "")
+	flags.BoolVar(&command.uninstallMode, "uninstall", false, "")
+	flags.BoolVar(&command.pkcs12, "pkcs12", false, "")
+	flags.BoolVar(&command.ecdsa, "ecdsa", false, "")
+	flags.BoolVar(&command.client, "client", false, "")
+	flags.BoolVar(&command.help, "help", false, "")
+	flags.BoolVar(&command.caroot, "CAROOT", false, "")
+	flags.StringVar(&command.csrPath, "csr", "", "")
+	flags.StringVar(&command.certFile, "cert-file", "", "")
+	flags.StringVar(&command.keyFile, "key-file", "", "")
+	flags.StringVar(&command.p12File, "p12-file", "", "")
+	flags.BoolVar(&command.version, "version", false, "")
+	flags.BoolVar(&command.statusMode, "status", false, "")
+	flags.BoolVar(&command.diagnoseMode, "diagnose", false, "")
+	flags.BoolVar(&command.jsonOutput, "json", false, "")
+	flags.BoolVar(&command.ensureMode, "ensure", false, "")
+	flags.BoolVar(&command.exportMode, "export-ca", false, "")
+	flags.IntVar(&command.days, "days", 0, "")
+	if err := flags.Parse(args); err != nil {
+		return nil, err
+	}
+	command.args = flags.Args()
+	supplied := make(map[string]bool, flags.NFlag())
+	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
+	return command, command.validate(supplied)
+}
+
+func (c *cliCommand) validate(supplied map[string]bool) error {
+	if c.jsonOutput && !c.statusMode && !c.ensureMode && !c.diagnoseMode {
+		return fmt.Errorf("-json requires -status or -ensure")
+	}
+	for _, mode := range []struct {
+		selected  bool
+		name      string
+		companion string
+	}{
+		{c.statusMode, "status", "json"},
+		{c.diagnoseMode, "diagnose", "json"},
+		{c.exportMode, "export-ca", "cert-file"},
+	} {
+		if !mode.selected {
+			continue
+		}
+		for name := range supplied {
+			if name != mode.name && name != mode.companion {
+				return fmt.Errorf("-%s can only be combined with -%s", mode.name, mode.companion)
+			}
+		}
+		if len(c.args) > 0 {
+			return fmt.Errorf("-%s does not take positional arguments", mode.name)
+		}
+	}
+	if supplied["days"] && (c.days < 1 || c.days > maxLeafDays) {
+		return fmt.Errorf("-days must be between 1 and %d", maxLeafDays)
+	}
+	if c.repairMacTrust {
+		for name := range supplied {
+			if name != "install" && name != "repair-macos-trust" {
+				return fmt.Errorf("-repair-macos-trust can only be combined with -install")
+			}
+		}
+		return c.validateMacRepair(c.args)
+	}
+	if c.ensureMode && (c.caroot || c.help || c.version) {
+		return fmt.Errorf("-ensure is a certificate issuance option")
+	}
+	if c.help || c.version {
+		return nil
+	}
+	if c.caroot {
+		if c.installMode || c.uninstallMode {
+			return fmt.Errorf("you can't set -[un]install and -CAROOT at the same time")
+		}
+		return nil
+	}
+	if c.installMode && c.uninstallMode {
+		return fmt.Errorf("you can't set -install and -uninstall at the same time")
+	}
+	if c.csrPath != "" {
+		if c.pkcs12 || c.ecdsa || c.client || c.keyFile != "" || c.p12File != "" || c.uninstallMode {
+			return fmt.Errorf("can only combine -csr with -install, -cert-file and -days")
+		}
+		if len(c.args) > 0 {
+			return fmt.Errorf("can't specify extra arguments when using -csr")
+		}
+	}
+	return c.validateIssuance(c.args)
+}
+
+func (c *cliCommand) run(stdout, stderr io.Writer) error {
+	switch {
+	case c.help:
+		_, err := fmt.Fprint(stdout, shortUsage, advancedUsage)
+		return err
+	case c.version:
+		version := Version
+		if version == "" {
+			version = "(unknown)"
+			if buildInfo, ok := debug.ReadBuildInfo(); ok {
+				version = buildInfo.Main.Version
+			}
+		}
+		_, err := fmt.Fprintln(stdout, version)
+		return err
+	case c.caroot:
+		caroot := getCAROOT()
+		if caroot == "" {
+			return fmt.Errorf("failed to find the default CA location, set CAROOT")
+		}
+		_, err := fmt.Fprintln(stdout, caroot)
+		return err
+	case !c.hasWork(c.args):
+		writeUsage(stderr)
+		return nil
+	default:
+		return c.runTo(c.args, stdout)
+	}
+}
+
+func writeUsage(w io.Writer) {
+	fmt.Fprint(w, shortUsage)
+	fmt.Fprintln(w, "For more options, run \"mkcert -help\".")
+}

@@ -21,6 +21,7 @@ func (m *mkcert) javaTarget() trustTarget {
 	home := os.Getenv("JAVA_HOME")
 	if home == "" {
 		target.unsupported = "JAVA_HOME is not set"
+		target.reason = diagnosisNoJavaHome
 		return target
 	}
 	tool := "keytool"
@@ -32,12 +33,20 @@ func (m *mkcert) javaTarget() trustTarget {
 	if !pathExists(target.path) {
 		target.path = filepath.Join(home, "lib/security/cacerts")
 	}
-	if !pathExists(tool) {
+	if _, err := os.Stat(tool); err != nil {
 		target.unavailable = fmt.Sprintf("Java keytool was not found at %q", tool)
+		target.reason = diagnosisMissingTool
+		if inspectionFailure(err) == diagnosisPermission {
+			target.reason = diagnosisPermission
+		}
 		return target
 	}
-	if !pathExists(target.path) {
+	if _, err := os.Stat(target.path); err != nil {
 		target.unavailable = "no cacerts keystore found under JAVA_HOME"
+		target.reason = diagnosisNoKeystore
+		if inspectionFailure(err) == diagnosisPermission {
+			target.reason = diagnosisPermission
+		}
 		return target
 	}
 	target.verification = "java_trusted_entry"
@@ -61,6 +70,7 @@ func (m *mkcert) javaTarget() trustTarget {
 		s := trustState{registered: entries.managed, trusted: entries.trusted}
 		if entries.occupied && !entries.managed {
 			s.detail = "mkcert alias is occupied by another certificate or a key entry"
+			s.reason = diagnosisAliasConflict
 		}
 		return s, err
 	}

@@ -50,6 +50,7 @@ const (
 type trustTarget struct {
 	store, path, verification string
 	unsupported, unavailable  string
+	reason                    diagnosisCode
 	inspect                   func() (trustState, error)
 	install, remove           func() error
 }
@@ -57,6 +58,8 @@ type trustTarget struct {
 type trustState struct {
 	registered, trusted bool
 	detail              string
+	reason              diagnosisCode
+	repairNeeded        bool
 }
 
 type trustResult struct {
@@ -67,10 +70,11 @@ type trustResult struct {
 	Trusted      *bool  `json:"trusted"`
 	Verification string `json:"verification,omitempty"`
 	Detail       string `json:"detail,omitempty"`
+	reason       diagnosisCode
 }
 
 func (t trustTarget) apply(action trustAction, hasCA bool) trustResult {
-	r := trustResult{Store: t.store, Path: t.path, Verification: t.verification}
+	r := trustResult{Store: t.store, Path: t.path, Verification: t.verification, reason: t.reason}
 	switch {
 	case t.unsupported != "":
 		r.State, r.Detail = "not_applicable", t.unsupported
@@ -86,8 +90,10 @@ func (t trustTarget) apply(action trustAction, hasCA bool) trustResult {
 	before, err := t.inspect()
 	if err != nil {
 		r.State, r.Detail = "error", err.Error()
+		r.reason = inspectionFailure(err)
 		return r
 	}
+	r.reason = before.reason
 	r.Registered, r.Trusted, r.Detail = &before.registered, &before.trusted, before.detail
 	switch action {
 	case checkTrust:
@@ -101,7 +107,7 @@ func (t trustTarget) apply(action trustAction, hasCA bool) trustResult {
 		}
 		return r
 	case installTrust:
-		if before.trusted {
+		if before.trusted && !before.repairNeeded {
 			r.State = "already_trusted"
 			return r
 		}
@@ -125,7 +131,7 @@ func (t trustTarget) apply(action trustAction, hasCA bool) trustResult {
 		return r
 	}
 	switch {
-	case action == installTrust && !after.trusted:
+	case action == installTrust && (!after.trusted || after.repairNeeded):
 		r.State, r.Detail = "error", withTrustDetail("CA did not pass trust verification after installation", after.detail)
 	case action == uninstallTrust && after.registered:
 		r.State, r.Detail = "error", "CA is still registered after removal"
@@ -271,7 +277,7 @@ type statusReport struct {
 	Stores        []trustResult `json:"stores"`
 }
 
-func (m *mkcert) status(w io.Writer, selection trustSelection, jsonOutput bool) error {
+func (m *mkcert) inspectStatus(selection trustSelection) (statusReport, error) {
 	found, err := m.loadPublicCA(false)
 	report := statusReport{
 		SchemaVersion: 1,
@@ -290,6 +296,11 @@ func (m *mkcert) status(w io.Writer, selection trustSelection, jsonOutput bool) 
 		}
 		report.Stores = m.trustResults(selection, checkTrust)
 	}
+	return report, err
+}
+
+func (m *mkcert) status(w io.Writer, selection trustSelection, jsonOutput bool) error {
+	report, err := m.inspectStatus(selection)
 	if jsonOutput {
 		encoder := json.NewEncoder(w)
 		encoder.SetIndent("", "  ")
@@ -302,7 +313,7 @@ func (m *mkcert) status(w io.Writer, selection trustSelection, jsonOutput bool) 
 		switch {
 		case report.CA.Error != "":
 			fmt.Fprintln(&text, report.CA.Error)
-		case !found:
+		case !report.CA.Present:
 			fmt.Fprintln(&text, "No local CA certificate found.")
 		default:
 			fmt.Fprintf(&text, "SHA-256: %s\nExpires: %s\n", report.CA.FingerprintSHA256, report.CA.NotAfter.Format(time.RFC3339))
