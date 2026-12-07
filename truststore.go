@@ -256,19 +256,23 @@ func (m *mkcert) status(w io.Writer, selection trustSelection, jsonOutput bool) 
 			return encodeErr
 		}
 	} else {
-		fmt.Fprintf(w, "CA: %s\n", report.CA.Path)
+		var text strings.Builder
+		fmt.Fprintf(&text, "CA: %s\n", report.CA.Path)
 		switch {
 		case report.CA.Error != "":
-			fmt.Fprintln(w, report.CA.Error)
+			fmt.Fprintln(&text, report.CA.Error)
 		case !found:
-			fmt.Fprintln(w, "No local CA certificate found.")
+			fmt.Fprintln(&text, "No local CA certificate found.")
 		default:
-			fmt.Fprintf(w, "SHA-256: %s\nExpires: %s\n", report.CA.FingerprintSHA256, report.CA.NotAfter.Format(time.RFC3339))
+			fmt.Fprintf(&text, "SHA-256: %s\nExpires: %s\n", report.CA.FingerprintSHA256, report.CA.NotAfter.Format(time.RFC3339))
 			if report.CA.Expired {
-				fmt.Fprintln(w, "The local CA has expired.")
+				fmt.Fprintln(&text, "The local CA has expired.")
 			}
 		}
-		writeTrustResults(w, report.Stores)
+		writeTrustResults(&text, report.Stores)
+		if _, writeErr := io.WriteString(w, text.String()); writeErr != nil {
+			return errors.Join(err, trustFailures(report.Stores), fmt.Errorf("write status: %w", writeErr))
+		}
 	}
 	return errors.Join(err, trustFailures(report.Stores))
 }

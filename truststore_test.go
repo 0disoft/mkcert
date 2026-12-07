@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -97,6 +98,20 @@ func TestTrustStatusDoesNotCreateOrLoadPrivateKey(t *testing.T) {
 	}
 	if report, err := read(); err == nil || !report.CA.Present || report.CA.Error == "" {
 		t.Fatalf("corrupt CA did not generate a JSON diagnostic: %#v, %v", report, err)
+	}
+}
+
+type closedStatusWriter struct{}
+
+func (closedStatusWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestTextStatusReportsWriteFailure(t *testing.T) {
+	t.Setenv("CAROOT", filepath.Join(t.TempDir(), "ca"))
+	t.Setenv("TRUST_STORES", "none")
+	if err := (&mkcert{statusMode: true}).runTo(nil, closedStatusWriter{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected a status write error, got %v", err)
 	}
 }
 
