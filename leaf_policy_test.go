@@ -169,6 +169,43 @@ func TestEnsureReusesAndRenewsPEMPairs(t *testing.T) {
 	}
 }
 
+func TestEnsureRenewsAfterKeyAlgorithmChange(t *testing.T) {
+	dir, caDir := setupIssuance(t)
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	ensure := func(ecdsaKey bool, action string, algorithm x509.PublicKeyAlgorithm) *x509.Certificate {
+		t.Helper()
+		var output bytes.Buffer
+		m := &mkcert{ensureMode: true, jsonOutput: true, ecdsa: ecdsaKey, days: 5, certFile: certFile, keyFile: keyFile}
+		if err := m.runTo([]string{"localhost"}, &output); err != nil {
+			t.Fatal(err)
+		}
+		var report ensureReport
+		if err := json.Unmarshal(output.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.Action != action {
+			t.Fatalf("ensure reported %q, want %q", report.Action, action)
+		}
+		if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+			t.Fatal(err)
+		}
+		leaf := readCertificate(t, certFile)
+		if leaf.PublicKeyAlgorithm != algorithm {
+			t.Fatalf("ensure %q produced %v, want %v", action, leaf.PublicKeyAlgorithm, algorithm)
+		}
+		return leaf
+	}
+
+	ensure(true, "created", x509.ECDSA)
+	root := readCertificate(t, filepath.Join(caDir, rootName))
+	renewed := ensure(false, "renewed", x509.RSA)
+	verifyLeaf(t, root, renewed, "localhost", x509.ExtKeyUsageServerAuth)
+	reused := ensure(false, "reused", x509.RSA)
+	if !bytes.Equal(reused.Raw, renewed.Raw) {
+		t.Fatal("reusing the new RSA pair changed the certificate")
+	}
+}
+
 func TestEnsureRenewsNearExpiryWithFixedClock(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	caDir := filepath.Join(t.TempDir(), "ca")
