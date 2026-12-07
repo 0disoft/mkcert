@@ -253,8 +253,11 @@ explicit policies in a single per-certificate update.
 	-diagnose [-json]
 	    Inspect local trust and report reasons and suggested next steps.
 
-	-export-ca [-cert-file FILE]
-	    Write the public CA certificate as PEM to stdout or to FILE.
+	-export-ca [-overlap] [-cert-file FILE] [-json]
+	    Export the active public CA and optionally the other root during overlap.
+
+	-verify-tls HOST:PORT [-timeout DURATION] [-config FILE -entry ID] [-json]
+	    Verify the TLS certificate a running service presents.
 ```
 
 CSR issuance accepts DNS, IP, email, and URI subject alternative names and
@@ -481,6 +484,52 @@ for each checked store under `retirement`, including across retries.
 `preserved_unconfirmed` or `recheck_required`. Use `-check-trust` to
 check the current trust state after a removal or an external change.
 
+### Verifying a running HTTPS service
+
+Run this after reissuing certificates and reloading the server, before
+retiring the old CA:
+
+```sh
+mkcert -verify-tls localhost:8443 -timeout 5s -config mkcert.json -entry web -json
+```
+
+The check opens one TLS connection using the named host and port. It
+verifies the hostname, validity period and certificate chain against the
+active mkcert CA. With `-config` and one `-entry`, it also compares the
+server's leaf fingerprint with the entry's current certificate file. A
+mismatch or failed handshake exits with status 1. JSON reports the reason
+and any observed server certificate fingerprint and validity dates. The
+network timeout covers name resolution, connection and TLS handshake.
+
+### Exporting public CA bundles
+
+`mkcert -export-ca` writes the active public CA as PEM. During CA
+rotation, use the original `CAROOT` and add `-overlap` to include both
+roots while the phase is `prepared` or `active`. Once retirement begins,
+a new export contains only the active root. Both roots in an overlap
+export must match their recorded fingerprints and be within their validity
+period.
+
+```sh
+mkcert -export-ca -overlap -cert-file dev-roots.pem -json
+NODE_EXTRA_CA_CERTS="$PWD/dev-roots.pem" node app.js
+```
+
+JSON identifies each public root by its SHA-256 fingerprint and marks
+which root is active. If `-cert-file` is omitted, JSON also carries the
+bundle under `pem`. Node.js reads `NODE_EXTRA_CA_CERTS` at launch.
+For containers, mount the public file read-only and point the client at it:
+
+```sh
+docker run --rm \
+  --mount "type=bind,src=$PWD/dev-roots.pem,dst=/certs/roots.pem,readonly" \
+  curlimages/curl --cacert /certs/roots.pem https://dev.example.test
+```
+
+After retirement, export the bundle again. Start a new Node.js process
+with the replacement bundle and recreate containers that bind-mount the
+file so their mounts point to the new export.
+
 ### Using the root with Node.js
 
 Node.js can use the system trust store when system CA support is enabled
@@ -524,14 +573,15 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
 To verify the release build locally, run
-`bash scripts/build-release.sh v0.13.0 /tmp/mkcert-release` on Linux using
+`bash scripts/build-release.sh v0.14.0 /tmp/mkcert-release` on Linux using
 Go 1.27.4 and a fresh output directory. The script checks the build host's
 binary version and the SHA-256 manifest for all seven binaries.
 
 The **Prepare release** workflow can be run manually to build the assets
 and validate the same binaries on hosted Linux, macOS, and Windows runners.
 It checks the artifact hash, diagnostic schema, issuance plans, project
-certificate reuse, and public CA previews.
+certificate reuse, public CA previews, bundle metadata and live TLS
+verification.
 The smoke logs identify the commit, asset name and SHA-256. Ubuntu,
 Windows and macOS exercise CA preparation, activation, rollback and
 retirement using disposable roots and check that existing unowned

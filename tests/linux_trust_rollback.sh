@@ -55,9 +55,12 @@ unshare "${namespace[@]}" bash -eu <<'NAMESPACE'
 mount --bind "$MKCERT_TEST_STATE/anchors" /usr/local/share/ca-certificates
 export PATH="$MKCERT_TEST_STATE/bin:$PATH" TRUST_STORES=system
 python3 -I - <<'PY'
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import ssl
 import subprocess
 
 binary = os.environ["MKCERT_TEST_BINARY"]
@@ -153,6 +156,17 @@ expect_state(False, True)
 def rotation_status(*flags, expected_exit=0):
     return json.loads(run("-rotate-ca", "status", "-json", *flags, expected_exit=expected_exit).stdout)
 
+def check_bundle(phase, *hashes):
+    bundle = json.loads(run("-export-ca", "-overlap", "-json").stdout)
+    assert bundle["rotation_phase"] == phase, bundle
+    assert [(row["fingerprint_sha256"], row["active"]) for row in bundle["certificates"]] == [
+        (sha, i == 0) for i, sha in enumerate(hashes)
+    ], bundle
+    pem = bundle["pem"]
+    blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, flags=re.S)
+    assert [hashlib.sha256(ssl.PEM_cert_to_DER_cert(block)).hexdigest() for block in blocks] == list(hashes)
+    assert pem.count("-----BEGIN ") == len(hashes), pem
+
 def live_store(status, role, root_hash, registered, trusted, ownership):
     report = next(ca for ca in status["live_trust"] if ca["role"] == role)
     assert report["state"] == "checked" and report["fingerprint_sha256"] == root_hash, report
@@ -165,11 +179,13 @@ status = rotation_status("-check-trust")
 assert status["phase"] == "prepared"
 live_store(status, "old", old_hash, True, True, "owned")
 live_store(status, "next", next_hash, True, True, "owned")
+check_bundle("prepared", old_hash, next_hash)
 
 out_flags = ("-cert-file", str(scratch / "rotation.pem"), "-key-file", str(scratch / "rotation-key.pem"), "-ecdsa", "localhost")
 assert json.loads(run("-ensure", "-json", *out_flags).stdout)["action"] == "created"
 run("-rotate-ca", "activate")
 assert run("-CAROOT").stdout.strip() == str(next_ca)
+check_bundle("active", next_hash, old_hash)
 run("-export-ca", "-cert-file", str(old / "rootCA.pem"), expected_exit=1)
 assert json.loads(run("-plan", "-json", *out_flags).stdout)["reason_code"] == "signer_changed"
 assert json.loads(run("-ensure", "-json", *out_flags).stdout)["action"] == "renewed"
@@ -186,6 +202,7 @@ marker.touch()
 assert json.loads(run(*retire, expected_exit=1).stdout)["phase"] == "retiring"
 interrupted = rotation_status()["retirement"]["stores"]
 assert [row["disposition"] for row in interrupted] == ["recheck_required"], interrupted
+check_bundle("retiring", next_hash)
 run("-rotate-ca", "rollback", expected_exit=1)
 os.environ["PATH"] = native_path
 retired = json.loads(run(*retire).stdout)
@@ -196,6 +213,7 @@ assert [row["disposition"] for row in status["retirement"]["stores"]] == ["remov
 assert rotation_status()["retirement"] == status["retirement"] == retired["retirement"]
 live_store(status, "old", old_hash, False, False, "unrecorded")
 live_store(status, "next", next_hash, True, True, "owned")
+check_bundle("retired", next_hash)
 assert run("-CAROOT").stdout.strip() == str(next_ca)
 assert (old / "rootCA-key.pem").is_file()
 assert all(s["trusted"] for s in json.loads(run("-status", "-json", env=other_env).stdout)["stores"])

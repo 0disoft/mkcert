@@ -87,8 +87,12 @@ const advancedUsage = `Advanced options:
 	-install -repair-macos-trust
 	    Complete a legacy default-only trust entry for the local CA on macOS.
 
-	-export-ca [-cert-file FILE]
-	    Write the public local CA as PEM to stdout or to FILE.
+	-export-ca [-overlap] [-cert-file FILE] [-json]
+	    Export the active public CA, plus the other root during CA overlap.
+
+	-verify-tls HOST:PORT [-timeout DURATION] [-config FILE -entry ID] [-json]
+	    Verify the server against the active CA and optionally compare its leaf
+	    certificate with a project output. The default network timeout is 5s.
 
 	[-plan] -trust-ca FILE -sha256 FINGERPRINT [-json]
 	    Verify and register a public CA, recording the entries added.
@@ -163,6 +167,9 @@ type mkcert struct {
 	configFile                                     string
 	projectCheck                                   bool
 	projectEntries                                 []string
+	exportOverlap                                  bool
+	verifyTLSAddress                               string
+	verifyTLSTimeout                               time.Duration
 	days                                           int
 	pkcs12, ecdsa, client                          bool
 	keyFile, certFile, p12File                     string
@@ -187,7 +194,8 @@ func (m *mkcert) isSigning(args []string) bool {
 }
 
 func (m *mkcert) hasWork(args []string) bool {
-	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode || m.planMode || m.configFile != "" || m.isCAManagement()
+	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode ||
+		m.verifyTLSAddress != "" || m.planMode || m.configFile != "" || m.isCAManagement()
 }
 
 func (m *mkcert) isCAManagement() bool {
@@ -240,6 +248,9 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 		return nil
 	}
 	signing := m.isSigning(args)
+	if m.verifyTLSAddress != "" {
+		return m.runTLSVerification(stdout)
+	}
 	var err error
 	m.CAROOT, m.rotationDirs, err = activeCAROOT()
 	if err != nil {

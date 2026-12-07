@@ -10,6 +10,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,6 +191,29 @@ func TestReleaseArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		entry, status, reason string
+		exit                  int
+	}{{"web", "verified", "ready", 0}, {"api", "failed", "certificate_mismatch", 1}} {
+		var result struct {
+			Status     string
+			ReasonCode string `json:"reason_code"`
+			ProjectID  string `json:"project_id"`
+		}
+		decode(runExit(tc.exit, caroot, "none", "-verify-tls", net.JoinHostPort("localhost", port),
+			"-config", config, "-entry", tc.entry, "-json"), &result)
+		if result.Status != tc.status || result.ReasonCode != tc.reason || result.ProjectID != tc.entry {
+			t.Fatalf("unexpected TLS verification result: %+v", result)
+		}
+	}
 	rootPath := filepath.Join(caroot, "rootCA.pem")
 	publicPEM := run(caroot, "none", "-export-ca")
 	if !bytes.Equal(publicPEM, readReleaseFile(t, rootPath)) {
@@ -198,6 +224,20 @@ func TestReleaseArtifact(t *testing.T) {
 		t.Fatal("could not decode exported CA")
 	}
 	publicSHA := fmt.Sprintf("%x", sha256.Sum256(publicBlock.Bytes))
+	var bundle struct {
+		SchemaVersion int    `json:"schema_version"`
+		Phase         string `json:"rotation_phase"`
+		PEM           string
+		Certificates  []struct {
+			SHA256 string `json:"fingerprint_sha256"`
+			Active bool
+		}
+	}
+	decode(run(caroot, "none", "-export-ca", "-overlap", "-json"), &bundle)
+	if bundle.SchemaVersion != 1 || bundle.Phase != "idle" || bundle.PEM != string(publicPEM) ||
+		len(bundle.Certificates) != 1 || !bundle.Certificates[0].Active || bundle.Certificates[0].SHA256 != publicSHA {
+		t.Fatalf("unexpected CA bundle: %+v", bundle)
+	}
 	publicFlags := []string{"-trust-ca", rootPath, "-sha256", publicSHA, "-json"}
 	var preview struct {
 		Action string

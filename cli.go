@@ -6,6 +6,7 @@ import (
 	"io"
 	"runtime/debug"
 	"slices"
+	"time"
 )
 
 type cliCommand struct {
@@ -44,6 +45,9 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 		return nil
 	})
 	flags.BoolVar(&command.exportMode, "export-ca", false, "")
+	flags.BoolVar(&command.exportOverlap, "overlap", false, "")
+	flags.StringVar(&command.verifyTLSAddress, "verify-tls", "", "")
+	flags.DurationVar(&command.verifyTLSTimeout, "timeout", 5*time.Second, "")
 	flags.StringVar(&command.publicTrustFile, "trust-ca", "", "")
 	flags.StringVar(&command.publicUntrust, "untrust-ca", "", "")
 	flags.StringVar(&command.expectedSHA256, "sha256", "", "")
@@ -61,6 +65,12 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
+	if supplied["verify-tls"] || supplied["timeout"] {
+		return c.validateTLSVerification(supplied)
+	}
+	if c.exportMode || supplied["overlap"] {
+		return c.validateCAExport(supplied)
+	}
 	if supplied["trust-ca"] || supplied["untrust-ca"] || supplied["rotate-ca"] || supplied["sha256"] || supplied["next-caroot"] || supplied["check-trust"] {
 		return c.validateCACommand(supplied)
 	}
@@ -77,7 +87,6 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 	}{
 		{c.statusMode, "status", "json"},
 		{c.diagnoseMode, "diagnose", "json"},
-		{c.exportMode, "export-ca", "cert-file"},
 	} {
 		if !mode.selected {
 			continue
@@ -155,6 +164,48 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 		}
 	}
 	return c.validateIssuance(c.args)
+}
+
+func (c *cliCommand) validateTLSVerification(supplied map[string]bool) error {
+	if c.verifyTLSAddress == "" {
+		return fmt.Errorf("-verify-tls requires a host:port")
+	}
+	if c.verifyTLSTimeout <= 0 {
+		return fmt.Errorf("-timeout must be positive")
+	}
+	if len(c.args) != 0 {
+		return fmt.Errorf("-verify-tls does not take positional arguments")
+	}
+	for name := range supplied {
+		switch name {
+		case "verify-tls", "timeout", "config", "entry", "json":
+		default:
+			return fmt.Errorf("-%s cannot be combined with -verify-tls", name)
+		}
+	}
+	if supplied["config"] || supplied["entry"] {
+		if c.configFile == "" || len(c.projectEntries) != 1 || c.projectEntries[0] == "" {
+			return fmt.Errorf("-verify-tls requires -config FILE and one -entry ID to compare the project certificate")
+		}
+	}
+	return nil
+}
+
+func (c *cliCommand) validateCAExport(supplied map[string]bool) error {
+	if !c.exportMode {
+		return fmt.Errorf("-overlap requires -export-ca")
+	}
+	if len(c.args) != 0 {
+		return fmt.Errorf("-export-ca does not take positional arguments")
+	}
+	for name := range supplied {
+		switch name {
+		case "export-ca", "cert-file", "overlap", "json":
+		default:
+			return fmt.Errorf("-export-ca only accepts -cert-file, -overlap and -json")
+		}
+	}
+	return nil
 }
 
 func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
