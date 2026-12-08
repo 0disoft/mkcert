@@ -46,8 +46,9 @@ const (
 
 type cliCommand struct {
 	mkcert
-	args   []string
-	action commandAction
+	managed *managedCommand
+	args    []string
+	action  commandAction
 
 	help, version, caroot     bool
 	statusMode, diagnoseMode  bool
@@ -58,6 +59,14 @@ type cliCommand struct {
 
 func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	command := &cliCommand{}
+	if len(args) != 0 && args[0] == "managed" {
+		managed, err := parseManagedCommand(args[1:], stderr)
+		if managed == nil {
+			return nil, err
+		}
+		command.managed = managed
+		return command, err
+	}
 	flags := flag.NewFlagSet("mkcert", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { writeUsage(stderr) }
@@ -500,9 +509,12 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 }
 
 func (c *cliCommand) run(stdout, stderr io.Writer) error {
+	if c.managed != nil {
+		return c.managed.run(stdout, runDockerCompose)
+	}
 	switch c.action {
 	case commandHelp:
-		_, err := fmt.Fprint(stdout, shortUsage, advancedUsage)
+		_, err := fmt.Fprint(stdout, shortUsage, advancedUsage, managedUsage)
 		return err
 	case commandVersion:
 		version := Version

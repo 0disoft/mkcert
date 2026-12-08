@@ -94,6 +94,9 @@ func (state rotationState) validateGenerations() error {
 }
 
 func verifyRotationBase(base string) error {
+	if err := rejectManagedCAROOT(base); err != nil {
+		return err
+	}
 	seen := []string{base}
 	for dir := base; ; {
 		var owner rotationOwner

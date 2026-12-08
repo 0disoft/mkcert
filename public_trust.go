@@ -258,6 +258,10 @@ func changePublicTrust(hash string, ca *x509.Certificate, selection trustSelecti
 	if err != nil {
 		return publicTrustReport{}, err
 	}
+	return changePublicTrustAt(path, hash, ca, selection, preview, observeRemoval)
+}
+
+func changePublicTrustAt(path, hash string, ca *x509.Certificate, selection trustSelection, preview bool, observeRemoval func(publicTrustResult) error) (publicTrustReport, error) {
 	report := publicTrustReport{Version: 1, SHA256: hash, Action: "register", Stores: []publicTrustResult{}}
 	remove := ca == nil
 	if remove {

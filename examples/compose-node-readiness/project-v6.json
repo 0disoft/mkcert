@@ -1,0 +1,30 @@
+{
+  "schema_version": 6,
+  "project_id": "compose-demo",
+  "ca_id": "dev",
+  "compose_file": "compose.yaml",
+  "certificates": [
+    {"id": "api", "names": ["localhost", "api"], "ecdsa": true}
+  ],
+  "targets": [
+    {"id": "api", "service": "api", "certificate": "api"}
+  ],
+  "checks": [
+    {
+      "id": "api-tls",
+      "kind": "tls",
+      "target": "api",
+      "certificate": "api",
+      "address": "127.0.0.1:8443",
+      "server_name": "localhost"
+    },
+    {
+      "id": "frontend-trust",
+      "kind": "node",
+      "certificate": "api",
+      "service": "frontend",
+      "port": 3000,
+      "path": "/certificates/ready"
+    }
+  ]
+}

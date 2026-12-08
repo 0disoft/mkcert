@@ -21,6 +21,105 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Require host TLS and a running Node app's HTTPS trust checks in CI | [`-check-project-ready`](#checking-node-runtime-trust-in-ci) |
 | Check mTLS readiness and confirm clients without a certificate are rejected | [`-mtls -require-client-cert`](#checking-mtls-and-service-readiness) |
 | Check Compose rollout and app trust before removing the previous CA | [`-rotate-ca retire -require-project-ready`](#guarding-compose-ca-retirement) |
+| Manage a project with versioned PEM deployments and resumable CA retirement | [`mkcert managed`](#managed-projects-v2) |
+
+## Managed projects (v2)
+
+The managed CLI uses an explicit state directory, CA ID and project ID. It
+stores each issued certificate and key together in a deployment generation.
+Compose mounts that generation as a read-only directory at `/run/mkcert`.
+Configure each managed service to read `/run/mkcert/tls.crt` and
+`/run/mkcert/tls.key`. Give the service process access to the mounted files
+and keep the host state directory private.
+
+Use the [version 6 schema](schema/mkcert-project-v6.schema.json) for managed
+projects. `certificates` contains issuance settings, `targets` maps existing
+Compose services to certificates, and `checks` lists required TLS and Node
+readiness checks. Each Compose target needs a TLS check with its `target`
+ID. A Compose TLS check uses a loopback host address and can
+specify a separate server name. A project without Compose targets can also
+use a generation managed by mkcert. Get its artifact ID from
+`authority.deployment.artifact` in the JSON report and find its PEM pairs in
+`STATE/authorities/CA/deployments/ARTIFACT/certificates/ID/`.
+
+For the Compose and Node demo, copy the [example directory](examples/compose-node-readiness)
+and use `project-v6.json`. In that copy, point the Nginx certificate and key
+settings at the managed mount. Export the current public CA to
+`certs/rootCA.pem` and start the frontend with
+`docker compose up -d --no-deps frontend` before the first managed apply.
+
+The following Bash examples use an explicit state location. Choose a private
+directory and use the same location in each call.
+
+```bash
+state="$HOME/.local/share/mkcert-managed"
+mk() { mkcert managed "$1" --state "$state" --ca dev "${@:2}"; }
+mk init
+mk trust --stores system
+mk register --config project.json
+mk plan
+mk apply --plan PLAN_ID
+```
+
+Use the emitted `plan_id` in subsequent commands. After a failed application,
+use `mk resume --plan PLAN_ID` to resume the saved operation or
+`mk rollback --plan PLAN_ID` to restore the preceding deployment. A plan
+records the CA revision, manifest digest and Compose configuration. If any
+of these change before applying the plan, inspect the change and plan again.
+Use `mk status --plan PLAN_ID` for the last persisted phase and verification.
+The managed CLI returns a JSON envelope with `schema_version: 2`.
+If a non-Compose consumer has live checks, the first apply stages the bundle
+and reports the artifact even if the consumer still serves its previous
+certificate. Point the consumer at the staged PEM pair and resume that plan.
+
+### Migrating an existing project
+
+Finish any pending legacy deployment recovery or CA rotation and stop the
+legacy writers before importing. Retain a backup of the old state. The
+import verifies the active CA and its key and preserves the root fingerprint.
+The project conversion leaves the original manifest and PEM files in place.
+
+```bash
+mk init --from-caroot /path/to/old/CAROOT
+mkcert managed migrate-project --ca dev --project web \
+  --config mkcert.json --out project.json
+mk register --config project.json --legacy mkcert.json
+```
+
+Review the generated mappings and configure Compose consumers to read the
+managed mount paths before the first apply. Registration with `--legacy`
+imports the existing PEM pairs and records them as the initial generation.
+Use matching pairs for each migrated entry. With a v1 manifest, add explicit
+TLS checks before rotating the CA. The standalone legacy commands still
+operate on unmanaged CA directories. After switching writers, use managed
+rollback for live state. An old backup predates any later trust changes.
+
+### Rotating and retiring a managed CA
+
+```bash
+mk prepare-ca
+mk trust --generation next --stores system
+mk export-ca --overlap --out dev-roots.pem
+mk activate-ca
+mk plan
+mk apply --plan DEPLOY_PLAN_ID
+mk plan --operation retire
+mk apply --plan RETIRE_PLAN_ID
+```
+
+Distribute and reload the public overlap bundle in declared consumers before
+deploying certificates from the next CA. For the Node example, update the
+bundle referenced by `NODE_EXTRA_CA_CERTS` and recreate the frontend so it
+loads the updated roots at startup. Retirement checks the currently deployed
+leaf fingerprints and every declared runtime check. The registered
+configuration cannot change during the rotation. Removal covers only
+registrations whose ownership has been recorded. Use the saved retirement
+plan to resume a partial removal or compensate for recorded changes.
+
+This version manages one registered project per CA and one certificate mount
+per Compose service. Compose deployment accepts TLS server targets. An mTLS
+probe can check a separately deployed listener. The standalone commands and
+schemas v1–v5 are documented below.
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
 

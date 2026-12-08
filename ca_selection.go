@@ -27,6 +27,9 @@ func resolveActiveCA(base string) (caSelection, error) {
 	selected := caSelection{baseDir: base, dir: base}
 	seen := make(map[string]bool)
 	for {
+		if err := rejectManagedCAROOT(selected.dir); err != nil {
+			return caSelection{}, err
+		}
 		state, err := loadRotation(selected.dir)
 		if errors.Is(err, os.ErrNotExist) {
 			return selected, nil
