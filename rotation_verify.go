@@ -73,7 +73,7 @@ func (m *mkcert) verifyRetirementServices(state rotationState, report *projectTL
 	report.ReasonCode = "invalid_project"
 	verifier := *m
 	verifier.CAROOT, verifier.rotationDirs = state.NextDir, state.generationDirs()
-	plan, err := verifier.prepareProjectTLSVerification()
+	plan, err := verifier.prepareProjectTLSVerification(false)
 	if err != nil {
 		return "", err
 	}

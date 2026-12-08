@@ -82,9 +82,27 @@ jobs:
       - name: Verify Linux trust rollback in a private namespace
         if: runner.os == 'Linux'
         run: sudo -- bash tests/linux_trust_rollback.sh "$RUNNER_TEMP/mkcert-release/mkcert-$RELEASE_VERSION-${{ matrix.asset }}"
+  homebrew:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mkcert-release
+          path: ${{ runner.temp }}/mkcert-release/
+      - name: Verify Homebrew installation and upgrade
+        if: ${{ !contains(env.RELEASE_VERSION, '-') }}
+        run: bash scripts/test-homebrew-install.sh "$RELEASE_VERSION" "$RUNNER_TEMP/mkcert-release"
   prepare:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [test, smoke]
+    needs: [test, smoke, homebrew]
     runs-on: ubuntu-latest
     permissions:
       contents: write

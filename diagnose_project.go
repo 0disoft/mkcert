@@ -27,7 +27,7 @@ func (m *mkcert) runProjectDiagnosis(selection trustSelection, stdout io.Writer)
 	if caErr == nil && status.CA.Present {
 		session.ca = m.caCert
 	}
-	plan, projectErr := m.preflightProject()
+	plan, projectErr := m.preflightProject(false)
 	if projectErr != nil {
 		projectErr = fmt.Errorf("validate project configuration: %w", projectErr)
 	}

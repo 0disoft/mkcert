@@ -98,9 +98,11 @@ const advancedUsage = `Advanced options:
 	    certificate with a project output. The default network timeout is 5s.
 
 	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
+	                [-ca-bundle FILE -sha256 FINGERPRINT]
 	    Verify the TLS endpoints declared in a version 2 project against the
-	    active CA and their issued leaf certificates. The shared timeout is 5s
-	    by default.
+	    active CA and their issued leaf certificates. Supply a public CA bundle
+	    and a pinned CA fingerprint to verify independently of CAROOT.
+	    The shared timeout is 5s by default.
 
 	[-plan] -trust-ca FILE -sha256 FINGERPRINT [-json]
 	    Verify and register a public CA, recording the entries added.
@@ -179,6 +181,7 @@ type mkcert struct {
 	exportOverlap                                  bool
 	verifyTLSAddress                               string
 	verifyProject                                  bool
+	verifyCABundle                                 string
 	verifyTLSTimeout                               time.Duration
 	days                                           int
 	pkcs12, ecdsa, client                          bool

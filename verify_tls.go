@@ -117,7 +117,7 @@ func (m *mkcert) verifyTLSServer(report *tlsVerificationResult) error {
 	if m.configFile != "" {
 		report.ReasonCode = "project_certificate_unavailable"
 		report.ProjectID = m.projectEntries[0]
-		plan, err := m.preflightProject()
+		plan, err := m.preflightProject(false)
 		if err != nil {
 			return fmt.Errorf("validate project configuration: %w", err)
 		}
@@ -200,12 +200,22 @@ func tlsErrorReason(err error, fallback string) string {
 }
 
 func (p *projectPlan) loadLeaf(out certificateOutput) (path, sha256 string, err error) {
-	paths, err := inspectPairPaths(&p.validator, out, true)
-	if err != nil {
-		return "", "", err
+	if p.publicOnly {
+		path, _, err = p.validator.inspect(out.file)
+		if err != nil {
+			return "", "", err
+		}
+		if !samePath(out.file, path) {
+			return "", "", fmt.Errorf("output %q resolved to a different location after project validation", out.file)
+		}
+	} else {
+		paths, err := inspectPairPaths(&p.validator, out, true)
+		if err != nil {
+			return "", "", err
+		}
+		path = paths[0]
 	}
-	path = paths[0]
-	// inspectPairPaths has just checked both outputs with Lstat.
+	// Preflight and the check above have confirmed that the leaf path is regular.
 	file, err := os.Open(path)
 	if err != nil {
 		return path, "", fmt.Errorf("read project certificate: %w", err)

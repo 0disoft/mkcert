@@ -88,6 +88,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.exportOverlap, "overlap", false, "")
 	flags.StringVar(&command.verifyTLSAddress, "verify-tls", "", "")
 	flags.BoolVar(&command.verifyProject, "verify-project", false, "")
+	flags.StringVar(&command.verifyCABundle, "ca-bundle", "", "")
 	flags.DurationVar(&command.verifyTLSTimeout, "timeout", 5*time.Second, "")
 	flags.StringVar(&command.publicTrustFile, "trust-ca", "", "")
 	flags.StringVar(&command.publicUntrust, "untrust-ca", "", "")
@@ -109,6 +110,9 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 	if supplied["verify-project"] {
 		c.action = commandVerifyProject
 		return c.validateProjectVerification(supplied)
+	}
+	if supplied["ca-bundle"] {
+		return fmt.Errorf("-ca-bundle requires -verify-project")
 	}
 	projectDiagnosis := c.diagnoseMode && supplied["config"]
 	if supplied["verify-tls"] || (supplied["timeout"] && !supplied["rotate-ca"] && !projectDiagnosis) {
@@ -333,9 +337,14 @@ func (c *cliCommand) validateProjectVerification(supplied map[string]bool) error
 	}
 	for name := range supplied {
 		switch name {
-		case "verify-project", "config", "entry", "timeout", "json":
+		case "verify-project", "config", "entry", "timeout", "json", "ca-bundle", "sha256":
 		default:
 			return fmt.Errorf("-%s cannot be combined with -verify-project", name)
+		}
+	}
+	if supplied["ca-bundle"] || supplied["sha256"] {
+		if c.verifyCABundle == "" || c.expectedSHA256 == "" {
+			return fmt.Errorf("-verify-project requires -ca-bundle FILE and -sha256 FINGERPRINT together")
 		}
 	}
 	return nil

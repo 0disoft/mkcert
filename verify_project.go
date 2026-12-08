@@ -86,21 +86,42 @@ func writeProjectTLSReport(stdout io.Writer, report projectTLSReport) error {
 
 func (m *mkcert) verifyProjectTLS(report *projectTLSReport) error {
 	report.ReasonCode = "ca_unavailable"
-	roots, err := m.loadTLSRoots()
+	roots, sha, err := m.projectTLSRoots()
 	if err != nil {
 		return err
 	}
-	report.ExpectedCA = fingerprint(m.caCert.Raw)
+	report.ExpectedCA = sha
 	report.ReasonCode = "invalid_project"
-	plan, err := m.prepareProjectTLSVerification()
+	plan, err := m.prepareProjectTLSVerification(m.verifyCABundle != "")
 	if err != nil {
 		return err
 	}
 	return m.verifyProjectTLSPlan(plan, roots, report)
 }
 
-func (m *mkcert) prepareProjectTLSVerification() (projectPlan, error) {
-	plan, err := m.preflightProject()
+func (m *mkcert) projectTLSRoots() (*x509.CertPool, string, error) {
+	if m.verifyCABundle == "" {
+		roots, err := m.loadTLSRoots()
+		if err != nil {
+			return nil, "", err
+		}
+		return roots, fingerprint(m.caCert.Raw), nil
+	}
+	sha, err := parseFingerprint(m.expectedSHA256)
+	if err != nil {
+		return nil, "", err
+	}
+	ca, err := readPinnedCA(m.verifyCABundle, sha)
+	if err != nil {
+		return nil, "", err
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	return roots, sha, nil
+}
+
+func (m *mkcert) prepareProjectTLSVerification(publicOnly bool) (projectPlan, error) {
+	plan, err := m.preflightProject(publicOnly)
 	if err != nil {
 		return projectPlan{}, fmt.Errorf("validate project configuration: %w", err)
 	}

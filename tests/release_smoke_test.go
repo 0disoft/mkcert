@@ -280,6 +280,23 @@ func TestReleaseArtifact(t *testing.T) {
 		t.Fatal("could not decode exported CA")
 	}
 	publicSHA := fmt.Sprintf("%x", sha256.Sum256(publicBlock.Bytes))
+	publicBundle := filepath.Join(workdir, "verification-roots.pem")
+	if err := os.WriteFile(publicBundle, publicPEM, 0644); err != nil {
+		t.Fatal(err)
+	}
+	unusedCAROOT := filepath.Join(workdir, "verification-unused-ca")
+	var portable struct {
+		Status     string
+		ExpectedCA string `json:"expected_ca_fingerprint_sha256"`
+	}
+	decode(run(unusedCAROOT, "unused-by-verification", "-verify-project", "-config", verifyConfig,
+		"-entry", "web", "-ca-bundle", publicBundle, "-sha256", publicSHA, "-json"), &portable)
+	if portable.Status != "verified" || portable.ExpectedCA != publicSHA {
+		t.Fatalf("unexpected portable verification result: %+v", portable)
+	}
+	if _, err := os.Stat(unusedCAROOT); !os.IsNotExist(err) {
+		t.Fatalf("portable verification changed CAROOT: %v", err)
+	}
 	var bundle struct {
 		SchemaVersion int    `json:"schema_version"`
 		Phase         string `json:"rotation_phase"`

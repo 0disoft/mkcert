@@ -62,9 +62,10 @@ type projectPair struct {
 }
 
 type projectPlan struct {
-	version   int
-	pairs     []projectPair
-	validator outputPathValidator
+	version    int
+	pairs      []projectPair
+	validator  outputPathValidator
+	publicOnly bool
 }
 
 type projectResult struct {
@@ -178,7 +179,7 @@ func projectOutputPath(dir, path string) (string, error) {
 	return filepath.Join(dir, path), nil
 }
 
-func (m *mkcert) preflightProject() (projectPlan, error) {
+func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, error) {
 	path, err := resolvedPath(m.configFile)
 	if err != nil {
 		return projectPlan{}, err
@@ -195,9 +196,12 @@ func (m *mkcert) preflightProject() (projectPlan, error) {
 		return projectPlan{}, err
 	}
 	dir := filepath.Dir(path)
-	validator, err := m.newOutputPathValidator()
-	if err != nil {
-		return projectPlan{}, err
+	var validator outputPathValidator
+	if !publicOnly {
+		validator, err = m.newOutputPathValidator()
+		if err != nil {
+			return projectPlan{}, err
+		}
 	}
 	validator.parents = make(map[string]string)
 	paths := projectPathIndex{byPath: make(map[string]projectPath, 2*len(config.Entries)+1)}
@@ -221,11 +225,12 @@ func (m *mkcert) preflightProject() (projectPlan, error) {
 			return projectPlan{}, fmt.Errorf("duplicate entry id %q", entry.ID)
 		}
 		ids[entry.ID] = true
-		pair, err := prepareProjectPair(entry, dir, &validator, &paths)
+		included := len(selected) == 0 || selected[entry.ID]
+		pair, err := prepareProjectPair(entry, dir, &validator, &paths, publicOnly, included)
 		if err != nil {
 			return projectPlan{}, fmt.Errorf("entry %q: %w", entry.ID, err)
 		}
-		if len(selected) == 0 || selected[entry.ID] {
+		if included {
 			pairs = append(pairs, pair)
 		}
 	}
@@ -237,10 +242,10 @@ func (m *mkcert) preflightProject() (projectPlan, error) {
 	// Keep the resolved CA scope, but refresh directory observations before
 	// consuming any output. Apply also revalidates under its output locks.
 	clear(validator.parents)
-	return projectPlan{version: config.SchemaVersion, pairs: pairs, validator: validator}, nil
+	return projectPlan{version: config.SchemaVersion, pairs: pairs, validator: validator, publicOnly: publicOnly}, nil
 }
 
-func prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex) (projectPair, error) {
+func prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex, publicOnly, included bool) (projectPair, error) {
 	if len(entry.Names) == 0 {
 		return projectPair{}, fmt.Errorf("names must include at least one certificate name")
 	}
@@ -265,7 +270,17 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 	}
 	out := certificateOutput{format: formatPEMPair, file: certFile, keyFile: keyFile}
 	owner := fmt.Sprintf("entry %q", entry.ID)
-	for _, outputPath := range []*string{&out.file, &out.keyFile} {
+	outputs := []*string{&out.file, &out.keyFile}
+	inspected := len(outputs)
+	if publicOnly {
+		// Validate all configured paths lexically. Only the selected public
+		// leaves are required on disk in a separate verification environment.
+		inspected = 0
+		if included {
+			inspected = 1
+		}
+	}
+	for _, outputPath := range outputs[:inspected] {
 		path, info, err := validator.inspect(*outputPath)
 		if err != nil {
 			return projectPair{}, err
@@ -279,12 +294,17 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 		}
 		*outputPath = path
 	}
+	for _, outputPath := range outputs[inspected:] {
+		if err := paths.add(*outputPath, owner, nil); err != nil {
+			return projectPair{}, err
+		}
+	}
 	spec := issuanceSpec{template: *tpl, days: entry.Days, ecdsa: entry.ECDSA}
 	return projectPair{id: entry.ID, spec: spec, output: out, endpoints: endpoints}, nil
 }
 
 func (m *mkcert) runProject(action commandAction, selection trustSelection, stdout io.Writer) error {
-	plan, err := m.preflightProject()
+	plan, err := m.preflightProject(false)
 	if err != nil {
 		return fmt.Errorf("validate project configuration: %w", err)
 	}

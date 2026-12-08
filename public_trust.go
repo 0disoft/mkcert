@@ -72,20 +72,25 @@ func checkPublicRoot(ca *x509.Certificate, current bool) error {
 	return nil
 }
 
-func readPublicRoot(path, expected string) (*x509.Certificate, error) {
+const maxPublicPEM = 1 << 20
+
+func readPublicPEM(path string) ([]byte, error) {
 	f, err := openRegular(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	const maxPEM = 1 << 20
-	data, err := io.ReadAll(io.LimitReader(f, maxPEM+1))
+	return io.ReadAll(io.LimitReader(f, maxPublicPEM+1))
+}
+
+func readPublicRoot(path, expected string) (*x509.Certificate, error) {
+	data, err := readPublicPEM(path)
 	if err != nil {
 		return nil, err
 	}
 	data = bytes.TrimSpace(data)
 	block, rest := pem.Decode(data)
-	if len(data) > maxPEM || !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) ||
+	if len(data) > maxPublicPEM || !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) ||
 		block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 ||
 		bytes.Count(data, []byte("-----BEGIN ")) != 1 {
 		return nil, fmt.Errorf("%q must contain exactly one public PEM certificate", path)

@@ -16,6 +16,7 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Trust a public CA on another machine and track its registration | [`-trust-ca` and `-untrust-ca`](#trusting-a-public-ca-on-another-computer) |
 | Replace a local CA with a period of overlapping trust | [`-rotate-ca`](#rotating-a-local-ca) and [`-export-ca -overlap`](#exporting-public-ca-bundles) |
 | Check the certificates running HTTPS services actually present | [`-verify-tls`](#verifying-a-running-https-service) and [`-verify-project`](#verifying-project-endpoints) |
+| Check project TLS in Docker, WSL, or CI using public certificates | [`-verify-project -ca-bundle -sha256`](#verifying-in-a-separate-environment) |
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
 
@@ -47,6 +48,22 @@ mkcert automatically creates and installs a local CA in the system root store, a
 ## Installation
 
 > **Warning**: the `rootCA-key.pem` file that mkcert automatically generates gives complete power to intercept secure requests from your machine. Do not share it.
+
+### Install on macOS with Homebrew
+
+The fork's `mkcert-0disoft` formula installs a SHA-256-pinned release binary
+for Apple Silicon or Intel. It can be installed alongside Homebrew's upstream
+`mkcert` package.
+
+```sh
+brew tap 0disoft/mkcert https://github.com/0disoft/mkcert.git
+brew install 0disoft/mkcert/mkcert-0disoft
+mkcert-0disoft -version
+```
+
+Use `mkcert-0disoft` in place of `mkcert` for this package. `brew update` and
+`brew upgrade 0disoft/mkcert/mkcert-0disoft` pick up published formula updates.
+Your existing `CAROOT` also works with the Homebrew binary.
 
 ### Install on Windows with Scoop
 
@@ -286,7 +303,9 @@ when a script needs to reject pending issuance or a TLS failure.
 	    Verify the TLS certificate a running service presents.
 
 	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
+	                [-ca-bundle FILE -sha256 FINGERPRINT]
 	    Verify the TLS endpoints declared in a version 2 project.
+	    A public CA bundle and pinned fingerprint let the verifier run independently of CAROOT.
 ```
 
 CSR issuance accepts DNS, IP, email, and URI subject alternative names and
@@ -630,6 +649,30 @@ when all endpoints verify, `1` on command validation, configuration, or
 verification failure, and `2` for invalid flag syntax. When one endpoint
 fails, other endpoint results are still reported.
 
+#### Verifying in a separate environment
+
+On the issuing machine, export a public CA bundle and record the active
+root's `fingerprint_sha256` from the JSON report.
+
+```sh
+mkcert -export-ca -overlap -cert-file dev-roots.pem -json
+```
+
+In Docker, WSL, or CI, provide the bundle, the project JSON, and the selected
+entries' public PEM leaf files at their configured paths. Pass the expected fingerprint
+through a trusted channel independent of the bundle.
+
+```sh
+mkcert -verify-project -config mkcert.json -json \
+  -ca-bundle dev-roots.pem -sha256 "$MKCERT_ACTIVE_CA_SHA256"
+```
+
+The verifier trusts exactly the root whose DER certificate matches the
+fingerprint, even when a different root appears first in a two-root bundle.
+It still checks each TLS hostname and compares the server leaf with the
+project's public PEM. The private key paths can be absent in this environment,
+and `CAROOT` and the local trust stores are unused.
+
 ### Exporting public CA bundles
 
 `mkcert -export-ca` writes the active public CA as PEM. During CA
@@ -733,3 +776,16 @@ Publishing a stable release starts the [Update Scoop bucket workflow](.github/wo
 It checks `SHA256SUMS` against the published asset digests and verifies the
 Windows package before updating the bucket. The workflow can also be run
 manually to refresh the manifest from the latest public stable release.
+
+For stable versions, **Prepare release** also installs the published
+Homebrew formula, upgrades it to the candidate build, and verifies the
+installed architecture, version, and existing `CAROOT` on both macOS
+runner architectures. After publication, refresh the formula with the new
+release assets and commit the resulting file to this repository.
+
+```sh
+gh release download "$TAG" --repo 0disoft/mkcert --dir "$ASSETS" \
+  --pattern 'mkcert-*-darwin-*' --pattern SHA256SUMS
+python3 scripts/render-homebrew-formula.py "$TAG" "$ASSETS" > "$ASSETS/mkcert-0disoft.rb"
+cp "$ASSETS/mkcert-0disoft.rb" Formula/
+```
