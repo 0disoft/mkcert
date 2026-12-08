@@ -356,6 +356,25 @@ compared case-insensitively. Set `client` to include client
 authentication. Set `ecdsa` to use a P-256 leaf key. Omit `days` or set it
 to zero for the default lifetime.
 
+For editor completion and validation, copy the [v1 JSON Schema](schema/mkcert-project-v1.schema.json)
+to the root of your workspace. In VS Code, associate it with `mkcert.json`
+in `.vscode/settings.json`.
+
+```json
+{
+  "json.schemas": [
+    {
+      "fileMatch": ["/mkcert.json"],
+      "url": "./mkcert-project-v1.schema.json"
+    }
+  ]
+}
+```
+
+The association lives in editor settings so `mkcert.json` contains only
+mkcert configuration fields. With `-plan`, mkcert also checks names, unique
+entry IDs, directory containment, and path aliases on your filesystem.
+
 mkcert validates the entire configuration and its output paths before
 writing any pair. One invocation uses the CA selected by `CAROOT` for
 all entries. Apply reuses valid pairs, creates or renews other pairs
