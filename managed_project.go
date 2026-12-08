@@ -80,7 +80,10 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 	}
 	var compose string
 	if config.Compose != "" {
-		dir := filepath.Dir(path)
+		dir, err := resolvedPath(filepath.Dir(path))
+		if err != nil {
+			return managedProjectInput{}, err
+		}
 		candidate, err := projectOutputPath(dir, config.Compose)
 		if err != nil {
 			return managedProjectInput{}, err

@@ -22,7 +22,7 @@ func TestReadyRetirementRequiresCurrentDeploymentAndNodeVerification(t *testing.
 	old := readCertificate(t, filepath.Join(oldDir, rootName))
 	next, nextFile := newTestPublicCA(t)
 	state := rotationTestState(t, oldDir, fingerprint(old.Raw), filepath.Dir(nextFile), fingerprint(next.Raw))
-	state.Version, state.Phase, state.BaseDir = 2, "active", oldDir
+	state.Version, state.Phase, state.BaseDir = 2, "active", state.OldDir
 	state.Generation, state.Revision = 1, 1
 	if err := state.save(); err != nil {
 		t.Fatal(err)
