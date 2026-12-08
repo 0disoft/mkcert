@@ -14,7 +14,7 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Share a certificate configuration across a project | [`-config`, `-check`, and `-entry`](#managing-a-projects-certificates) |
 | Trust a public CA on another machine and track its registration | [`-trust-ca` and `-untrust-ca`](#trusting-a-public-ca-on-another-computer) |
 | Replace a local CA with a period of overlapping trust | [`-rotate-ca`](#rotating-a-local-ca) and [`-export-ca -overlap`](#exporting-public-ca-bundles) |
-| Check the certificate a running HTTPS service actually presents | [`-verify-tls`](#verifying-a-running-https-service) |
+| Check the certificates running HTTPS services actually present | [`-verify-tls`](#verifying-a-running-https-service) and [`-verify-project`](#verifying-project-endpoints) |
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
 
@@ -254,6 +254,9 @@ explicit policies in a single per-certificate update.
 
 	-verify-tls HOST:PORT [-timeout DURATION] [-config FILE -entry ID] [-json]
 	    Verify the TLS certificate a running service presents.
+
+	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
+	    Verify the TLS endpoints declared in a version 2 project.
 ```
 
 CSR issuance accepts DNS, IP, email, and URI subject alternative names and
@@ -515,6 +518,64 @@ server's leaf fingerprint with the entry's current certificate file. A
 mismatch or failed handshake exits with status 1. JSON reports the reason
 and any observed server certificate fingerprint and validity dates. The
 network timeout covers name resolution, connection and TLS handshake.
+
+### Verifying project endpoints
+
+Use configuration version 2 to attach running HTTPS endpoints to a project
+entry. Version 1 configurations continue to work with apply, plan, check,
+and single-endpoint verification. To migrate a file, change `schema_version`
+to `2` and add `endpoints` to the entries you want to verify. For editor
+completion, point the workspace's `json.schemas` mapping at the standalone
+[v2 JSON Schema](schema/mkcert-project-v2.schema.json).
+
+```json
+{
+  "schema_version": 2,
+  "entries": [
+    {
+      "id": "web",
+      "names": ["localhost", "web.dev.test"],
+      "ecdsa": true,
+      "cert_file": "web.pem",
+      "key_file": "web-key.pem",
+      "endpoints": [
+        { "address": "localhost:8443" },
+        { "address": "127.0.0.1:9443", "server_name": "web.dev.test" }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+mkcert -verify-project -config mkcert.json -timeout 5s -json
+mkcert -verify-project -config mkcert.json -entry web
+```
+
+Each `address` is a `host:port` to connect to. Bracket IPv6 addresses.
+`server_name` defaults to the address host. Set it when a port forward or
+proxy uses a different address from the certificate's DNS name. A DNS name
+is sent as SNI, and the name or IP is checked against the certificate.
+Every handshake also checks the active CA chain, validity period, and exact
+leaf fingerprint from the entry's PEM certificate file.
+
+mkcert reads the project configuration and active public CA once. It checks
+only declared endpoints, with up to four concurrent TLS connections and one
+shared network deadline that includes time spent waiting for a connection
+slot. The default is `5s`. Repeat `-entry` to restrict the check to specific
+IDs. Entries without endpoints are skipped unless explicitly selected, in
+which case mkcert reports an error. The selection must include at least one
+endpoint.
+The command reads public certificates without accessing the signing key or
+writing certificates, installing trust, or sending HTTP requests.
+
+`-json` returns a report with `schema_version` 1 and a `results` array in
+entry order, then in endpoint order within each entry. Each result identifies
+its `project_id`, `endpoint`, and `server_name`, and includes a status, a
+reason code, and available certificate fingerprints. The exit status is `0`
+when all endpoints verify, `1` on command validation, configuration, or
+verification failure, and `2` for invalid flag syntax. When one endpoint
+fails, other endpoint results are still reported.
 
 ### Exporting public CA bundles
 

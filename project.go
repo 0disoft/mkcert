@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,22 +20,46 @@ type projectConfig struct {
 }
 
 type projectEntry struct {
-	ID       string   `json:"id"`
-	Names    []string `json:"names"`
-	Days     int      `json:"days,omitempty"`
-	Client   bool     `json:"client,omitempty"`
-	ECDSA    bool     `json:"ecdsa,omitempty"`
-	CertFile string   `json:"cert_file"`
-	KeyFile  string   `json:"key_file"`
+	ID        string              `json:"id"`
+	Names     []string            `json:"names"`
+	Days      int                 `json:"days,omitempty"`
+	Client    bool                `json:"client,omitempty"`
+	ECDSA     bool                `json:"ecdsa,omitempty"`
+	CertFile  string              `json:"cert_file"`
+	KeyFile   string              `json:"key_file"`
+	Endpoints projectEndpointList `json:"endpoints,omitempty"`
+}
+
+type projectEndpoint struct {
+	Address    string  `json:"address"`
+	ServerName *string `json:"server_name,omitempty"`
+}
+
+type projectEndpointList []projectEndpoint
+
+func (list *projectEndpointList) UnmarshalJSON(data []byte) error {
+	var endpoints []projectEndpoint
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&endpoints); err != nil {
+		return fmt.Errorf("invalid endpoints: %w", err)
+	}
+	if len(endpoints) == 0 {
+		return fmt.Errorf("endpoints must include at least one TLS address")
+	}
+	*list = endpoints
+	return nil
 }
 
 type projectPair struct {
-	id     string
-	spec   issuanceSpec
-	output certificateOutput
+	id        string
+	spec      issuanceSpec
+	output    certificateOutput
+	endpoints []projectTLSEndpoint
 }
 
 type projectPlan struct {
+	version   int
 	pairs     []projectPair
 	validator outputPathValidator
 }
@@ -60,11 +85,18 @@ func readProject(path string) (projectConfig, error) {
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
 		return config, fmt.Errorf("expected one JSON object")
 	}
-	if config.SchemaVersion != 1 {
-		return config, fmt.Errorf("unsupported schema_version %d, expected 1", config.SchemaVersion)
+	if config.SchemaVersion != 1 && config.SchemaVersion != 2 {
+		return config, fmt.Errorf("unsupported schema_version %d, expected 1 or 2", config.SchemaVersion)
 	}
 	if len(config.Entries) == 0 {
 		return config, fmt.Errorf("entries must include at least one certificate")
+	}
+	if config.SchemaVersion == 1 {
+		for _, entry := range config.Entries {
+			if len(entry.Endpoints) != 0 {
+				return config, fmt.Errorf("entry %q: endpoints require project schema_version 2", entry.ID)
+			}
+		}
 	}
 	return config, nil
 }
@@ -182,7 +214,7 @@ func (m *mkcert) preflightProject() (projectPlan, error) {
 	// Keep the resolved CA scope, but refresh directory observations before
 	// consuming any output. Apply also revalidates under its output locks.
 	clear(validator.parents)
-	return projectPlan{pairs: pairs, validator: validator}, nil
+	return projectPlan{version: config.SchemaVersion, pairs: pairs, validator: validator}, nil
 }
 
 func prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex) (projectPair, error) {
@@ -204,6 +236,10 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 	if err != nil {
 		return projectPair{}, err
 	}
+	endpoints, err := prepareProjectTLSEndpoints(entry.Endpoints)
+	if err != nil {
+		return projectPair{}, err
+	}
 	out := certificateOutput{format: formatPEMPair, file: certFile, keyFile: keyFile}
 	owner := fmt.Sprintf("entry %q", entry.ID)
 	for _, outputPath := range []*string{&out.file, &out.keyFile} {
@@ -221,7 +257,7 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 		*outputPath = path
 	}
 	spec := issuanceSpec{template: *tpl, days: entry.Days, ecdsa: entry.ECDSA}
-	return projectPair{id: entry.ID, spec: spec, output: out}, nil
+	return projectPair{id: entry.ID, spec: spec, output: out, endpoints: endpoints}, nil
 }
 
 func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {

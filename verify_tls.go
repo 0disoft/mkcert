@@ -35,9 +35,9 @@ func parseTLSEndpoint(value string) (tlsEndpoint, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return tlsEndpoint{net.JoinHostPort(host, port), addr.WithZone("").String()}, nil
 	}
-	name, err := idna.ToASCII(strings.TrimSuffix(host, "."))
-	if err != nil || !hostnameRegexp.MatchString(name) || strings.Contains(name, "*") || strings.Contains(name, "..") {
-		return tlsEndpoint{}, fmt.Errorf("invalid TLS hostname %q", host)
+	name, err := tlsDNSName(host)
+	if err != nil {
+		return tlsEndpoint{}, err
 	}
 	// Preserve an explicit DNS root label for resolution. X.509 checks and
 	// SNI use the hostname without it.
@@ -48,8 +48,20 @@ func parseTLSEndpoint(value string) (tlsEndpoint, error) {
 	return tlsEndpoint{net.JoinHostPort(dialHost, port), name}, nil
 }
 
+func tlsDNSName(host string) (string, error) {
+	name, err := idna.ToASCII(strings.TrimSuffix(host, "."))
+	if err != nil || !hostnameRegexp.MatchString(name) || strings.Contains(name, "*") || strings.Contains(name, "..") {
+		return "", fmt.Errorf("invalid TLS hostname %q", host)
+	}
+	return name, nil
+}
+
 type tlsVerificationReport struct {
-	SchemaVersion int        `json:"schema_version"`
+	SchemaVersion int `json:"schema_version"`
+	tlsVerificationResult
+}
+
+type tlsVerificationResult struct {
 	Endpoint      string     `json:"endpoint"`
 	ServerName    string     `json:"server_name,omitempty"`
 	Status        string     `json:"status"`
@@ -64,14 +76,17 @@ type tlsVerificationReport struct {
 	Detail        string     `json:"detail,omitempty"`
 }
 
-func (r *tlsVerificationReport) setPeer(cert *x509.Certificate) {
+func (r *tlsVerificationResult) setPeer(cert *x509.Certificate) {
 	r.ServerSHA256 = fingerprint(cert.Raw)
 	r.NotBefore, r.NotAfter = &cert.NotBefore, &cert.NotAfter
 }
 
 func (m *mkcert) runTLSVerification(stdout io.Writer) error {
-	report := tlsVerificationReport{SchemaVersion: 1, Endpoint: m.verifyTLSAddress, Status: "failed"}
-	err := m.verifyTLSServer(&report)
+	report := tlsVerificationReport{
+		SchemaVersion:         1,
+		tlsVerificationResult: tlsVerificationResult{Endpoint: m.verifyTLSAddress, Status: "failed"},
+	}
+	err := m.verifyTLSServer(&report.tlsVerificationResult)
 	if err != nil {
 		report.Detail = err.Error()
 	}
@@ -86,7 +101,7 @@ func (m *mkcert) runTLSVerification(stdout io.Writer) error {
 	return errors.Join(err, writeErr)
 }
 
-func (m *mkcert) verifyTLSServer(report *tlsVerificationReport) error {
+func (m *mkcert) verifyTLSServer(report *tlsVerificationResult) error {
 	report.ReasonCode = "invalid_endpoint"
 	endpoint, err := parseTLSEndpoint(m.verifyTLSAddress)
 	if err != nil {
@@ -94,30 +109,51 @@ func (m *mkcert) verifyTLSServer(report *tlsVerificationReport) error {
 	}
 	report.ServerName = endpoint.name
 	report.ReasonCode = "ca_unavailable"
-	m.CAROOT, m.rotationDirs, err = activeCAROOT()
+	roots, err := m.loadTLSRoots()
 	if err != nil {
 		return err
-	}
-	found, err := m.loadPublicCA(false)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("no local CA certificate found in CAROOT")
 	}
 	report.ExpectedCA = fingerprint(m.caCert.Raw)
 	if m.configFile != "" {
 		report.ReasonCode = "project_certificate_unavailable"
 		report.ProjectID = m.projectEntries[0]
-		if err := m.loadProjectLeaf(report); err != nil {
+		plan, err := m.preflightProject()
+		if err != nil {
+			return fmt.Errorf("validate project configuration: %w", err)
+		}
+		report.ProjectCert, report.ProjectSHA256, err = plan.loadLeaf(plan.pairs[0].output)
+		if err != nil {
 			return err
 		}
 	}
-
-	roots := x509.NewCertPool()
-	roots.AddCert(m.caCert)
 	ctx, cancel := context.WithTimeout(context.Background(), m.verifyTLSTimeout)
 	defer cancel()
+	return verifyTLSEndpoint(ctx, endpoint, roots, report)
+}
+
+func (m *mkcert) loadTLSRoots() (*x509.CertPool, error) {
+	var err error
+	m.CAROOT, m.rotationDirs, err = activeCAROOT()
+	if err != nil {
+		return nil, err
+	}
+	found, err := m.loadPublicCA(false)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("no local CA certificate found in CAROOT")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(m.caCert)
+	return roots, nil
+}
+
+func verifyTLSEndpoint(ctx context.Context, endpoint tlsEndpoint, roots *x509.CertPool, report *tlsVerificationResult) error {
+	if err := ctx.Err(); err != nil {
+		report.ReasonCode = tlsErrorReason(err, "connection_failed")
+		return err
+	}
 	dialer := net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", endpoint.address)
 	if err != nil {
@@ -165,38 +201,32 @@ func tlsErrorReason(err error, fallback string) string {
 	}
 }
 
-func (m *mkcert) loadProjectLeaf(report *tlsVerificationReport) error {
-	plan, err := m.preflightProject()
+func (p *projectPlan) loadLeaf(out certificateOutput) (path, sha256 string, err error) {
+	paths, err := inspectPairPaths(&p.validator, out, true)
 	if err != nil {
-		return fmt.Errorf("validate project configuration: %w", err)
+		return "", "", err
 	}
-	pair := plan.pairs[0]
-	paths, err := inspectPairPaths(&plan.validator, pair.output, true)
-	if err != nil {
-		return err
-	}
-	report.ProjectCert = paths[0]
+	path = paths[0]
 	// inspectPairPaths has just checked both outputs with Lstat.
-	file, err := os.Open(report.ProjectCert)
+	file, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("read project certificate: %w", err)
+		return path, "", fmt.Errorf("read project certificate: %w", err)
 	}
 	defer file.Close()
 	const maxPEM = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(file, maxPEM+1))
 	if err != nil {
-		return fmt.Errorf("read project certificate: %w", err)
+		return path, "", fmt.Errorf("read project certificate: %w", err)
 	}
 	data = bytes.TrimSpace(data)
 	block, _ := pem.Decode(data)
 	if len(data) > maxPEM || !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) ||
 		block == nil || block.Type != "CERTIFICATE" {
-		return fmt.Errorf("expected a leaf certificate in %q", report.ProjectCert)
+		return path, "", fmt.Errorf("expected a leaf certificate in %q", path)
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return fmt.Errorf("parse project certificate: %w", err)
+		return path, "", fmt.Errorf("parse project certificate: %w", err)
 	}
-	report.ProjectSHA256 = fingerprint(cert.Raw)
-	return nil
+	return path, fingerprint(cert.Raw), nil
 }

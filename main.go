@@ -94,6 +94,11 @@ const advancedUsage = `Advanced options:
 	    Verify the server against the active CA and optionally compare its leaf
 	    certificate with a project output. The default network timeout is 5s.
 
+	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
+	    Verify the TLS endpoints declared in a version 2 project against the
+	    active CA and their issued leaf certificates. The shared timeout is 5s
+	    by default.
+
 	[-plan] -trust-ca FILE -sha256 FINGERPRINT [-json]
 	    Verify and register a public CA, recording the entries added.
 
@@ -169,6 +174,7 @@ type mkcert struct {
 	projectEntries                                 []string
 	exportOverlap                                  bool
 	verifyTLSAddress                               string
+	verifyProject                                  bool
 	verifyTLSTimeout                               time.Duration
 	days                                           int
 	pkcs12, ecdsa, client                          bool
@@ -248,6 +254,9 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 		return nil
 	}
 	signing := m.isSigning(args)
+	if m.verifyProject {
+		return m.runProjectTLSVerification(stdout)
+	}
 	if m.verifyTLSAddress != "" {
 		return m.runTLSVerification(stdout)
 	}

@@ -47,6 +47,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.exportMode, "export-ca", false, "")
 	flags.BoolVar(&command.exportOverlap, "overlap", false, "")
 	flags.StringVar(&command.verifyTLSAddress, "verify-tls", "", "")
+	flags.BoolVar(&command.verifyProject, "verify-project", false, "")
 	flags.DurationVar(&command.verifyTLSTimeout, "timeout", 5*time.Second, "")
 	flags.StringVar(&command.publicTrustFile, "trust-ca", "", "")
 	flags.StringVar(&command.publicUntrust, "untrust-ca", "", "")
@@ -65,6 +66,9 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
+	if supplied["verify-project"] {
+		return c.validateProjectVerification(supplied)
+	}
 	if supplied["verify-tls"] || supplied["timeout"] {
 		return c.validateTLSVerification(supplied)
 	}
@@ -186,6 +190,31 @@ func (c *cliCommand) validateTLSVerification(supplied map[string]bool) error {
 	if supplied["config"] || supplied["entry"] {
 		if c.configFile == "" || len(c.projectEntries) != 1 || c.projectEntries[0] == "" {
 			return fmt.Errorf("-verify-tls requires -config FILE and one -entry ID to compare the project certificate")
+		}
+	}
+	return nil
+}
+
+func (c *cliCommand) validateProjectVerification(supplied map[string]bool) error {
+	if !c.verifyProject || c.configFile == "" {
+		return fmt.Errorf("-verify-project requires -config FILE")
+	}
+	if c.verifyTLSTimeout <= 0 {
+		return fmt.Errorf("-timeout must be positive")
+	}
+	if len(c.args) != 0 {
+		return fmt.Errorf("-verify-project does not take positional arguments")
+	}
+	for _, id := range c.projectEntries {
+		if id == "" {
+			return fmt.Errorf("-entry requires an entry ID")
+		}
+	}
+	for name := range supplied {
+		switch name {
+		case "verify-project", "config", "entry", "timeout", "json":
+		default:
+			return fmt.Errorf("-%s cannot be combined with -verify-project", name)
 		}
 	}
 	return nil

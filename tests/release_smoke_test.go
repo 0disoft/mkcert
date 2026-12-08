@@ -215,6 +215,42 @@ func TestReleaseArtifact(t *testing.T) {
 			t.Fatalf("unexpected TLS verification result: %+v", result)
 		}
 	}
+	runExit(2, caroot, "none", "-verify-project", "-timeout", "not-a-duration")
+	runExit(1, caroot, "none", "-verify-project", "-json")
+	runExit(1, caroot, "none", "-verify-project", "-config", config, "-json")
+	verifyConfig := filepath.Join(workdir, "verify-project.json")
+	address := server.Listener.Addr().String()
+	verifyData := fmt.Sprintf(`{"schema_version":2,"entries":[
+		{"id":"web","names":["localhost"],"ecdsa":true,"cert_file":"localhost.pem","key_file":"localhost-key.pem",
+		 "endpoints":[{"address":%q,"server_name":"localhost"}]},
+		{"id":"api","names":["api.test"],"ecdsa":true,"cert_file":"api.pem","key_file":"api-key.pem",
+		 "endpoints":[{"address":%q,"server_name":"localhost"}]}
+	]}`, address, address)
+	if err := os.WriteFile(verifyConfig, []byte(verifyData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		flags       []string
+		reason      string
+		exit, count int
+	}{{nil, "verification_failed", 1, 2}, {[]string{"-entry", "web"}, "ready", 0, 1}} {
+		var batch struct {
+			SchemaVersion int    `json:"schema_version"`
+			ReasonCode    string `json:"reason_code"`
+			Results       []struct {
+				ProjectID  string `json:"project_id"`
+				ReasonCode string `json:"reason_code"`
+				ServerName string `json:"server_name"`
+			}
+		}
+		raw := runExit(tc.exit, caroot, "none", append([]string{"-verify-project", "-config", verifyConfig, "-json"}, tc.flags...)...)
+		decode(raw, &batch)
+		if batch.SchemaVersion != 1 || batch.ReasonCode != tc.reason || len(batch.Results) != tc.count ||
+			batch.Results[0].ProjectID != "web" || batch.Results[0].ReasonCode != "ready" || batch.Results[0].ServerName != "localhost" ||
+			(tc.count == 2 && (batch.Results[1].ProjectID != "api" || batch.Results[1].ReasonCode != "certificate_mismatch")) {
+			t.Fatalf("unexpected batch TLS report: %s", raw)
+		}
+	}
 	rootPath := filepath.Join(caroot, "rootCA.pem")
 	publicPEM := run(caroot, "none", "-export-ca")
 	if !bytes.Equal(publicPEM, readReleaseFile(t, rootPath)) {
