@@ -1,0 +1,111 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "mkcert project configuration (version 4)",
+  "description": "Certificate pairs managed by mkcert -config, with optional Docker Compose deployment mappings.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "entries"],
+  "properties": {
+    "schema_version": {
+      "description": "Project configuration version.",
+      "type": "integer",
+      "const": 4
+    },
+    "compose_file": {
+      "description": "Compose file relative to the project configuration. Required by -deploy-project.",
+      "type": "string",
+      "minLength": 1
+    },
+    "entries": {
+      "description": "Certificate pairs in the order mkcert reports them.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "names", "cert_file", "key_file"],
+        "properties": {
+          "id": {
+            "description": "Unique entry name without surrounding whitespace. Use it with -entry.",
+            "type": "string",
+            "minLength": 1
+          },
+          "names": {
+            "description": "Subject alternative names such as DNS names, wildcard DNS names, IP addresses, email addresses, or URLs.",
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "days": {
+            "description": "Requested lifetime in days, subject to the default lifetime and CA expiry. Omit, use zero, or use null for the default.",
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "maximum": 823,
+            "default": 0
+          },
+          "client": {
+            "description": "Include client authentication in the certificate's extended key usage.",
+            "type": ["boolean", "null"],
+            "default": false
+          },
+          "ecdsa": {
+            "description": "Use an ECDSA P-256 leaf key. The default is RSA.",
+            "type": ["boolean", "null"],
+            "default": false
+          },
+          "cert_file": {
+            "description": "PEM certificate path relative to the configuration file, in an existing directory inside the project.",
+            "type": "string",
+            "minLength": 1
+          },
+          "key_file": {
+            "description": "PEM private key path relative to the configuration file. Use a different path from the certificate and all other outputs.",
+            "type": "string",
+            "minLength": 1
+          },
+          "compose_service": {
+            "description": "Name of the Docker Compose service that loads this pair.",
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"
+          },
+          "endpoints": {
+            "description": "Running TLS endpoints to check against this entry's PEM certificate.",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["address"],
+              "dependencies": {
+                "client_entry": ["health_path"],
+                "health_path": ["client_entry"]
+              },
+              "properties": {
+                "address": {
+                  "description": "Connection address as host:port. Enclose IPv6 addresses in brackets.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "server_name": {
+                  "description": "Optional DNS name for SNI and certificate validation, or an IP address for certificate validation. Defaults to the connection host.",
+                  "type": ["string", "null"],
+                  "minLength": 1
+                },
+                "client_entry": {
+                  "description": "ID of an entry declared with client: true. The verifier uses it only with -mtls.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "health_path": {
+                  "description": "Origin-relative HTTPS health path. The client makes one GET on the verified TLS connection and expects a 2xx response.",
+                  "type": "string",
+                  "pattern": "^/(?!/)[^?#]*$"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -177,20 +177,29 @@ func (s *issuanceSession) ensurePair(spec issuanceSpec, out certificateOutput) (
 }
 
 func lockPEMPair(paths []string) (func(), error) {
+	return lockPEMOutputs(paths)
+}
+
+func lockPEMOutputs(paths []string) (func(), error) {
 	// Acquire output directories in a stable order, including two directories
 	// on different filesystems. Retain the lock files so every process opens
 	// the same file even when another process is waiting.
-	dirs := []string{filepath.Dir(paths[0]), filepath.Dir(paths[1])}
-	if samePath(dirs[0], dirs[1]) {
-		dirs = dirs[:1]
-	} else {
-		// Case-folding mounts can expose the same directory through different
-		// path spellings even on Linux. Lock it only once.
-		first, firstErr := os.Stat(dirs[0])
-		second, secondErr := os.Stat(dirs[1])
-		if firstErr == nil && secondErr == nil && os.SameFile(first, second) {
-			dirs = dirs[:1]
+	var dirs []string
+	var infos []os.FileInfo
+	for _, path := range paths {
+		dir := filepath.Dir(path)
+		if slices.ContainsFunc(dirs, func(other string) bool { return samePath(other, dir) }) {
+			continue
 		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, fmt.Errorf("inspect certificate output directory %q: %w", dir, err)
+		}
+		// A mount can expose the same directory under a different spelling.
+		if slices.ContainsFunc(infos, func(other os.FileInfo) bool { return os.SameFile(other, info) }) {
+			continue
+		}
+		dirs, infos = append(dirs, dir), append(infos, info)
 	}
 	slices.SortFunc(dirs, func(a, b string) int {
 		if order := cmp.Compare(strings.ToLower(a), strings.ToLower(b)); order != 0 {

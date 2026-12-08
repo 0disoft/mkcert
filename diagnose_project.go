@@ -65,7 +65,7 @@ func (m *mkcert) diagnoseProjectTLS(plan projectPlan, policy projectPathPolicy, 
 	report := &projectTLSReport{SchemaVersion: 1, Status: "skipped", Results: []tlsVerificationResult{}}
 	var err error
 	if plan.version < 2 {
-		err = fmt.Errorf("-live requires project schema_version 2 or 3")
+		err = fmt.Errorf("-live requires project schema_version 2 or later")
 	} else {
 		err = plan.validateTLSEndpoints(false)
 	}

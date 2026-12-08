@@ -32,6 +32,7 @@ const (
 	commandProjectApply
 	commandProjectPlan
 	commandProjectCheck
+	commandProjectDeploy
 	commandStatus
 	commandDiagnose
 	commandProjectDiagnose
@@ -80,6 +81,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.planMode, "plan", false, "")
 	flags.StringVar(&command.configFile, "config", "", "")
 	flags.BoolVar(&command.projectCheck, "check", false, "")
+	flags.StringVar(&command.deployMode, "deploy-project", "", "")
 	flags.Func("entry", "", func(id string) error {
 		command.projectEntries = append(command.projectEntries, id)
 		return nil
@@ -109,6 +111,23 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
+	if supplied["deploy-project"] {
+		c.action = commandProjectDeploy
+		if !slices.Contains([]string{"plan", "apply", "recover"}, c.deployMode) {
+			return fmt.Errorf("-deploy-project requires plan, apply, or recover")
+		}
+		if c.configFile == "" || len(c.args) != 0 || c.verifyTLSTimeout <= 0 {
+			return fmt.Errorf("-deploy-project requires -config FILE and a positive -timeout, with no positional arguments")
+		}
+		for name := range supplied {
+			switch name {
+			case "deploy-project", "config", "timeout", "json":
+			default:
+				return fmt.Errorf("-deploy-project does not accept -%s", name)
+			}
+		}
+		return nil
+	}
 	if supplied["verify-project"] {
 		c.action = commandVerifyProject
 		return c.validateProjectVerification(supplied)

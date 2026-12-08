@@ -20,17 +20,19 @@ var errProjectNeedsIssuance = errors.New("project certificates need issuance")
 type projectConfig struct {
 	SchemaVersion int            `json:"schema_version"`
 	Entries       []projectEntry `json:"entries"`
+	ComposeFile   *string        `json:"compose_file,omitempty"`
 }
 
 type projectEntry struct {
-	ID        string              `json:"id"`
-	Names     []string            `json:"names"`
-	Days      int                 `json:"days,omitempty"`
-	Client    bool                `json:"client,omitempty"`
-	ECDSA     bool                `json:"ecdsa,omitempty"`
-	CertFile  string              `json:"cert_file"`
-	KeyFile   string              `json:"key_file"`
-	Endpoints projectEndpointList `json:"endpoints,omitempty"`
+	ID             string              `json:"id"`
+	Names          []string            `json:"names"`
+	Days           int                 `json:"days,omitempty"`
+	Client         bool                `json:"client,omitempty"`
+	ECDSA          bool                `json:"ecdsa,omitempty"`
+	CertFile       string              `json:"cert_file"`
+	KeyFile        string              `json:"key_file"`
+	Endpoints      projectEndpointList `json:"endpoints,omitempty"`
+	ComposeService *string             `json:"compose_service,omitempty"`
 }
 
 type projectEndpoint struct {
@@ -57,17 +59,19 @@ func (list *projectEndpointList) UnmarshalJSON(data []byte) error {
 }
 
 type projectPair struct {
-	id        string
-	spec      issuanceSpec
-	output    certificateOutput
-	endpoints []projectTLSEndpoint
+	id             string
+	spec           issuanceSpec
+	output         certificateOutput
+	endpoints      []projectTLSEndpoint
+	composeService string
 }
 
 type projectPlan struct {
-	version int
-	pairs   []projectPair
-	dir     string
-	clients map[string]certificateOutput
+	version     int
+	pairs       []projectPair
+	dir         string
+	clients     map[string]certificateOutput
+	composeFile string
 }
 
 type projectPathPolicy struct {
@@ -101,8 +105,8 @@ func readProject(path string) (projectConfig, error) {
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
 		return config, fmt.Errorf("expected one JSON object")
 	}
-	if config.SchemaVersion < 1 || config.SchemaVersion > 3 {
-		return config, fmt.Errorf("unsupported schema_version %d, expected 1, 2, or 3", config.SchemaVersion)
+	if config.SchemaVersion < 1 || config.SchemaVersion > 4 {
+		return config, fmt.Errorf("unsupported schema_version %d, expected 1, 2, 3, or 4", config.SchemaVersion)
 	}
 	if len(config.Entries) == 0 {
 		return config, fmt.Errorf("entries must include at least one certificate")
@@ -120,6 +124,16 @@ func readProject(path string) (projectConfig, error) {
 				if endpoint.ClientEntry != nil || endpoint.HealthPath != nil {
 					return config, fmt.Errorf("entry %q: client_entry and health_path require project schema_version 3", entry.ID)
 				}
+			}
+		}
+	}
+	if config.SchemaVersion < 4 {
+		if config.ComposeFile != nil {
+			return config, fmt.Errorf("compose_file requires project schema_version 4")
+		}
+		for _, entry := range config.Entries {
+			if entry.ComposeService != nil {
+				return config, fmt.Errorf("entry %q: compose_service requires project schema_version 4", entry.ID)
 			}
 		}
 	}
@@ -234,6 +248,32 @@ func buildProjectPlan(config projectConfig, path string, info os.FileInfo, entri
 	if err := paths.add(path, "configuration", info); err != nil {
 		return projectPlan{}, err
 	}
+	var composeFile string
+	if config.ComposeFile != nil {
+		candidate, err := projectOutputPath(dir, *config.ComposeFile)
+		if err != nil {
+			return projectPlan{}, fmt.Errorf("compose_file: %w", err)
+		}
+		composeFile, err = resolvedPath(candidate)
+		if err != nil {
+			return projectPlan{}, fmt.Errorf("resolve compose_file: %w", err)
+		}
+		if rel, err := filepath.Rel(dir, composeFile); err != nil || !filepath.IsLocal(rel) {
+			return projectPlan{}, fmt.Errorf("compose_file must be inside the project directory")
+		}
+		// Public-only verification may have a project manifest and leaves
+		// without the original Compose file.
+		var composeInfo os.FileInfo
+		if !policy.publicOnly {
+			composeInfo, err = inspectOutput(composeFile)
+			if err != nil {
+				return projectPlan{}, err
+			}
+		}
+		if err := paths.add(composeFile, "Compose configuration", composeInfo); err != nil {
+			return projectPlan{}, err
+		}
+	}
 	selected := make(map[string]bool, len(entries))
 	for _, id := range entries {
 		if selected[id] {
@@ -244,7 +284,7 @@ func buildProjectPlan(config projectConfig, path string, info os.FileInfo, entri
 	ids := make(map[string]bool, len(config.Entries))
 	pairs := make([]projectPair, 0, len(config.Entries))
 	var clients map[string]certificateOutput
-	if config.SchemaVersion == 3 {
+	if config.SchemaVersion >= 3 {
 		clients = make(map[string]certificateOutput)
 	}
 	for i, entry := range config.Entries {
@@ -283,7 +323,7 @@ func buildProjectPlan(config projectConfig, path string, info os.FileInfo, entri
 			}
 		}
 	}
-	return projectPlan{version: config.SchemaVersion, pairs: pairs, dir: dir, clients: clients}, nil
+	return projectPlan{version: config.SchemaVersion, pairs: pairs, dir: dir, clients: clients, composeFile: composeFile}, nil
 }
 
 func inspectProjectFile(validator *outputPathValidator, dir, path string) (string, os.FileInfo, error) {
@@ -348,7 +388,14 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 		}
 	}
 	spec := issuanceSpec{template: *tpl, days: entry.Days, ecdsa: entry.ECDSA}
-	return projectPair{id: entry.ID, spec: spec, output: out, endpoints: endpoints}, nil
+	pair := projectPair{id: entry.ID, spec: spec, output: out, endpoints: endpoints}
+	if entry.ComposeService != nil {
+		if !composeServiceName.MatchString(*entry.ComposeService) {
+			return projectPair{}, fmt.Errorf("invalid compose_service %q", *entry.ComposeService)
+		}
+		pair.composeService = *entry.ComposeService
+	}
+	return pair, nil
 }
 
 func (m *mkcert) runProject(action commandAction, selection trustSelection, stdout io.Writer) error {

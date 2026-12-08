@@ -17,6 +17,7 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Replace a local CA with a period of overlapping trust | [`-rotate-ca`](#rotating-a-local-ca) and [`-export-ca -overlap`](#exporting-public-ca-bundles) |
 | Check the certificates running HTTPS services actually present | [`-verify-tls`](#verifying-a-running-https-service) and [`-verify-project`](#verifying-project-endpoints) |
 | Check project TLS in Docker, WSL, or CI using public certificates | [`-verify-project -ca-bundle -sha256`](#verifying-in-a-separate-environment) |
+| Replace certificates in running Docker Compose services and recover on failure | [`-deploy-project`](#replacing-certificates-in-docker-compose) |
 | Check mTLS health and wait for services to reload certificates | [`-verify-project -mtls` and `-wait`](#checking-mtls-and-service-readiness) |
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
@@ -714,6 +715,95 @@ fingerprint, even when a different root appears first in a two-root bundle.
 It still checks each TLS hostname and compares the server leaf with the
 project's public PEM. With `-mtls`, also provide the selected client certificate
 and key. `CAROOT`, the server keys, and the local trust stores are unused.
+
+### Replacing certificates in Docker Compose
+
+Use [project schema v4](schema/mkcert-project-v4.schema.json) to map certificate
+entries to services in a local Compose project. The Compose file path is
+relative to the project JSON. Each mapped service must bind-mount a directory
+that contains both PEM files and publish a loopback TLS port. An unmapped entry
+can still be managed by the ordinary project commands.
+
+For example, a project file named `project.json` can contain:
+
+```json
+{
+  "schema_version": 4,
+  "compose_file": "compose.yaml",
+  "entries": [
+    {
+      "id": "web",
+      "names": ["localhost"],
+      "cert_file": "certs/web.pem",
+      "key_file": "certs/web-key.pem",
+      "compose_service": "web",
+      "endpoints": [{"address": "127.0.0.1:8443", "server_name": "localhost"}]
+    }
+  ]
+}
+```
+
+In `compose.yaml`, mount the certificate directory so the container can see
+replaced files when it restarts:
+
+```yaml
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8443:443"
+    volumes:
+      - ./certs:/certs:ro
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+```
+
+Use this `nginx.conf`:
+
+```nginx
+events {}
+http {
+    server {
+        listen 443 ssl;
+        ssl_certificate /certs/web.pem;
+        ssl_certificate_key /certs/web-key.pem;
+        location / { return 200 "ready\n"; }
+    }
+}
+```
+
+Create the certificate directory, issue the initial pair, and start the
+service once. To try a replacement, add a SAN such as `web.test` while
+keeping `localhost`.
+
+```sh
+mkdir -p certs
+mkcert -config project.json
+docker compose -f compose.yaml up -d
+mkcert -deploy-project plan -config project.json
+mkcert -deploy-project apply -config project.json -timeout 15s
+```
+
+Apply checks the currently served certificates against the active local CA
+before publishing replacement pairs. It restarts only services affected by a
+replacement and verifies the new leaf fingerprints at their declared
+endpoints. An unchanged plan checks the endpoints without restarting them. This workflow covers
+already-running HTTPS services with working previous certificates. Use the
+ordinary issuance and verification commands for initial setup, mTLS endpoints,
+or CA changes.
+
+On failure, apply tries to restore and verify the previous certificates. If
+an interruption or Docker failure leaves recovery pending, use the same
+project and Compose configuration:
+
+```sh
+mkcert -deploy-project recover -config project.json -timeout 15s -json
+```
+
+The recovery journal and temporary copies of the previous leaf PEM pairs are
+kept under the base `CAROOT` while recovery is pending. Keep that directory
+private. Recovery checks the saved digests, preserves files changed outside
+the deployment, and only restarts the recorded Compose services. Successful
+deployment or recovery removes the journal and temporary copies.
 
 ### Exporting public CA bundles
 

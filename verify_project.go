@@ -153,9 +153,9 @@ func (m *mkcert) prepareProjectTLSVerification(publicOnly bool) (projectPlan, pr
 	}
 	if plan.version < 2 {
 		if m.verifyProject {
-			return projectPlan{}, projectPathPolicy{}, fmt.Errorf("-verify-project requires project schema_version 2 or 3")
+			return projectPlan{}, projectPathPolicy{}, fmt.Errorf("-verify-project requires project schema_version 2 or later")
 		}
-		return projectPlan{}, projectPathPolicy{}, fmt.Errorf("project TLS verification requires project schema_version 2 or 3")
+		return projectPlan{}, projectPathPolicy{}, fmt.Errorf("project TLS verification requires project schema_version 2 or later")
 	}
 	if err := plan.validateTLSEndpoints(len(m.projectEntries) != 0); err != nil {
 		return projectPlan{}, projectPathPolicy{}, err
@@ -178,6 +178,10 @@ func (plan *projectPlan) validateTLSEndpoints(requireEach bool) error {
 }
 
 func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, policy projectPathPolicy, roots *x509.CertPool, report *projectTLSReport) error {
+	return m.verifyProjectTLSPlanContext(context.Background(), plan, policy, roots, nil, report)
+}
+
+func (m *mkcert) verifyProjectTLSPlanContext(ctx context.Context, plan projectPlan, policy projectPathPolicy, roots *x509.CertPool, expectedLeaves map[string]string, report *projectTLSReport) error {
 	var pending []pendingProjectTLSCheck
 	validator := policy.validator()
 	type clientResult struct {
@@ -190,6 +194,9 @@ func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, policy projectPathPolicy
 			continue
 		}
 		certPath, sha, leafErr := loadProjectLeaf(&validator, pair.output, policy.publicOnly)
+		if expected, ok := expectedLeaves[pair.id]; leafErr == nil && ok && sha != expected {
+			leafErr = fmt.Errorf("entry %q no longer matches the certificate staged for deployment", pair.id)
+		}
 		for _, endpoint := range pair.endpoints {
 			result := tlsVerificationResult{
 				Endpoint: endpoint.label, ServerName: endpoint.name, Status: "failed",
@@ -219,7 +226,7 @@ func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, policy projectPathPolicy
 			report.Results = append(report.Results, result)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.verifyTLSTimeout)
+	ctx, cancel := context.WithTimeout(ctx, m.verifyTLSTimeout)
 	defer cancel()
 	verifyProjectTLSChecks(ctx, roots, pending, report.Results, m.verifyWait)
 	failures := 0

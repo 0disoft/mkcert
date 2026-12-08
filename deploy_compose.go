@@ -1,0 +1,156 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var composeServiceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+type composeCommand func(ctx context.Context, dir string, args ...string) ([]byte, error)
+
+func runDockerCompose(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "docker", append([]string{"compose"}, args...)...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) != 0 {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+	}
+	return out, err
+}
+
+type composeBind struct {
+	Type   string `json:"type"`
+	Source string `json:"source"`
+}
+
+type composeConfiguration struct {
+	Name     string `json:"name"`
+	Services map[string]struct {
+		Volumes []composeBind `json:"volumes"`
+	} `json:"services"`
+}
+
+type projectCompose struct {
+	file, name, revision string
+	run                  composeCommand
+}
+
+func (c projectCompose) command(ctx context.Context, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	dir := filepath.Dir(c.file)
+	flags := []string{"--project-directory", dir, "-f", c.file}
+	if c.name != "" {
+		flags = append(flags, "--project-name", c.name)
+	}
+	return c.run(ctx, dir, append(flags, args...)...)
+}
+
+func prepareProjectCompose(ctx context.Context, plan projectPlan, run composeCommand) (projectCompose, error) {
+	compose := projectCompose{file: plan.composeFile, run: run}
+	data, err := compose.command(ctx, "config", "--format", "json")
+	if err != nil {
+		return compose, fmt.Errorf("read resolved Docker Compose configuration: %w", err)
+	}
+	var config composeConfiguration
+	if err := json.Unmarshal(data, &config); err != nil {
+		return compose, fmt.Errorf("parse Docker Compose configuration: %w", err)
+	}
+	if !composeServiceName.MatchString(config.Name) {
+		return compose, fmt.Errorf("Docker Compose did not report a valid project name")
+	}
+	for _, pair := range plan.pairs {
+		service, exists := config.Services[pair.composeService]
+		if !exists {
+			return compose, fmt.Errorf("entry %q references unknown Compose service %q", pair.id, pair.composeService)
+		}
+		if !composeMountsPair(service.Volumes, pair.output) {
+			return compose, fmt.Errorf("Compose service %q must bind-mount a directory containing both PEM files for entry %q", pair.composeService, pair.id)
+		}
+	}
+	compose.name, compose.revision = config.Name, fingerprint(data)
+	return compose, nil
+}
+
+func composeMountsPair(volumes []composeBind, pair certificateOutput) bool {
+	for _, volume := range volumes {
+		if volume.Type != "bind" || !filepath.IsAbs(volume.Source) {
+			continue
+		}
+		dir, err := resolvedPath(volume.Source)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(dir)
+		if err == nil && info.IsDir() && pathInside(dir, pair.file) && pathInside(dir, pair.keyFile) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathInside(dir, path string) bool {
+	relative, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(relative)
+}
+
+func (c projectCompose) restart(ctx context.Context, services []string) error {
+	if _, err := c.command(ctx, append([]string{"restart", "--no-deps"}, services...)...); err != nil {
+		return fmt.Errorf("restart Compose services %s: %w", strings.Join(services, ", "), err)
+	}
+	return nil
+}
+
+func (c projectCompose) requireRunning(ctx context.Context, services []string) error {
+	data, err := c.command(ctx, append([]string{"ps", "--all", "--format", "json"}, services...)...)
+	if err != nil {
+		return fmt.Errorf("read running Compose services: %w", err)
+	}
+	type container struct {
+		Service string
+		State   string
+	}
+	running := make(map[string]bool, len(services))
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	for {
+		var row json.RawMessage
+		if err := decoder.Decode(&row); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("parse Compose service state: %w", err)
+		}
+		var containers []container
+		if row[0] == '[' {
+			err = json.Unmarshal(row, &containers)
+		} else {
+			containers = make([]container, 1)
+			err = json.Unmarshal(row, &containers[0])
+		}
+		if err != nil {
+			return fmt.Errorf("parse Compose service state: %w", err)
+		}
+		for _, container := range containers {
+			if container.State != "running" {
+				return fmt.Errorf("Compose service %q has a container that is %s; start it before deployment", container.Service, container.State)
+			}
+			running[container.Service] = true
+		}
+	}
+	for _, service := range services {
+		if !running[service] {
+			return fmt.Errorf("Compose service %q has no running containers", service)
+		}
+	}
+	return nil
+}

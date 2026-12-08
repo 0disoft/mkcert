@@ -85,7 +85,7 @@ const advancedUsage = `Advanced options:
 	    Inspect local trust and report reasons and suggested next steps.
 	-diagnose -config FILE [-entry ID]... [-live [-timeout DURATION]] [-json]
 	    Inspect trust and project PEM files together. Add -live to check the
-	    running TLS endpoints declared by a version 2 or 3 project.
+	    running TLS endpoints declared by a version 2 or later project.
 
 	-install -repair-macos-trust
 	    Complete a legacy default-only trust entry for the local CA on macOS.
@@ -100,7 +100,12 @@ const advancedUsage = `Advanced options:
 	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
 	                [-ca-bundle FILE -sha256 FINGERPRINT] [-mtls] [-wait]
 	    Verify project TLS endpoints against the active CA or a pinned public
-	    CA. Add -mtls to use version 3 client credentials and health paths.
+	    CA. Add -mtls to use configured client credentials and health paths.
+
+	-deploy-project plan|apply|recover -config FILE [-timeout DURATION] [-json]
+	    Preview, apply, or recover a version 4 Docker Compose certificate
+	    deployment. Restart changed services and verify the served leaf
+	    certificates. On failure, restore the prior PEM pairs and verify them.
 	    Add -wait to wait for refused connections or stale server certificates.
 	    The shared timeout is 5s by default.
 
@@ -177,6 +182,7 @@ type mkcert struct {
 	jsonOutput                                     bool
 	planMode                                       bool
 	configFile                                     string
+	deployMode                                     string
 	projectEntries                                 []string
 	exportOverlap                                  bool
 	verifyTLSAddress                               string
@@ -218,6 +224,8 @@ func (m *mkcert) execute(action commandAction, args []string, stdout io.Writer) 
 	switch action {
 	case commandExportCA:
 		return m.exportCA(stdout)
+	case commandProjectDeploy:
+		return m.runProjectDeployment(stdout, runDockerCompose)
 	case commandProjectPlan, commandProjectCheck:
 		return m.runProject(action, nil, stdout)
 	case commandPlan:
