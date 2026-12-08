@@ -26,7 +26,7 @@ tap_added=0
 cleanup() {
   if [[ "$tap_added" == 1 ]]; then
     if [[ -e "$(brew --cellar)/mkcert-0disoft" ]]; then
-      brew uninstall --formula "$formula"
+      brew uninstall --force --formula "$formula"
     fi
     brew untap "$tap"
   fi
@@ -84,7 +84,7 @@ with open(sys.argv[1], encoding="utf-8") as report:
 PY
 brew test "$formula"
 
-brew uninstall --formula "$formula"
+brew uninstall --force --formula "$formula"
 export CAROOT="$work/clean-caroot"
 brew install --formula "$formula"
 test "$("$binary" -version)" = "$version"
