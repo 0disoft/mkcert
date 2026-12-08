@@ -814,20 +814,14 @@ Pushing a version tag runs the same verification and prepares a GitHub
 **draft** release after the checks succeed. Review the draft and its assets
 before publishing it.
 
-Publishing a stable release starts the [Update Scoop bucket workflow](.github/workflows/scoop.yml).
-It checks `SHA256SUMS` against the published asset digests and verifies the
-Windows package before updating the bucket. The workflow can also be run
-manually to refresh the manifest from the latest public stable release.
+For stable versions, **Prepare release** checks both a fresh Homebrew
+installation and an upgrade from the published formula on Intel and
+Apple Silicon. It verifies the installed version and architecture and
+checks that the upgrade preserves the existing `CAROOT`.
 
-For stable versions, **Prepare release** also installs the published
-Homebrew formula, upgrades it to the candidate build, and verifies the
-installed architecture, version, and existing `CAROOT` on both macOS
-runner architectures. After publication, refresh the formula with the new
-release assets and commit the resulting file to this repository.
-
-```sh
-gh release download "$TAG" --repo 0disoft/mkcert --dir "$ASSETS" \
-  --pattern 'mkcert-*-darwin-*' --pattern SHA256SUMS
-python3 scripts/render-homebrew-formula.py "$TAG" "$ASSETS" > "$ASSETS/mkcert-0disoft.rb"
-cp "$ASSETS/mkcert-0disoft.rb" Formula/
-```
+Publishing the latest stable release starts the
+[Update release packages workflow](.github/workflows/packages.yml).
+It checks the published checksums and asset digests, then verifies Homebrew
+on both macOS architectures and Scoop on Windows. After all package checks
+pass, it updates the formula and bucket together in one commit. The workflow
+can also be run manually for the latest stable public release.

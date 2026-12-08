@@ -1,0 +1,182 @@
+name: Update release packages
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-packages-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == '0disoft/mkcert' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.latest.outputs.tag }}
+      manifest_digest: ${{ steps.latest.outputs.manifest_digest }}
+    steps:
+      - name: Select the latest stable release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '[.tag_name, (.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded") | .digest)] | @tsv')"
+          IFS=$'\t' read -r tag manifest_digest <<< "$release"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a published stable release tag, got $tag" >&2
+            exit 1
+          fi
+          if [[ -n "$PUBLISHED_TAG" && "$tag" != "$PUBLISHED_TAG" ]]; then
+            echo "Skipping $PUBLISHED_TAG because $tag is the latest release."
+            exit 0
+          fi
+          if [[ ! "$manifest_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Expected one published SHA256SUMS digest for $tag" >&2
+            exit 1
+          fi
+          printf 'tag=%s\nmanifest_digest=%s\n' "$tag" "$manifest_digest" >> "$GITHUB_OUTPUT"
+
+  scoop:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ScoopInstaller/Scoop
+          ref: e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f # v0.6.0
+          path: .scoop-test
+          persist-credentials: false
+      - name: Generate a manifest from the published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          MANIFEST_DIGEST: ${{ needs.release.outputs.manifest_digest }}
+        run: |
+          ./scripts/update-scoop-manifest.ps1 -Tag $env:RELEASE_TAG -ManifestDigest $env:MANIFEST_DIGEST `
+            -OutputPath (Join-Path $env:RUNNER_TEMP 'mkcert-0disoft.json')
+      - name: Verify Scoop installation and upgrade
+        shell: pwsh
+        run: |
+          ./scripts/test-scoop-install.ps1 -ScoopSource .scoop-test `
+            -CurrentManifest bucket/mkcert-0disoft.json `
+            -CandidateManifest (Join-Path $env:RUNNER_TEMP 'mkcert-0disoft.json')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scoop-manifest
+          path: ${{ runner.temp }}/mkcert-0disoft.json
+          if-no-files-found: error
+
+  homebrew:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Generate a formula from published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          MANIFEST_DIGEST: ${{ needs.release.outputs.manifest_digest }}
+        run: |
+          python3 scripts/render-homebrew-formula.py "$RELEASE_TAG" "$RUNNER_TEMP/mkcert-release" \
+            --published "$MANIFEST_DIGEST" > "$RUNNER_TEMP/mkcert-0disoft.rb"
+      - name: Verify Homebrew installation and upgrade
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: bash scripts/test-homebrew-install.sh "$RELEASE_TAG" "$RUNNER_TEMP/mkcert-release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.os == 'macos-15'
+        with:
+          name: homebrew-formula
+          path: ${{ runner.temp }}/mkcert-0disoft.rb
+          if-no-files-found: error
+
+  update:
+    needs: [release, scoop, homebrew]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scoop-manifest
+          path: ${{ runner.temp }}/scoop-manifest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-formula
+          path: ${{ runner.temp }}/homebrew-formula
+      - name: Update both packages on the default branch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          MANIFEST_DIGEST: ${{ needs.release.outputs.manifest_digest }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scoop = Join-Path $env:RUNNER_TEMP 'scoop-manifest/mkcert-0disoft.json'
+          $homebrew = Join-Path $env:RUNNER_TEMP 'homebrew-formula/mkcert-0disoft.rb'
+          $manifest = 'bucket/mkcert-0disoft.json'
+          $formula = 'Formula/mkcert-0disoft.rb'
+
+          function Get-FormulaVersion([string]$Path) {
+              $match = [regex]::Match((Get-Content -Raw -LiteralPath $Path), '(?m)^  version "([0-9]+\.[0-9]+\.[0-9]+)"\r?$')
+              if (!$match.Success) { throw "Cannot read the version in $Path" }
+              return $match.Groups[1].Value
+          }
+
+          $version = $env:RELEASE_TAG.Substring(1)
+          if ((Get-Content -Raw -LiteralPath $scoop | ConvertFrom-Json).version -cne $version -or
+              (Get-FormulaVersion $homebrew) -cne $version) {
+              throw 'Verified package versions do not match the selected release'
+          }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq '[.tag_name, (.assets[] | select(.name == "SHA256SUMS" and .state == "uploaded") | .digest)] | @tsv'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not confirm the latest published release' }
+          $latestTag, $latestDigest = $release -split "`t", 2
+          if ($latestTag -cne $env:RELEASE_TAG) {
+              Write-Host "Skipping $env:RELEASE_TAG because $latestTag is now the latest release."
+              exit 0
+          }
+          if ($latestDigest -cne $env:MANIFEST_DIGEST) {
+              throw 'Published SHA256SUMS changed during package verification'
+          }
+          $currentScoop = (Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).version
+          if ([version]$version -lt [version]$currentScoop -or
+              [version]$version -lt [version](Get-FormulaVersion $formula)) {
+              throw 'Refusing to downgrade either package'
+          }
+
+          Copy-Item -LiteralPath $scoop -Destination $manifest
+          Copy-Item -LiteralPath $homebrew -Destination $formula
+          git diff --quiet -- $manifest $formula
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          if ($LASTEXITCODE -ne 1) { exit $LASTEXITCODE }
+          git add -- $manifest $formula
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' `
+            commit -m "Update release packages to $env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push origin "HEAD:refs/heads/$env:DEFAULT_BRANCH"
+          exit $LASTEXITCODE

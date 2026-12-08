@@ -83,3 +83,11 @@ with open(sys.argv[1], encoding="utf-8") as report:
         raise SystemExit("upgrading the formula should preserve a valid project certificate")
 PY
 brew test "$formula"
+
+brew uninstall --formula "$formula"
+export CAROOT="$work/clean-caroot"
+brew install --formula "$formula"
+test "$("$binary" -version)" = "$version"
+test "$(/usr/bin/lipo -archs "$binary")" = "$architecture"
+brew test "$formula"
+test ! -e "$CAROOT"
