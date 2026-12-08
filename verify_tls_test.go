@@ -117,7 +117,7 @@ func TestVerifyTLSHostnameValidityAndDeadline(t *testing.T) {
 		{"certificate_time_invalid", net.IPv4(127, 0, 0, 1), now.Add(-time.Hour)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			leafKey, err := (&mkcert{ecdsa: true}).generateKey(false)
+			leafKey, err := generateKey(true, false)
 			if err != nil {
 				t.Fatal(err)
 			}

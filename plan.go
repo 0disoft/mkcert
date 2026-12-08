@@ -46,7 +46,7 @@ func reportPair(out certificateOutput, decision pairDecision, err error) issuanc
 	return result
 }
 
-func (m *mkcert) assessPair(pair existingPair, tpl *x509.Certificate, session *issuanceSession, createCA bool) (pairDecision, error) {
+func (s *issuanceSession) assessPair(pair existingPair, spec *issuanceSpec, createCA bool) (pairDecision, error) {
 	decision := pairDecision{action: "renew", reason: pair.reason}
 	if pair.reason == "pair_missing" {
 		decision.action = "create"
@@ -58,7 +58,7 @@ func (m *mkcert) assessPair(pair existingPair, tpl *x509.Certificate, session *i
 			decision.renewalWindow = &start
 		}
 	}
-	ca, err := session.publicCA(createCA)
+	ca, err := s.publicCA(createCA)
 	if err != nil {
 		decision.reason, decision.caState = "ca_unavailable", "unavailable"
 		return decision, err
@@ -70,14 +70,14 @@ func (m *mkcert) assessPair(pair existingPair, tpl *x509.Certificate, session *i
 		}
 		return decision, nil
 	}
-	m.caCert = ca
-	if err := setLeafValidity(tpl, ca, time.Now(), m.days); err != nil {
+	tpl := &spec.template
+	if err := setLeafValidity(tpl, ca, time.Now(), spec.days); err != nil {
 		decision.reason, decision.caState = "ca_not_valid", "invalid"
 		return decision, err
 	}
 	decision.caState, decision.notAfter = "present", &tpl.NotAfter
 	if pair.leaf != nil {
-		decision.reason = certificateReuseReason(pair.leaf, tpl, ca, m.days, m.ecdsa)
+		decision.reason = certificateReuseReason(pair.leaf, tpl, ca, spec.days, spec.ecdsa)
 		if decision.reason == "valid_pair" {
 			decision.action, decision.notAfter = "reuse", &pair.leaf.NotAfter
 		}
@@ -85,20 +85,12 @@ func (m *mkcert) assessPair(pair existingPair, tpl *x509.Certificate, session *i
 	return decision, nil
 }
 
-func (m *mkcert) planPair(tpl *x509.Certificate, out certificateOutput, session *issuanceSession) (pairDecision, error) {
-	paths, err := m.inspectPairPaths(out, session.project)
-	if err != nil {
-		return pairDecision{}, err
-	}
-	return m.planPairAt(tpl, paths, session)
-}
-
-func (m *mkcert) planPairAt(tpl *x509.Certificate, paths []string, session *issuanceSession) (pairDecision, error) {
+func (s *issuanceSession) planPairAt(spec issuanceSpec, paths []string) (pairDecision, error) {
 	pair, err := readExistingPair(paths)
 	if err != nil {
 		return pairDecision{}, err
 	}
-	return m.assessPair(pair, tpl, session, false)
+	return s.assessPair(pair, &spec, false)
 }
 
 func (m *mkcert) inspectPairPaths(out certificateOutput, project bool) ([]string, error) {
@@ -127,7 +119,11 @@ func inspectPairPaths(validator *outputPathValidator, out certificateOutput, pro
 
 func (m *mkcert) planCertificate(tpl *x509.Certificate, out certificateOutput, stdout io.Writer) error {
 	session := issuanceSession{root: m}
-	decision, err := m.planPair(tpl, out, &session)
+	var decision pairDecision
+	paths, err := m.inspectPairPaths(out, false)
+	if err == nil {
+		decision, err = session.planPairAt(issuanceSpec{template: *tpl, days: m.days, ecdsa: m.ecdsa}, paths)
+	}
 	result := reportPair(out, decision, err)
 	if m.jsonOutput {
 		return errors.Join(err, writeIssuanceJSON(stdout, struct {

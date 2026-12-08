@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -165,17 +166,18 @@ func tlsErrorReason(err error, fallback string) string {
 }
 
 func (m *mkcert) loadProjectLeaf(report *tlsVerificationReport) error {
-	pairs, err := m.preflightProject()
+	plan, err := m.preflightProject()
 	if err != nil {
 		return fmt.Errorf("validate project configuration: %w", err)
 	}
-	pair := pairs[0]
-	paths, err := pair.m.inspectPairPaths(pair.output, true)
+	pair := plan.pairs[0]
+	paths, err := inspectPairPaths(&plan.validator, pair.output, true)
 	if err != nil {
 		return err
 	}
 	report.ProjectCert = paths[0]
-	file, err := openRegular(report.ProjectCert)
+	// inspectPairPaths has just checked both outputs with Lstat.
+	file, err := os.Open(report.ProjectCert)
 	if err != nil {
 		return fmt.Errorf("read project certificate: %w", err)
 	}

@@ -22,6 +22,15 @@ const certificateDay = 24 * time.Hour
 var hostnameRegexp = regexp.MustCompile(`(?i)^(\*\.)?[0-9a-z_-]([0-9a-z._-]*[0-9a-z_-])?$`)
 
 func (m *mkcert) leafTemplate(args []string) (*x509.Certificate, []string, error) {
+	tpl, hosts, err := leafTemplate(args, m.client)
+	if err == nil && m.pkcs12 {
+		// IIS shows the deprecated Common Name for PKCS #12 certificates.
+		tpl.Subject.CommonName = hosts[0]
+	}
+	return tpl, hosts, err
+}
+
+func leafTemplate(args []string, client bool) (*x509.Certificate, []string, error) {
 	tpl := &x509.Certificate{
 		Subject: pkix.Name{
 			Organization:       []string{"mkcert development certificate"},
@@ -60,12 +69,7 @@ func (m *mkcert) leafTemplate(args []string) (*x509.Certificate, []string, error
 		}
 		hosts = append(hosts, name)
 	}
-	applyLeafUsageDefaults(tpl, m.client, false)
-
-	// IIS shows the deprecated Common Name for PKCS #12 certificates.
-	if m.pkcs12 {
-		tpl.Subject.CommonName = hosts[0]
-	}
+	applyLeafUsageDefaults(tpl, client, false)
 	return tpl, hosts, nil
 }
 

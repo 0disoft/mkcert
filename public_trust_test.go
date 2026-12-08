@@ -180,7 +180,7 @@ func TestRotationCompletesReservedKeyOnlyCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate := &mkcert{CAROOT: nextDir, ecdsa: true, recoverRotationCA: true}
-	priv, err := candidate.generateKey(true)
+	priv, err := generateKey(candidate.ecdsa, true)
 	if err != nil {
 		t.Fatal(err)
 	}

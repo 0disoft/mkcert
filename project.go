@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,9 +30,13 @@ type projectEntry struct {
 
 type projectPair struct {
 	id     string
-	m      *mkcert
-	tpl    *x509.Certificate
+	spec   issuanceSpec
 	output certificateOutput
+}
+
+type projectPlan struct {
+	pairs     []projectPair
+	validator outputPathValidator
 }
 
 type projectResult struct {
@@ -120,36 +123,36 @@ func projectOutputPath(dir, path string) (string, error) {
 	return filepath.Join(dir, path), nil
 }
 
-func (m *mkcert) preflightProject() ([]projectPair, error) {
+func (m *mkcert) preflightProject() (projectPlan, error) {
 	path, err := resolvedPath(m.configFile)
 	if err != nil {
-		return nil, err
+		return projectPlan{}, err
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return projectPlan{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("project configuration %q is not a regular file", path)
+		return projectPlan{}, fmt.Errorf("project configuration %q is not a regular file", path)
 	}
 	config, err := readProject(path)
 	if err != nil {
-		return nil, err
+		return projectPlan{}, err
 	}
 	dir := filepath.Dir(path)
 	validator, err := m.newOutputPathValidator()
 	if err != nil {
-		return nil, err
+		return projectPlan{}, err
 	}
 	validator.parents = make(map[string]string)
 	paths := projectPathIndex{byPath: make(map[string]projectPath, 2*len(config.Entries)+1)}
 	if err := paths.add(path, "configuration", info); err != nil {
-		return nil, err
+		return projectPlan{}, err
 	}
 	selected := make(map[string]bool, len(m.projectEntries))
 	for _, id := range m.projectEntries {
 		if selected[id] {
-			return nil, fmt.Errorf("duplicate selected entry id %q", id)
+			return projectPlan{}, fmt.Errorf("duplicate selected entry id %q", id)
 		}
 		selected[id] = true
 	}
@@ -157,15 +160,15 @@ func (m *mkcert) preflightProject() ([]projectPair, error) {
 	pairs := make([]projectPair, 0, len(config.Entries))
 	for i, entry := range config.Entries {
 		if entry.ID == "" || strings.TrimSpace(entry.ID) != entry.ID {
-			return nil, fmt.Errorf("entry %d must have a nonempty id without surrounding whitespace", i+1)
+			return projectPlan{}, fmt.Errorf("entry %d must have a nonempty id without surrounding whitespace", i+1)
 		}
 		if ids[entry.ID] {
-			return nil, fmt.Errorf("duplicate entry id %q", entry.ID)
+			return projectPlan{}, fmt.Errorf("duplicate entry id %q", entry.ID)
 		}
 		ids[entry.ID] = true
-		pair, err := m.prepareProjectPair(entry, dir, &validator, &paths)
+		pair, err := prepareProjectPair(entry, dir, &validator, &paths)
 		if err != nil {
-			return nil, fmt.Errorf("entry %q: %w", entry.ID, err)
+			return projectPlan{}, fmt.Errorf("entry %q: %w", entry.ID, err)
 		}
 		if len(selected) == 0 || selected[entry.ID] {
 			pairs = append(pairs, pair)
@@ -173,13 +176,16 @@ func (m *mkcert) preflightProject() ([]projectPair, error) {
 	}
 	for _, id := range m.projectEntries {
 		if !ids[id] {
-			return nil, fmt.Errorf("unknown project entry id %q", id)
+			return projectPlan{}, fmt.Errorf("unknown project entry id %q", id)
 		}
 	}
-	return pairs, nil
+	// Keep the resolved CA scope, but refresh directory observations before
+	// consuming any output. Apply also revalidates under its output locks.
+	clear(validator.parents)
+	return projectPlan{pairs: pairs, validator: validator}, nil
 }
 
-func (root *mkcert) prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex) (projectPair, error) {
+func prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex) (projectPair, error) {
 	if len(entry.Names) == 0 {
 		return projectPair{}, fmt.Errorf("names must include at least one certificate name")
 	}
@@ -194,9 +200,7 @@ func (root *mkcert) prepareProjectPair(entry projectEntry, dir string, validator
 	if err != nil {
 		return projectPair{}, err
 	}
-	m := &mkcert{CAROOT: root.CAROOT, rotationDirs: root.rotationDirs, ensureMode: true,
-		ecdsa: entry.ECDSA, client: entry.Client, days: entry.Days}
-	tpl, _, err := m.leafTemplate(entry.Names)
+	tpl, _, err := leafTemplate(entry.Names, entry.Client)
 	if err != nil {
 		return projectPair{}, err
 	}
@@ -216,24 +220,19 @@ func (root *mkcert) prepareProjectPair(entry projectEntry, dir string, validator
 		}
 		*outputPath = path
 	}
-	return projectPair{entry.ID, m, tpl, out}, nil
+	spec := issuanceSpec{template: *tpl, days: entry.Days, ecdsa: entry.ECDSA}
+	return projectPair{id: entry.ID, spec: spec, output: out}, nil
 }
 
 func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {
-	pairs, err := m.preflightProject()
+	plan, err := m.preflightProject()
 	if err != nil {
 		return fmt.Errorf("validate project configuration: %w", err)
 	}
 	session := issuanceSession{root: m, selection: selection, project: true}
-	report := projectResult{SchemaVersion: 1, Mode: "apply", Entries: make([]issuanceResult, 0, len(pairs))}
+	report := projectResult{SchemaVersion: 1, Mode: "apply", Entries: make([]issuanceResult, 0, len(plan.pairs))}
 	readOnly := m.planMode || m.projectCheck
-	var validator outputPathValidator
 	if readOnly {
-		validator, err = m.newOutputPathValidator()
-		if err != nil {
-			return err
-		}
-		validator.parents = make(map[string]string)
 		report.Mode = "plan"
 		if m.projectCheck {
 			report.Mode = "check"
@@ -241,17 +240,17 @@ func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {
 	}
 	var failures []error
 	needsIssuance := false
-	for _, pair := range pairs {
+	for _, pair := range plan.pairs {
 		var decision pairDecision
 		var err error
 		if readOnly {
 			var paths []string
-			paths, err = inspectPairPaths(&validator, pair.output, true)
+			paths, err = inspectPairPaths(&plan.validator, pair.output, true)
 			if err == nil {
-				decision, err = pair.m.planPairAt(pair.tpl, paths, &session)
+				decision, err = session.planPairAt(pair.spec, paths)
 			}
 		} else {
-			decision, err = pair.m.ensurePair(pair.tpl, pair.output, &session)
+			decision, err = session.ensurePair(pair.spec, pair.output)
 		}
 		result := reportPair(pair.output, decision, err)
 		result.ID = pair.id

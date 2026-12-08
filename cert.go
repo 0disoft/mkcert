@@ -48,44 +48,23 @@ func init() {
 }
 
 func (m *mkcert) issueCert(tpl *x509.Certificate, hosts []string, out certificateOutput, signer crypto.Signer) error {
-	var privateKey crypto.Signer
-	if tpl.PublicKey == nil {
-		key, err := m.generateKey(false)
-		if err != nil {
-			return fmt.Errorf("generate certificate key: %w", err)
-		}
-		privateKey = key
-		tpl.PublicKey = key.Public()
-	}
-	serial, err := randomSerialNumber()
-	if err != nil {
-		return fmt.Errorf("generate serial number: %w", err)
-	}
-	tpl.SerialNumber = serial
-	cert, err := x509.CreateCertificate(rand.Reader, tpl, m.caCert, tpl.PublicKey, signer)
-	if err != nil {
-		return fmt.Errorf("generate certificate: %w", err)
-	}
-
-	files, err := certificateFiles(out, cert, m.caCert, privateKey)
+	files, err := signedCertificateFiles(out, tpl, m.caCert, signer, m.ecdsa)
 	if err != nil {
 		return err
 	}
-	if out.format == formatPEMPair && !m.ensureMode {
-		paths, err := m.validateOutputPaths(out.paths())
-		if err != nil {
-			return err
+	if out.format == formatPEMPair {
+		paths, pathErr := m.validateOutputPaths(out.paths())
+		if pathErr != nil {
+			return pathErr
 		}
 		for i := range files {
 			files[i].path = paths[i]
 		}
-	}
-	if out.format == formatPEMPair {
-		err = writePEMPair(files, !m.ensureMode)
+		err = writePEMPair(files, true)
 	} else {
 		err = writeFiles(files)
 	}
-	if err != nil || m.ensureMode {
+	if err != nil {
 		return err
 	}
 	m.printHosts(hosts)
@@ -102,6 +81,28 @@ func (m *mkcert) issueCert(tpl *x509.Certificate, hosts []string, out certificat
 	}
 	log.Printf("It will expire on %s 🗓\n\n", tpl.NotAfter.Format("2 January 2006"))
 	return nil
+}
+
+func signedCertificateFiles(out certificateOutput, tpl, ca *x509.Certificate, signer crypto.Signer, ecdsaKey bool) ([]outputFile, error) {
+	var privateKey crypto.Signer
+	if tpl.PublicKey == nil {
+		key, err := generateKey(ecdsaKey, false)
+		if err != nil {
+			return nil, fmt.Errorf("generate certificate key: %w", err)
+		}
+		privateKey = key
+		tpl.PublicKey = key.Public()
+	}
+	serial, err := randomSerialNumber()
+	if err != nil {
+		return nil, fmt.Errorf("generate serial number: %w", err)
+	}
+	tpl.SerialNumber = serial
+	cert, err := x509.CreateCertificate(rand.Reader, tpl, ca, tpl.PublicKey, signer)
+	if err != nil {
+		return nil, fmt.Errorf("generate certificate: %w", err)
+	}
+	return certificateFiles(out, cert, ca, privateKey)
 }
 
 func certificateFiles(out certificateOutput, cert []byte, ca *x509.Certificate, key crypto.Signer) ([]outputFile, error) {
@@ -149,8 +150,8 @@ func (m *mkcert) printHosts(hosts []string) {
 	}
 }
 
-func (m *mkcert) generateKey(rootCA bool) (crypto.Signer, error) {
-	if m.ecdsa {
+func generateKey(ecdsaKey, rootCA bool) (crypto.Signer, error) {
+	if ecdsaKey {
 		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	}
 	if rootCA {
@@ -354,7 +355,7 @@ func makeRootCertificate(priv crypto.Signer) ([]byte, error) {
 }
 
 func (m *mkcert) newCA() ([]byte, error) {
-	priv, err := m.generateKey(true)
+	priv, err := generateKey(m.ecdsa, true)
 	if err != nil {
 		return nil, fmt.Errorf("generate the CA key: %w", err)
 	}

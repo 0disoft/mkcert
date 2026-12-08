@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -298,7 +300,7 @@ func TestProjectPlanApplyAndPartialFailure(t *testing.T) {
 		t.Helper()
 		data, err := json.Marshal(projectConfig{SchemaVersion: 1, Entries: []projectEntry{
 			{ID: "api", Names: []string{firstName, "127.0.0.1"}, Days: 7, Client: true, ECDSA: true, CertFile: "api.pem", KeyFile: "api-key.pem"},
-			{ID: "web", Names: []string{"web.test"}, ECDSA: true, CertFile: "web.pem", KeyFile: "web-key.pem"},
+			{ID: "web", Names: []string{"web.test"}, CertFile: "web.pem", KeyFile: "web-key.pem"},
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -342,6 +344,27 @@ func TestProjectPlanApplyAndPartialFailure(t *testing.T) {
 	}
 	run(false, false, "create", "create")
 	files := []string{"api.pem", "api-key.pem", "web.pem", "web-key.pem"}
+	for i, expected := range []struct {
+		algorithm x509.PublicKeyAlgorithm
+		client    bool
+	}{
+		{x509.ECDSA, true},
+		{x509.RSA, false},
+	} {
+		certFile, keyFile := filepath.Join(dir, files[2*i]), filepath.Join(dir, files[2*i+1])
+		pair, err := readExistingPair([]string{certFile, keyFile})
+		if err != nil || pair.leaf == nil {
+			t.Fatalf("read issued pair %q: %v (%s)", certFile, err, pair.reason)
+		}
+		if pair.leaf.PublicKeyAlgorithm != expected.algorithm || slices.Contains(pair.leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) != expected.client {
+			t.Fatalf("wrong key algorithm or extended key usage for %q: %v, %v", certFile, pair.leaf.PublicKeyAlgorithm, pair.leaf.ExtKeyUsage)
+		}
+		lifetime := pair.leaf.NotAfter.Sub(pair.leaf.NotBefore)
+		if i == 0 && lifetime != 7*certificateDay || i == 1 && lifetime <= 7*certificateDay {
+			t.Fatalf("wrong lifetime for %q: %v", certFile, lifetime)
+		}
+	}
+	run(true, false, "reuse", "reuse")
 	stamp := time.Unix(1_700_000_000, 0)
 	for _, name := range files {
 		if err := os.Chtimes(filepath.Join(dir, name), stamp, stamp); err != nil {

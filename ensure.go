@@ -37,7 +37,7 @@ type ensureReport struct {
 
 func (m *mkcert) ensureCertificate(tpl *x509.Certificate, out certificateOutput, selection trustSelection, stdout io.Writer) error {
 	session := issuanceSession{root: m, selection: selection}
-	decision, err := m.ensurePair(tpl, out, &session)
+	decision, err := session.ensurePair(issuanceSpec{template: *tpl, days: m.days, ecdsa: m.ecdsa}, out)
 	if err != nil {
 		return err
 	}
@@ -62,6 +62,12 @@ func (m *mkcert) ensureCertificate(tpl *x509.Certificate, out certificateOutput,
 	log.Printf("Certificate and key %s at %q and %q (expires %s)", report.Action, report.CertFile,
 		report.KeyFile, report.NotAfter.Format(time.RFC3339))
 	return nil
+}
+
+type issuanceSpec struct {
+	template x509.Certificate
+	days     int
+	ecdsa    bool
 }
 
 type issuanceSession struct {
@@ -105,8 +111,8 @@ func (s *issuanceSession) prepareSigning() (crypto.Signer, error) {
 	return s.signer, nil
 }
 
-func (m *mkcert) ensurePair(tpl *x509.Certificate, out certificateOutput, session *issuanceSession) (pairDecision, error) {
-	paths, err := m.inspectPairPaths(out, session.project)
+func (s *issuanceSession) ensurePair(spec issuanceSpec, out certificateOutput) (pairDecision, error) {
+	paths, err := s.root.inspectPairPaths(out, s.project)
 	if err != nil {
 		return pairDecision{}, err
 	}
@@ -115,7 +121,7 @@ func (m *mkcert) ensurePair(tpl *x509.Certificate, out certificateOutput, sessio
 		return pairDecision{}, err
 	}
 	if pair.leaf != nil {
-		decision, err := m.assessPair(pair, tpl, session, false)
+		decision, err := s.assessPair(pair, &spec, false)
 		if err != nil || decision.action == "reuse" {
 			return decision, err
 		}
@@ -126,31 +132,35 @@ func (m *mkcert) ensurePair(tpl *x509.Certificate, out certificateOutput, sessio
 		return pairDecision{}, err
 	}
 	defer unlock()
-	if session.project {
-		if _, err := m.inspectPairPaths(out, true); err != nil {
+	if s.project {
+		if _, err := s.root.inspectPairPaths(out, true); err != nil {
 			return pairDecision{}, err
 		}
 	} else {
 		// Preserve the single-command behavior of loading the current CA again
 		// after waiting for the output locks.
-		session.ca, session.publicChecked = nil, false
+		s.ca, s.publicChecked = nil, false
 	}
 	// Another process might have issued while we waited for the locks.
 	pair, err = readExistingPair(paths)
 	if err != nil {
 		return pairDecision{}, err
 	}
-	decision, err := m.assessPair(pair, tpl, session, true)
+	decision, err := s.assessPair(pair, &spec, true)
 	if err != nil || decision.action == "reuse" {
 		return decision, err
 	}
-	signer, err := session.prepareSigning()
+	signer, err := s.prepareSigning()
 	if err != nil {
 		decision.reason = "signing_unavailable"
 		return decision, err
 	}
 	out.file, out.keyFile = paths[0], paths[1]
-	if err := m.issueCert(tpl, nil, out, signer); err != nil {
+	files, err := signedCertificateFiles(out, &spec.template, s.ca, signer, spec.ecdsa)
+	if err == nil {
+		err = writePEMPair(files, false)
+	}
+	if err != nil {
 		decision.reason = "issuance_failed"
 		return decision, err
 	}

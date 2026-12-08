@@ -222,7 +222,7 @@ func TestEnsureRenewsNearExpiryWithFixedClock(t *testing.T) {
 			t.Fatal(err)
 		}
 		tpl.NotBefore, tpl.NotAfter, tpl.SerialNumber = start, end, big.NewInt(123)
-		key, err := m.generateKey(false)
+		key, err := generateKey(m.ecdsa, false)
 		if err != nil {
 			t.Fatal(err)
 		}
