@@ -17,6 +17,7 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Replace a local CA with a period of overlapping trust | [`-rotate-ca`](#rotating-a-local-ca) and [`-export-ca -overlap`](#exporting-public-ca-bundles) |
 | Check the certificates running HTTPS services actually present | [`-verify-tls`](#verifying-a-running-https-service) and [`-verify-project`](#verifying-project-endpoints) |
 | Check project TLS in Docker, WSL, or CI using public certificates | [`-verify-project -ca-bundle -sha256`](#verifying-in-a-separate-environment) |
+| Check mTLS health and wait for services to reload certificates | [`-verify-project -mtls` and `-wait`](#checking-mtls-and-service-readiness) |
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
 
@@ -241,8 +242,9 @@ reports whether each certificate pair can be reused or needs issuance.
 Repeat `-entry` to select specific entries. Diagnosis is read-only and
 leaves the CA signing key unused.
 
-Add `-live` to check the TLS endpoints declared by a schema version 2
-project. The selection must include at least one endpoint. Entries without
+Add `-live` to check the TLS endpoints declared by a schema version 2 or 3
+project. Use `-verify-project -mtls` for endpoints that request configured
+client credentials. The selection must include at least one endpoint. Entries without
 endpoints still get a PEM check. Live checks share a network deadline of
 `5s` by default. A `certificate_mismatch` finding means the server presented
 a different leaf than the one in the project's PEM file. Reload the service
@@ -294,7 +296,7 @@ when a script needs to reject pending issuance or a TLS failure.
 	    Inspect local trust and report reasons and suggested next steps.
 	-diagnose -config FILE [-entry ID]... [-live [-timeout DURATION]] [-json]
 	    Inspect trust and project PEM files together. Add -live to check the
-	    running TLS endpoints declared by a version 2 project.
+	    running TLS endpoints declared by a version 2 or 3 project.
 
 	-export-ca [-overlap] [-cert-file FILE] [-json]
 	    Export the active public CA and optionally the other root during overlap.
@@ -303,9 +305,10 @@ when a script needs to reject pending issuance or a TLS failure.
 	    Verify the TLS certificate a running service presents.
 
 	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
-	                [-ca-bundle FILE -sha256 FINGERPRINT]
-	    Verify the TLS endpoints declared in a version 2 project.
-	    A public CA bundle and pinned fingerprint let the verifier run independently of CAROOT.
+	                [-ca-bundle FILE -sha256 FINGERPRINT] [-mtls] [-wait]
+	    Verify project TLS endpoints against the active CA or a pinned public CA.
+	    Add -mtls for version 3 client credentials and health paths.
+	    Add -wait to wait for refused connections or stale server certificates.
 ```
 
 CSR issuance accepts DNS, IP, email, and URI subject alternative names and
@@ -649,6 +652,45 @@ when all endpoints verify, `1` on command validation, configuration, or
 verification failure, and `2` for invalid flag syntax. When one endpoint
 fails, other endpoint results are still reported.
 
+#### Checking mTLS and service readiness
+
+Use [configuration version 3](schema/mkcert-project-v3.schema.json) to add
+`client_entry` and `health_path` to an endpoint. Set `client: true` on the
+referenced certificate entry and generate both pairs with `mkcert -config`.
+For example, a web entry can declare this endpoint and refer to a separate
+entry named `operator`.
+
+```json
+{
+  "address": "localhost:8443",
+  "client_entry": "operator",
+  "health_path": "/ready"
+}
+```
+
+```sh
+mkcert -verify-project -config mkcert.json -entry web -mtls -json
+mkcert -verify-project -config mkcert.json -entry web -mtls -wait -timeout 20s -json
+```
+
+`-mtls` reads the referenced client PEM pair, checks its `ClientAuth` usage
+and selected CA, then verifies the exact server leaf before presenting the
+client certificate. The server must request the certificate and return a
+`2xx` response to a GET on the configured path over the same HTTP/1.1 TLS
+connection. The report includes the client entry, health path, and available
+HTTP status. A redirect is a health check failure.
+
+`-wait` retries refused connections and a different server leaf when its
+hostname and chain already verify against the selected CA. All endpoints
+share one `-timeout` and a four-connection limit. The report includes the
+attempt count and final result for each endpoint that was attempted. Hostname,
+chain, configuration, and HTTP status failures are reported immediately.
+
+For CA retirement, add `-mtls` to `-rotate-ca retire -config` when the
+selected endpoints declare client authentication. An interrupted retirement
+uses the original client entry, PEM paths, and health path when checking
+whether the verification scope changed.
+
 #### Verifying in a separate environment
 
 On the issuing machine, export a public CA bundle and record the active
@@ -670,8 +712,8 @@ mkcert -verify-project -config mkcert.json -json \
 The verifier trusts exactly the root whose DER certificate matches the
 fingerprint, even when a different root appears first in a two-root bundle.
 It still checks each TLS hostname and compares the server leaf with the
-project's public PEM. The private key paths can be absent in this environment,
-and `CAROOT` and the local trust stores are unused.
+project's public PEM. With `-mtls`, also provide the selected client certificate
+and key. `CAROOT`, the server keys, and the local trust stores are unused.
 
 ### Exporting public CA bundles
 

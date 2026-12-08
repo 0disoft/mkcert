@@ -91,13 +91,18 @@ func (m *mkcert) verifyRetirementServices(state rotationState, report *projectTL
 }
 
 func projectRetirementScope(plan projectPlan) (string, error) {
-	var targets [][4]string
+	var targets [][]string
 	for _, pair := range plan.pairs {
 		for _, endpoint := range pair.endpoints {
-			targets = append(targets, [4]string{pair.id, pair.output.file, endpoint.address, endpoint.name})
+			target := []string{pair.id, pair.output.file, endpoint.address, endpoint.name}
+			if endpoint.clientEntry != "" {
+				client := plan.clients[endpoint.clientEntry]
+				target = append(target, endpoint.clientEntry, client.file, client.keyFile, endpoint.healthPath)
+			}
+			targets = append(targets, target)
 		}
 	}
-	slices.SortFunc(targets, func(a, b [4]string) int { return slices.Compare(a[:], b[:]) })
+	slices.SortFunc(targets, slices.Compare[[]string])
 	data, err := json.Marshal(targets)
 	if err != nil {
 		return "", err

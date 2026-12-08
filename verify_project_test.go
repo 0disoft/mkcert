@@ -144,6 +144,11 @@ func TestProjectEndpointConfiguration(t *testing.T) {
 		{"bad server name", "2", `,"endpoints":[{"address":"localhost:8443","server_name":"*.dev.test"}]`, "server_name"},
 		{"empty server name", "2", `,"endpoints":[{"address":"localhost:8443","server_name":""}]`, "server_name"},
 		{"unknown field", "2", `,"endpoints":[{"address":"localhost:8443","insecure":true}]`, "unknown field"},
+		{"mTLS in version 2", "2", `,"endpoints":[{"address":"localhost:8443","client_entry":"web","health_path":"/ready"}]`, "require project schema_version 3"},
+		{"missing health path", "3", `,"endpoints":[{"address":"localhost:8443","client_entry":"web"}]`, "client_entry and health_path are required together"},
+		{"external health URL", "3", `,"endpoints":[{"address":"localhost:8443","client_entry":"web","health_path":"https://other.test/ready"}]`, "health_path must be an absolute URL path"},
+		{"health query", "3", `,"endpoints":[{"address":"localhost:8443","client_entry":"web","health_path":"/ready?check=true"}]`, "health_path must be an absolute URL path"},
+		{"server-only client entry", "3", `,"endpoints":[{"address":"localhost:8443","client_entry":"web","health_path":"/ready"}]`, "must reference an entry with client: true"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := `{"schema_version":` + tc.version + `,"entries":[` + first + `,` + second + tc.field + `}]}`

@@ -85,7 +85,7 @@ const advancedUsage = `Advanced options:
 	    Inspect local trust and report reasons and suggested next steps.
 	-diagnose -config FILE [-entry ID]... [-live [-timeout DURATION]] [-json]
 	    Inspect trust and project PEM files together. Add -live to check the
-	    running TLS endpoints declared by a version 2 project.
+	    running TLS endpoints declared by a version 2 or 3 project.
 
 	-install -repair-macos-trust
 	    Complete a legacy default-only trust entry for the local CA on macOS.
@@ -98,10 +98,10 @@ const advancedUsage = `Advanced options:
 	    certificate with a project output. The default network timeout is 5s.
 
 	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
-	                [-ca-bundle FILE -sha256 FINGERPRINT]
-	    Verify the TLS endpoints declared in a version 2 project against the
-	    active CA and their issued leaf certificates. Supply a public CA bundle
-	    and a pinned CA fingerprint to verify independently of CAROOT.
+	                [-ca-bundle FILE -sha256 FINGERPRINT] [-mtls] [-wait]
+	    Verify project TLS endpoints against the active CA or a pinned public
+	    CA. Add -mtls to use version 3 client credentials and health paths.
+	    Add -wait to wait for refused connections or stale server certificates.
 	    The shared timeout is 5s by default.
 
 	[-plan] -trust-ca FILE -sha256 FINGERPRINT [-json]
@@ -113,7 +113,7 @@ const advancedUsage = `Advanced options:
 	-rotate-ca ACTION [-next-caroot DIR] [-sha256 FINGERPRINT] [-json]
 	-rotate-ca status [-check-trust] [-json]
 	-rotate-ca migrate [-json]
-	-rotate-ca retire -sha256 FINGERPRINT [-config FILE [-entry ID]... [-timeout DURATION]] [-json]
+	-rotate-ca retire -sha256 FINGERPRINT [-config FILE [-entry ID]... [-timeout DURATION] [-mtls]] [-json]
 	    Prepare, inspect, activate, roll back, or retire a local CA rotation.
 
 	-CAROOT
@@ -181,6 +181,7 @@ type mkcert struct {
 	exportOverlap                                  bool
 	verifyTLSAddress                               string
 	verifyProject                                  bool
+	verifyMTLS, verifyWait                         bool
 	verifyCABundle                                 string
 	verifyTLSTimeout                               time.Duration
 	days                                           int

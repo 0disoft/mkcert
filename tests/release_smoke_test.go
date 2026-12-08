@@ -288,14 +288,53 @@ func TestReleaseArtifact(t *testing.T) {
 	var portable struct {
 		Status     string
 		ExpectedCA string `json:"expected_ca_fingerprint_sha256"`
+		Results    []struct{ Attempts int }
 	}
 	decode(run(unusedCAROOT, "unused-by-verification", "-verify-project", "-config", verifyConfig,
-		"-entry", "web", "-ca-bundle", publicBundle, "-sha256", publicSHA, "-json"), &portable)
-	if portable.Status != "verified" || portable.ExpectedCA != publicSHA {
+		"-entry", "web", "-ca-bundle", publicBundle, "-sha256", publicSHA, "-wait", "-json"), &portable)
+	if portable.Status != "verified" || portable.ExpectedCA != publicSHA || len(portable.Results) != 1 || portable.Results[0].Attempts != 1 {
 		t.Fatalf("unexpected portable verification result: %+v", portable)
 	}
 	if _, err := os.Stat(unusedCAROOT); !os.IsNotExist(err) {
 		t.Fatalf("portable verification changed CAROOT: %v", err)
+	}
+	clientFile, clientKey := filepath.Join(workdir, "operator.pem"), filepath.Join(workdir, "operator-key.pem")
+	run(caroot, "none", "-ecdsa", "-client", "-cert-file", clientFile, "-key-file", clientKey, "operator.dev.test")
+	clientCAs := x509.NewCertPool()
+	if !clientCAs.AppendCertsFromPEM(publicPEM) {
+		t.Fatal("could not load the smoke test client CA")
+	}
+	mtlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/ready" || len(r.TLS.VerifiedChains) == 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	mtlsServer.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, ClientCAs: clientCAs, ClientAuth: tls.RequireAndVerifyClientCert}
+	mtlsServer.StartTLS()
+	t.Cleanup(mtlsServer.Close)
+	mtlsConfig := filepath.Join(workdir, "verify-mtls.json")
+	mtlsData := fmt.Sprintf(`{"schema_version":3,"entries":[
+		{"id":"web","names":["localhost"],"cert_file":"localhost.pem","key_file":"unmounted/localhost-key.pem",
+		 "endpoints":[{"address":%q,"server_name":"localhost","client_entry":"operator","health_path":"/ready"}]},
+		{"id":"operator","names":["operator.dev.test"],"client":true,"cert_file":"operator.pem","key_file":"operator-key.pem"}
+	]}`, mtlsServer.Listener.Addr().String())
+	if err := os.WriteFile(mtlsConfig, []byte(mtlsData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var mtlsReport struct {
+		Status  string
+		Results []struct {
+			Client     string `json:"client_entry"`
+			HTTPStatus int    `json:"http_status"`
+		}
+	}
+	decode(run(unusedCAROOT, "unused-by-verification", "-verify-project", "-config", mtlsConfig, "-entry", "web",
+		"-ca-bundle", publicBundle, "-sha256", publicSHA, "-mtls", "-json"), &mtlsReport)
+	if mtlsReport.Status != "verified" || len(mtlsReport.Results) != 1 || mtlsReport.Results[0].Client != "operator" ||
+		mtlsReport.Results[0].HTTPStatus != http.StatusNoContent {
+		t.Fatalf("unexpected mTLS smoke result: %+v", mtlsReport)
 	}
 	var bundle struct {
 		SchemaVersion int    `json:"schema_version"`

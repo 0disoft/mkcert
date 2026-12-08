@@ -88,6 +88,8 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.exportOverlap, "overlap", false, "")
 	flags.StringVar(&command.verifyTLSAddress, "verify-tls", "", "")
 	flags.BoolVar(&command.verifyProject, "verify-project", false, "")
+	flags.BoolVar(&command.verifyMTLS, "mtls", false, "")
+	flags.BoolVar(&command.verifyWait, "wait", false, "")
 	flags.StringVar(&command.verifyCABundle, "ca-bundle", "", "")
 	flags.DurationVar(&command.verifyTLSTimeout, "timeout", 5*time.Second, "")
 	flags.StringVar(&command.publicTrustFile, "trust-ca", "", "")
@@ -113,6 +115,12 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 	}
 	if supplied["ca-bundle"] {
 		return fmt.Errorf("-ca-bundle requires -verify-project")
+	}
+	if supplied["wait"] {
+		return fmt.Errorf("-wait requires -verify-project")
+	}
+	if supplied["mtls"] && !supplied["rotate-ca"] {
+		return fmt.Errorf("-mtls requires -verify-project or -rotate-ca retire with -config FILE")
 	}
 	projectDiagnosis := c.diagnoseMode && supplied["config"]
 	if supplied["verify-tls"] || (supplied["timeout"] && !supplied["rotate-ca"] && !projectDiagnosis) {
@@ -337,7 +345,7 @@ func (c *cliCommand) validateProjectVerification(supplied map[string]bool) error
 	}
 	for name := range supplied {
 		switch name {
-		case "verify-project", "config", "entry", "timeout", "json", "ca-bundle", "sha256":
+		case "verify-project", "config", "entry", "timeout", "json", "ca-bundle", "sha256", "mtls", "wait":
 		default:
 			return fmt.Errorf("-%s cannot be combined with -verify-project", name)
 		}
@@ -393,8 +401,8 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 			if c.expectedSHA256 == "" {
 				return fmt.Errorf("-rotate-ca retire requires the old CA's -sha256 fingerprint")
 			}
-			allowed = append(allowed, "sha256", "config", "entry", "timeout")
-			if c.configFile == "" && (supplied["config"] || supplied["entry"] || supplied["timeout"]) {
+			allowed = append(allowed, "sha256", "config", "entry", "timeout", "mtls")
+			if c.configFile == "" && (supplied["config"] || supplied["entry"] || supplied["timeout"] || supplied["mtls"]) {
 				return fmt.Errorf("retirement TLS verification requires -config FILE")
 			}
 			if c.verifyTLSTimeout <= 0 {

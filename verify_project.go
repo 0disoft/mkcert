@@ -2,18 +2,22 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"sync"
+	"time"
 )
 
 const projectTLSWorkers = 4
 
 type projectTLSEndpoint struct {
-	label string
+	label       string
+	clientEntry string
+	healthPath  string
 	tlsEndpoint
 }
 
@@ -35,7 +39,18 @@ func prepareProjectTLSEndpoints(config projectEndpointList) ([]projectTLSEndpoin
 				}
 			}
 		}
-		endpoints = append(endpoints, projectTLSEndpoint{label: target.Address, tlsEndpoint: endpoint})
+		result := projectTLSEndpoint{label: target.Address, tlsEndpoint: endpoint}
+		if target.ClientEntry != nil || target.HealthPath != nil {
+			if target.ClientEntry == nil || *target.ClientEntry == "" || target.HealthPath == nil {
+				return nil, fmt.Errorf("endpoint %d: client_entry and health_path are required together", i+1)
+			}
+			result.clientEntry = *target.ClientEntry
+			result.healthPath, err = projectHealthPath(*target.HealthPath)
+			if err != nil {
+				return nil, fmt.Errorf("endpoint %d: %w", i+1, err)
+			}
+		}
+		endpoints = append(endpoints, result)
 	}
 	return endpoints, nil
 }
@@ -52,6 +67,7 @@ type projectTLSReport struct {
 type pendingProjectTLSCheck struct {
 	endpoint    tlsEndpoint
 	resultIndex int
+	client      *tls.Certificate
 }
 
 func (m *mkcert) runProjectTLSVerification(stdout io.Writer) error {
@@ -77,6 +93,16 @@ func writeProjectTLSReport(stdout io.Writer, report projectTLSReport) error {
 		}
 		if result.Detail != "" {
 			if _, err := fmt.Fprintf(stdout, "    %s\n", result.Detail); err != nil {
+				return err
+			}
+		}
+		if result.ClientEntry != "" {
+			if _, err := fmt.Fprintf(stdout, "    Client entry %q, health path %q\n", result.ClientEntry, result.HealthPath); err != nil {
+				return err
+			}
+		}
+		if result.Attempts > 0 {
+			if _, err := fmt.Fprintf(stdout, "    Attempts %d\n", result.Attempts); err != nil {
 				return err
 			}
 		}
@@ -125,11 +151,11 @@ func (m *mkcert) prepareProjectTLSVerification(publicOnly bool) (projectPlan, er
 	if err != nil {
 		return projectPlan{}, fmt.Errorf("validate project configuration: %w", err)
 	}
-	if plan.version != 2 {
+	if plan.version < 2 {
 		if m.verifyProject {
-			return projectPlan{}, fmt.Errorf("-verify-project requires project schema_version 2")
+			return projectPlan{}, fmt.Errorf("-verify-project requires project schema_version 2 or 3")
 		}
-		return projectPlan{}, fmt.Errorf("project TLS verification requires project schema_version 2")
+		return projectPlan{}, fmt.Errorf("project TLS verification requires project schema_version 2 or 3")
 	}
 	if err := plan.validateTLSEndpoints(len(m.projectEntries) != 0); err != nil {
 		return projectPlan{}, err
@@ -153,27 +179,48 @@ func (plan *projectPlan) validateTLSEndpoints(requireEach bool) error {
 
 func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, roots *x509.CertPool, report *projectTLSReport) error {
 	var pending []pendingProjectTLSCheck
+	type clientResult struct {
+		cert *tls.Certificate
+		err  error
+	}
+	clients := make(map[string]clientResult)
 	for _, pair := range plan.pairs {
 		if len(pair.endpoints) == 0 {
 			continue
 		}
-		certPath, sha, err := plan.loadLeaf(pair.output)
+		certPath, sha, leafErr := plan.loadLeaf(pair.output)
 		for _, endpoint := range pair.endpoints {
 			result := tlsVerificationResult{
 				Endpoint: endpoint.label, ServerName: endpoint.name, Status: "failed",
 				ProjectID: pair.id, ProjectCert: certPath, ProjectSHA256: sha,
+				ClientEntry: endpoint.clientEntry, HealthPath: endpoint.healthPath,
 			}
-			if err != nil {
-				result.ReasonCode, result.Detail = "project_certificate_unavailable", err.Error()
-			} else {
-				pending = append(pending, pendingProjectTLSCheck{endpoint.tlsEndpoint, len(report.Results)})
+			check := pendingProjectTLSCheck{endpoint: endpoint.tlsEndpoint, resultIndex: len(report.Results)}
+			switch {
+			case leafErr != nil:
+				result.ReasonCode, result.Detail = "project_certificate_unavailable", leafErr.Error()
+			case endpoint.clientEntry != "" && !m.verifyMTLS:
+				result.ReasonCode, result.Detail = "mtls_not_enabled", "rerun with -mtls to present the configured client certificate"
+			case endpoint.clientEntry != "":
+				client, known := clients[endpoint.clientEntry]
+				if !known {
+					client.cert, client.err = plan.loadTLSClient(endpoint.clientEntry, roots)
+					clients[endpoint.clientEntry] = client
+				}
+				if client.err != nil {
+					result.ReasonCode, result.Detail = "client_certificate_unavailable", client.err.Error()
+				}
+				check.client = client.cert
+			}
+			if result.ReasonCode == "" {
+				pending = append(pending, check)
 			}
 			report.Results = append(report.Results, result)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), m.verifyTLSTimeout)
 	defer cancel()
-	verifyProjectTLSChecks(ctx, roots, pending, report.Results)
+	verifyProjectTLSChecks(ctx, roots, pending, report.Results, m.verifyWait)
 	failures := 0
 	for _, result := range report.Results {
 		if result.Status != "verified" {
@@ -188,22 +235,60 @@ func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, roots *x509.CertPool, re
 	return nil
 }
 
-func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending []pendingProjectTLSCheck, results []tlsVerificationResult) {
-	jobs := make(chan pendingProjectTLSCheck)
-	var workers sync.WaitGroup
-	for range min(projectTLSWorkers, len(pending)) {
-		workers.Go(func() {
-			for check := range jobs {
-				result := &results[check.resultIndex]
-				if err := verifyTLSEndpoint(ctx, check.endpoint, roots, result); err != nil {
-					result.Detail = err.Error()
+func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending []pendingProjectTLSCheck, results []tlsVerificationResult, wait bool) {
+	const retryInterval = 100 * time.Millisecond
+	for len(pending) != 0 {
+		// Finish the round before retrying so a refused endpoint cannot keep
+		// another configured endpoint from getting its first attempt.
+		var retry []bool
+		if wait {
+			retry = make([]bool, len(pending))
+		}
+		count := min(projectTLSWorkers, len(pending))
+		var workers sync.WaitGroup
+		for worker := range count {
+			workers.Go(func() {
+				for i := worker; i < len(pending); i += count {
+					check := pending[i]
+					result := &results[check.resultIndex]
+					if wait && ctx.Err() == nil {
+						result.Attempts++
+					} else if result.Attempts != 0 {
+						// The deadline expired before this retry could start.
+						continue
+					}
+					result.ReasonCode, result.Detail, result.ServerSHA256 = "", "", ""
+					result.NotBefore, result.NotAfter, result.HTTPStatus = nil, nil, 0
+					if err := verifyTLSEndpoint(ctx, check.endpoint, roots, check.client, result); err != nil {
+						result.Detail = err.Error()
+						if wait {
+							retry[i] = result.ReasonCode == "certificate_mismatch" ||
+								(result.ReasonCode == "connection_failed" && errors.Is(err, connectionRefused))
+						}
+					}
 				}
+			})
+		}
+		workers.Wait()
+		if !wait || ctx.Err() != nil {
+			return
+		}
+		next := pending[:0]
+		for i, check := range pending {
+			if retry[i] {
+				next = append(next, check)
 			}
-		})
+		}
+		pending = next
+		if len(pending) == 0 {
+			return
+		}
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
-	for _, check := range pending {
-		jobs <- check
-	}
-	close(jobs)
-	workers.Wait()
 }

@@ -73,6 +73,10 @@ type tlsVerificationResult struct {
 	ProjectID     string     `json:"project_id,omitempty"`
 	ProjectCert   string     `json:"project_cert_file,omitempty"`
 	ProjectSHA256 string     `json:"project_fingerprint_sha256,omitempty"`
+	ClientEntry   string     `json:"client_entry,omitempty"`
+	HealthPath    string     `json:"health_path,omitempty"`
+	HTTPStatus    int        `json:"http_status,omitempty"`
+	Attempts      int        `json:"attempts,omitempty"`
 	Detail        string     `json:"detail,omitempty"`
 }
 
@@ -128,7 +132,7 @@ func (m *mkcert) verifyTLSServer(report *tlsVerificationResult) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), m.verifyTLSTimeout)
 	defer cancel()
-	return verifyTLSEndpoint(ctx, endpoint, roots, report)
+	return verifyTLSEndpoint(ctx, endpoint, roots, nil, report)
 }
 
 func (m *mkcert) loadTLSRoots() (*x509.CertPool, error) {
@@ -147,7 +151,7 @@ func (m *mkcert) loadTLSRoots() (*x509.CertPool, error) {
 	return roots, nil
 }
 
-func verifyTLSEndpoint(ctx context.Context, endpoint tlsEndpoint, roots *x509.CertPool, report *tlsVerificationResult) error {
+func verifyTLSEndpoint(ctx context.Context, endpoint tlsEndpoint, roots *x509.CertPool, clientCert *tls.Certificate, report *tlsVerificationResult) error {
 	if err := ctx.Err(); err != nil {
 		report.ReasonCode = tlsErrorReason(err, "connection_failed")
 		return err
@@ -159,24 +163,66 @@ func verifyTLSEndpoint(ctx context.Context, endpoint tlsEndpoint, roots *x509.Ce
 		return err
 	}
 	defer conn.Close()
-	client := tls.Client(conn, &tls.Config{
+	config := &tls.Config{
 		RootCAs: roots, ServerName: endpoint.name,
 		MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"},
-	})
+	}
+	clientRequested := false
+	if clientCert != nil {
+		config.NextProtos = []string{"http/1.1"}
+		// Check the exact server leaf during the handshake, before Go
+		// answers a client certificate request with project credentials.
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			return verifyProjectLeaf(state.PeerCertificates[0], report)
+		}
+		config.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			clientRequested = true
+			if err := request.SupportsCertificate(clientCert); err != nil {
+				return nil, fmt.Errorf("configured client certificate is not supported by the server: %w", err)
+			}
+			return clientCert, nil
+		}
+	}
+	client := tls.Client(conn, config)
 	if err := client.HandshakeContext(ctx); err != nil {
-		report.ReasonCode = tlsErrorReason(err, "tls_failed")
+		if report.ReasonCode != "certificate_mismatch" {
+			fallback := "tls_failed"
+			if clientRequested {
+				fallback = "client_auth_failed"
+			}
+			report.ReasonCode = tlsErrorReason(err, fallback)
+		}
 		var verification *tls.CertificateVerificationError
 		if errors.As(err, &verification) && len(verification.UnverifiedCertificates) != 0 {
 			report.setPeer(verification.UnverifiedCertificates[0])
 		}
 		return err
 	}
-	report.setPeer(client.ConnectionState().PeerCertificates[0])
+	if err := verifyProjectLeaf(client.ConnectionState().PeerCertificates[0], report); err != nil {
+		return err
+	}
+	if clientCert != nil {
+		if !clientRequested {
+			report.ReasonCode = "client_certificate_not_requested"
+			return fmt.Errorf("server did not request a TLS client certificate")
+		}
+		status, err := verifyTLSHealth(ctx, client, endpoint, report.HealthPath)
+		report.HTTPStatus = status
+		if err != nil {
+			report.ReasonCode = tlsErrorReason(err, "health_check_failed")
+			return err
+		}
+	}
+	report.Status, report.ReasonCode = "verified", "ready"
+	return nil
+}
+
+func verifyProjectLeaf(cert *x509.Certificate, report *tlsVerificationResult) error {
+	report.setPeer(cert)
 	if report.ProjectSHA256 != "" && report.ServerSHA256 != report.ProjectSHA256 {
 		report.ReasonCode = "certificate_mismatch"
 		return fmt.Errorf("server presents a different certificate from project entry %q", report.ProjectID)
 	}
-	report.Status, report.ReasonCode = "verified", "ready"
 	return nil
 }
 

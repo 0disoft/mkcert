@@ -64,8 +64,8 @@ func needsTrustAction(store diagnosisStore) bool {
 func (m *mkcert) diagnoseProjectTLS(plan projectPlan, session *issuanceSession, ca diagnosisCA) (*projectTLSReport, error) {
 	report := &projectTLSReport{SchemaVersion: 1, Status: "skipped", Results: []tlsVerificationResult{}}
 	var err error
-	if plan.version != 2 {
-		err = fmt.Errorf("-live requires project schema_version 2")
+	if plan.version < 2 {
+		err = fmt.Errorf("-live requires project schema_version 2 or 3")
 	} else {
 		err = plan.validateTLSEndpoints(false)
 	}

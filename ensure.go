@@ -232,6 +232,11 @@ type existingPair struct {
 }
 
 func readExistingPair(paths []string) (existingPair, error) {
+	pair, reason, err := readPEMPair(paths)
+	return existingPair{leaf: pair.Leaf, reason: reason}, err
+}
+
+func readPEMPair(paths []string) (tls.Certificate, string, error) {
 	var data [2][]byte
 	var found [2]bool
 	for i, path := range paths {
@@ -240,7 +245,7 @@ func readExistingPair(paths []string) (existingPair, error) {
 			continue
 		}
 		if err != nil {
-			return existingPair{}, fmt.Errorf("read existing PEM %q: %w", path, err)
+			return tls.Certificate{}, "", fmt.Errorf("read existing PEM %q: %w", path, err)
 		}
 		block, rest := pem.Decode(bytes.TrimSpace(content))
 		if block != nil && len(bytes.TrimSpace(rest)) == 0 {
@@ -250,25 +255,24 @@ func readExistingPair(paths []string) (existingPair, error) {
 	}
 	switch {
 	case !found[0] && !found[1]:
-		return existingPair{reason: "pair_missing"}, nil
+		return tls.Certificate{}, "pair_missing", nil
 	case !found[0] || !found[1]:
-		return existingPair{reason: "pair_incomplete"}, nil
+		return tls.Certificate{}, "pair_incomplete", nil
 	case data[0] == nil || data[1] == nil:
-		return existingPair{reason: "pair_invalid"}, nil
+		return tls.Certificate{}, "pair_invalid", nil
 	}
 	pair, err := tls.X509KeyPair(data[0], data[1])
 	if err != nil {
-		return existingPair{reason: "pair_invalid"}, nil
+		return tls.Certificate{}, "pair_invalid", nil
 	}
-	leaf := pair.Leaf
-	if leaf == nil {
+	if pair.Leaf == nil {
 		// GODEBUG can disable tls.X509KeyPair's parsed certificate result.
-		leaf, err = x509.ParseCertificate(pair.Certificate[0])
+		pair.Leaf, err = x509.ParseCertificate(pair.Certificate[0])
 		if err != nil {
-			return existingPair{reason: "pair_invalid"}, nil
+			return tls.Certificate{}, "pair_invalid", nil
 		}
 	}
-	return existingPair{leaf: leaf}, nil
+	return pair, "", nil
 }
 
 func certificateReuseReason(leaf, wanted, ca *x509.Certificate, roots *x509.CertPool, days int, ecdsaKey bool) string {

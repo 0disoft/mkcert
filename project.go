@@ -34,8 +34,10 @@ type projectEntry struct {
 }
 
 type projectEndpoint struct {
-	Address    string  `json:"address"`
-	ServerName *string `json:"server_name,omitempty"`
+	Address     string  `json:"address"`
+	ServerName  *string `json:"server_name,omitempty"`
+	ClientEntry *string `json:"client_entry,omitempty"`
+	HealthPath  *string `json:"health_path,omitempty"`
 }
 
 type projectEndpointList []projectEndpoint
@@ -64,6 +66,8 @@ type projectPair struct {
 type projectPlan struct {
 	version    int
 	pairs      []projectPair
+	dir        string
+	clients    map[string]certificateOutput
 	validator  outputPathValidator
 	publicOnly bool
 }
@@ -89,8 +93,8 @@ func readProject(path string) (projectConfig, error) {
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
 		return config, fmt.Errorf("expected one JSON object")
 	}
-	if config.SchemaVersion != 1 && config.SchemaVersion != 2 {
-		return config, fmt.Errorf("unsupported schema_version %d, expected 1 or 2", config.SchemaVersion)
+	if config.SchemaVersion < 1 || config.SchemaVersion > 3 {
+		return config, fmt.Errorf("unsupported schema_version %d, expected 1, 2, or 3", config.SchemaVersion)
 	}
 	if len(config.Entries) == 0 {
 		return config, fmt.Errorf("entries must include at least one certificate")
@@ -99,6 +103,15 @@ func readProject(path string) (projectConfig, error) {
 		for _, entry := range config.Entries {
 			if len(entry.Endpoints) != 0 {
 				return config, fmt.Errorf("entry %q: endpoints require project schema_version 2", entry.ID)
+			}
+		}
+	}
+	if config.SchemaVersion == 2 {
+		for _, entry := range config.Entries {
+			for _, endpoint := range entry.Endpoints {
+				if endpoint.ClientEntry != nil || endpoint.HealthPath != nil {
+					return config, fmt.Errorf("entry %q: client_entry and health_path require project schema_version 3", entry.ID)
+				}
 			}
 		}
 	}
@@ -217,6 +230,10 @@ func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, error) {
 	}
 	ids := make(map[string]bool, len(config.Entries))
 	pairs := make([]projectPair, 0, len(config.Entries))
+	var clients map[string]certificateOutput
+	if config.SchemaVersion == 3 {
+		clients = make(map[string]certificateOutput)
+	}
 	for i, entry := range config.Entries {
 		if entry.ID == "" || strings.TrimSpace(entry.ID) != entry.ID {
 			return projectPlan{}, fmt.Errorf("entry %d must have a nonempty id without surrounding whitespace", i+1)
@@ -233,16 +250,41 @@ func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, error) {
 		if included {
 			pairs = append(pairs, pair)
 		}
+		if clients != nil && entry.Client {
+			clients[entry.ID] = pair.output
+		}
 	}
 	for _, id := range m.projectEntries {
 		if !ids[id] {
 			return projectPlan{}, fmt.Errorf("unknown project entry id %q", id)
 		}
 	}
+	if clients != nil {
+		for _, entry := range config.Entries {
+			for _, endpoint := range entry.Endpoints {
+				if endpoint.ClientEntry != nil {
+					if _, ok := clients[*endpoint.ClientEntry]; !ok {
+						return projectPlan{}, fmt.Errorf("entry %q: client_entry %q must reference an entry with client: true", entry.ID, *endpoint.ClientEntry)
+					}
+				}
+			}
+		}
+	}
 	// Keep the resolved CA scope, but refresh directory observations before
 	// consuming any output. Apply also revalidates under its output locks.
 	clear(validator.parents)
-	return projectPlan{version: config.SchemaVersion, pairs: pairs, validator: validator, publicOnly: publicOnly}, nil
+	return projectPlan{version: config.SchemaVersion, pairs: pairs, dir: dir, clients: clients, validator: validator, publicOnly: publicOnly}, nil
+}
+
+func inspectProjectFile(validator *outputPathValidator, dir, path string) (string, os.FileInfo, error) {
+	resolved, info, err := validator.inspect(path)
+	if err != nil {
+		return "", nil, err
+	}
+	if rel, err := filepath.Rel(dir, resolved); err != nil || !filepath.IsLocal(rel) {
+		return "", nil, fmt.Errorf("resolved output %q is outside the project directory", resolved)
+	}
+	return resolved, info, nil
 }
 
 func prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex, publicOnly, included bool) (projectPair, error) {
@@ -281,13 +323,9 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 		}
 	}
 	for _, outputPath := range outputs[:inspected] {
-		path, info, err := validator.inspect(*outputPath)
+		path, info, err := inspectProjectFile(validator, dir, *outputPath)
 		if err != nil {
 			return projectPair{}, err
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil || !filepath.IsLocal(rel) {
-			return projectPair{}, fmt.Errorf("resolved output %q is outside the project directory", path)
 		}
 		if err := paths.add(path, owner, info); err != nil {
 			return projectPair{}, err

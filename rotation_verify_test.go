@@ -123,3 +123,62 @@ func TestVerifiedRetirementRechecksSnapshotUnderLock(t *testing.T) {
 		})
 	}
 }
+
+func TestMTLSRetirementGateDoesNotRetireOnFailedHealth(t *testing.T) {
+	f := makeMTLSFixture(t)
+	old, oldFile := newTestPublicCA(t)
+	state := rotationTestState(t, filepath.Dir(oldFile), fingerprint(old.Raw), f.ca, fingerprint(f.root.Raw))
+	state.Version, state.Phase, state.BaseDir = 2, "active", state.OldDir
+	state.Generation, state.Revision = 1, 1
+	if err := state.save(); err != nil {
+		t.Fatal(err)
+	}
+	server := f.serve(t, &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	f.pointTo(t, server, "/ready")
+	t.Setenv("CAROOT", state.BaseDir)
+	args := []string{"-rotate-ca", "retire", "-sha256", state.OldSHA256, "-config", f.configPath, "-entry", "web", "-json"}
+	for _, reason := range []string{"mtls_not_enabled", "health_check_failed"} {
+		raw, runErr := runProjectCLI(args...)
+		var report rotationReport
+		if err := json.Unmarshal(raw, &report); err != nil || runErr == nil || report.Phase != "active" ||
+			report.ServiceVerification == nil || len(report.ServiceVerification.Results) != 1 ||
+			report.ServiceVerification.Results[0].ReasonCode != reason {
+			t.Fatalf("expected gated retirement %q: %s (%v, %v)", reason, raw, runErr, err)
+		}
+		persisted, err := loadRotation(state.BaseDir)
+		if err != nil || persisted.Phase != "active" || persisted.RetirementScope != "" {
+			t.Fatalf("failed verification changed the retirement state: %+v (%v)", persisted, err)
+		}
+		if _, err := os.Stat(filepath.Join(state.OldDir, rotationRetirementName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed verification wrote a retirement outcome: %v", err)
+		}
+		args = append(args, "-mtls")
+	}
+}
+
+func TestRetirementScopeIncludesMTLSInputsAndPreservesLegacyDigest(t *testing.T) {
+	endpoint := projectTLSEndpoint{tlsEndpoint: tlsEndpoint{address: "localhost:443", name: "localhost"}}
+	plan := projectPlan{pairs: []projectPair{{id: "web", output: certificateOutput{file: "server.pem"}, endpoints: []projectTLSEndpoint{endpoint}}},
+		clients: map[string]certificateOutput{"operator": {file: "client.pem", keyFile: "client-key.pem"}}}
+	legacy := fingerprint([]byte(`[["web","server.pem","localhost:443","localhost"]]`))
+	if scope, err := projectRetirementScope(plan); err != nil || scope != legacy {
+		t.Fatalf("legacy retirement scope changed: %q (%v)", scope, err)
+	}
+	target := &plan.pairs[0].endpoints[0]
+	target.clientEntry, target.healthPath = "operator", "/ready"
+	original, err := projectRetirementScope(plan)
+	if err != nil || original == legacy {
+		t.Fatalf("missing mTLS retirement scope: %q (%v)", original, err)
+	}
+	target.healthPath = "/different"
+	if scope, err := projectRetirementScope(plan); err != nil || scope == original {
+		t.Fatalf("health path did not change the retirement scope: %q (%v)", scope, err)
+	}
+	target.healthPath = "/ready"
+	plan.clients["operator"] = certificateOutput{file: "client.pem", keyFile: "different-key.pem"}
+	if scope, err := projectRetirementScope(plan); err != nil || scope == original {
+		t.Fatalf("client key path did not change the retirement scope: %q (%v)", scope, err)
+	}
+}
