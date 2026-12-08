@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -165,6 +166,75 @@ func TestProjectOutputAliases(t *testing.T) {
 				t.Fatalf("invalid output changed CAROOT: %v", err)
 			}
 		})
+	}
+}
+
+func TestProjectHardlinkCollisionIncludesUnselectedPairs(t *testing.T) {
+	dir, _ := setupIssuance(t)
+	path := filepath.Join(dir, "project.json")
+	config := projectConfig{SchemaVersion: 1, Entries: []projectEntry{
+		{ID: "web", Names: []string{"web.test"}, CertFile: "web.pem", KeyFile: "web-key.pem"},
+		{ID: "api", Names: []string{"api.test"}, CertFile: "api.pem", KeyFile: "api-key.pem"},
+	}}
+	writeTestProject(t, path, config)
+	if err := os.WriteFile(filepath.Join(dir, "web-key.pem"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, "web-key.pem"), filepath.Join(dir, "api.pem")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runProjectCLI("-check", "-config", path, "-entry", "web"); err == nil ||
+		!strings.Contains(err.Error(), "conflicts with entry \"web\" path") {
+		t.Fatalf("unselected hardlink collision was missed: %v", err)
+	}
+}
+
+func TestLargeProjectCheckKeepsConfigurationOrder(t *testing.T) {
+	dir, _ := setupIssuance(t)
+	certFile, keyFile := filepath.Join(dir, "sample.pem"), filepath.Join(dir, "sample-key.pem")
+	if _, err := runProjectCLI("-ecdsa", "-cert-file", certFile, "-key-file", keyFile, "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	cert, key := readTestFile(t, certFile), readTestFile(t, keyFile)
+	const count = 72
+	config := projectConfig{SchemaVersion: 2, Entries: make([]projectEntry, 0, count)}
+	for i := range count {
+		id := fmt.Sprintf("entry-%d", count-i)
+		entry := projectEntry{ID: id, Names: []string{"localhost"}, CertFile: id + ".pem", KeyFile: id + "-key.pem", ECDSA: true}
+		config.Entries = append(config.Entries, entry)
+		if i%3 == 0 {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, entry.CertFile), cert, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if i%3 == 2 {
+			if err := os.WriteFile(filepath.Join(dir, entry.KeyFile), key, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	path := filepath.Join(dir, "project.json")
+	writeTestProject(t, path, config)
+	before, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, runErr := runProjectCLI("-check", "-config", path, "-json")
+	var report projectResult
+	if err := json.Unmarshal(raw, &report); err != nil || !errors.Is(runErr, errProjectNeedsIssuance) || len(report.Entries) != count {
+		t.Fatalf("unexpected project check: entries=%d, decode error=%v, run error=%v", len(report.Entries), err, runErr)
+	}
+	wants := []struct{ action, reason string }{{"create", "pair_missing"}, {"renew", "pair_incomplete"}, {"reuse", "valid_pair"}}
+	for i, entry := range report.Entries {
+		want := wants[i%len(wants)]
+		if entry.ID != config.Entries[i].ID || entry.Action != want.action || entry.ReasonCode != want.reason {
+			t.Fatalf("entry %d: %+v, want %q %+v", i, entry, config.Entries[i].ID, want)
+		}
+	}
+	after, err := os.ReadDir(dir)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("project check changed directory entries: before=%d, after=%d, err=%v", len(before), len(after), err)
 	}
 }
 

@@ -34,6 +34,7 @@ const (
 	commandProjectCheck
 	commandStatus
 	commandDiagnose
+	commandProjectDiagnose
 	commandRepairTrust
 	commandUninstall
 	commandInstall
@@ -73,6 +74,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.version, "version", false, "")
 	flags.BoolVar(&command.statusMode, "status", false, "")
 	flags.BoolVar(&command.diagnoseMode, "diagnose", false, "")
+	flags.BoolVar(&command.diagnoseLive, "live", false, "")
 	flags.BoolVar(&command.jsonOutput, "json", false, "")
 	flags.BoolVar(&command.ensureMode, "ensure", false, "")
 	flags.BoolVar(&command.planMode, "plan", false, "")
@@ -108,7 +110,8 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 		c.action = commandVerifyProject
 		return c.validateProjectVerification(supplied)
 	}
-	if supplied["verify-tls"] || (supplied["timeout"] && !supplied["rotate-ca"]) {
+	projectDiagnosis := c.diagnoseMode && supplied["config"]
+	if supplied["verify-tls"] || (supplied["timeout"] && !supplied["rotate-ca"] && !projectDiagnosis) {
 		c.action = commandVerifyTLS
 		return c.validateTLSVerification(supplied)
 	}
@@ -118,6 +121,13 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 	}
 	if supplied["trust-ca"] || supplied["untrust-ca"] || supplied["rotate-ca"] || supplied["sha256"] || supplied["next-caroot"] || supplied["check-trust"] {
 		return c.validateCACommand(supplied)
+	}
+	if projectDiagnosis {
+		c.action = commandProjectDiagnose
+		return c.validateProjectDiagnosis(supplied)
+	}
+	if supplied["live"] {
+		return fmt.Errorf("-live requires -diagnose -config FILE")
 	}
 	if !supplied["config"] && (supplied["check"] || supplied["entry"]) {
 		return fmt.Errorf("-check and -entry require -config")
@@ -254,6 +264,29 @@ func (c *cliCommand) validateIssuance() error {
 	}
 	if c.days != 0 && (len(c.args) == 0 && c.csrPath == "" || c.uninstallMode || c.days < 0 || c.days > maxLeafDays) {
 		return fmt.Errorf("-days requires certificate issuance and must be between 1 and %d", maxLeafDays)
+	}
+	return nil
+}
+
+func (c *cliCommand) validateProjectDiagnosis(supplied map[string]bool) error {
+	if c.configFile == "" {
+		return fmt.Errorf("-config requires a project file")
+	}
+	if len(c.args) != 0 {
+		return fmt.Errorf("-diagnose -config does not take positional arguments")
+	}
+	for name := range supplied {
+		switch name {
+		case "diagnose", "config", "entry", "json", "live", "timeout":
+		default:
+			return fmt.Errorf("-%s cannot be combined with -diagnose -config", name)
+		}
+	}
+	if supplied["timeout"] && !c.diagnoseLive {
+		return fmt.Errorf("-timeout requires -live with -diagnose -config")
+	}
+	if c.verifyTLSTimeout <= 0 {
+		return fmt.Errorf("-timeout must be positive")
 	}
 	return nil
 }

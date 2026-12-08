@@ -147,6 +147,25 @@ func TestReleaseArtifact(t *testing.T) {
 	]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	var diagnosis struct {
+		SchemaVersion int `json:"schema_version"`
+		Status        string
+		Trust         struct {
+			CA struct {
+				ReasonCode string `json:"reason_code"`
+			}
+		}
+		Entries []struct{ ID, Action string }
+		TLS     json.RawMessage
+	}
+	// The released binary reports the valid web pair and the unissued API
+	// pair together. Diagnostic findings do not change the process exit code.
+	decode(run(caroot, "none", "-diagnose", "-config", config, "-json"), &diagnosis)
+	if diagnosis.SchemaVersion != 1 || diagnosis.Status != "action_required" || diagnosis.Trust.CA.ReasonCode != "ready" || len(diagnosis.TLS) != 0 ||
+		len(diagnosis.Entries) != 2 || diagnosis.Entries[0].ID != "web" || diagnosis.Entries[0].Action != "reuse" ||
+		diagnosis.Entries[1].ID != "api" || diagnosis.Entries[1].Action != "create" {
+		t.Fatalf("unexpected project diagnosis: %+v", diagnosis)
+	}
 	for _, tc := range []struct {
 		flags              []string
 		wantExit           int

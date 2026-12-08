@@ -8,7 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -108,9 +111,13 @@ type projectPath struct {
 }
 
 type projectPathIndex struct {
-	byPath   map[string]projectPath
-	existing []projectPath
+	byPath    map[string]projectPath
+	byFile    map[projectFileID]projectPath
+	existing  []projectPath
+	unindexed []projectPath
 }
+
+type projectFileID struct{ device, inode uint64 }
 
 func projectPathKey(path string) string {
 	return strings.Map(func(r rune) rune {
@@ -137,10 +144,26 @@ func (paths *projectPathIndex) add(path, owner string, info os.FileInfo) error {
 	}
 	current := projectPath{path, owner, info}
 	if info != nil {
-		for _, previous := range paths.existing {
+		candidates := paths.existing
+		id, indexed := identifyProjectFile(info)
+		if indexed {
+			if previous, found := paths.byFile[id]; found {
+				return fmt.Errorf("output %q conflicts with %s path %q", path, previous.owner, previous.path)
+			}
+			candidates = paths.unindexed
+		}
+		for _, previous := range candidates {
 			if os.SameFile(info, previous.info) {
 				return fmt.Errorf("output %q conflicts with %s path %q", path, previous.owner, previous.path)
 			}
+		}
+		if indexed {
+			if paths.byFile == nil {
+				paths.byFile = make(map[projectFileID]projectPath)
+			}
+			paths.byFile[id] = current
+		} else {
+			paths.unindexed = append(paths.unindexed, current)
 		}
 		paths.existing = append(paths.existing, current)
 	}
@@ -266,7 +289,7 @@ func (m *mkcert) runProject(action commandAction, selection trustSelection, stdo
 		return fmt.Errorf("validate project configuration: %w", err)
 	}
 	session := issuanceSession{root: m, selection: selection, project: true}
-	report := projectResult{SchemaVersion: 1, Mode: "apply", Entries: make([]issuanceResult, 0, len(plan.pairs))}
+	report := projectResult{SchemaVersion: 1, Mode: "apply"}
 	readOnly := action != commandProjectApply
 	switch action {
 	case commandProjectPlan:
@@ -274,14 +297,40 @@ func (m *mkcert) runProject(action commandAction, selection trustSelection, stdo
 	case commandProjectCheck:
 		report.Mode = "check"
 	}
-	var failures []error
-	needsIssuance := false
-	for _, pair := range plan.pairs {
+	report.Entries, err = plan.issuanceResults(&session, readOnly)
+	if m.jsonOutput {
+		err = errors.Join(err, writeIssuanceJSON(stdout, report))
+	} else {
+		for _, result := range report.Entries {
+			if writeErr := writeIssuanceResult(stdout, result); writeErr != nil {
+				err = errors.Join(err, writeErr)
+				break
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if action == commandProjectCheck && slices.ContainsFunc(report.Entries, requiresIssuance) {
+		return errProjectNeedsIssuance
+	}
+	return nil
+}
+
+func requiresIssuance(result issuanceResult) bool {
+	return result.Action == "create" || result.Action == "renew"
+}
+
+func (plan *projectPlan) issuanceResults(session *issuanceSession, readOnly bool) ([]issuanceResult, error) {
+	results := make([]issuanceResult, len(plan.pairs))
+	failures := make([]error, len(plan.pairs))
+	inspect := func(i int, validator *outputPathValidator, session *issuanceSession) {
+		pair := plan.pairs[i]
 		var decision pairDecision
 		var err error
 		if readOnly {
 			var paths []string
-			paths, err = inspectPairPaths(&plan.validator, pair.output, true)
+			paths, err = inspectPairPaths(validator, pair.output, true)
 			if err == nil {
 				decision, err = session.planPairAt(pair.spec, paths)
 			}
@@ -290,27 +339,35 @@ func (m *mkcert) runProject(action commandAction, selection trustSelection, stdo
 		}
 		result := reportPair(pair.output, decision, err)
 		result.ID = pair.id
-		report.Entries = append(report.Entries, result)
+		results[i] = result
 		if err != nil {
-			failures = append(failures, fmt.Errorf("entry %q: %w", pair.id, err))
+			failures[i] = fmt.Errorf("entry %q: %w", pair.id, err)
 		}
-		needsIssuance = needsIssuance || result.Action == "create" || result.Action == "renew"
 	}
-	if m.jsonOutput {
-		failures = append(failures, writeIssuanceJSON(stdout, report))
+	const minParallelPairs = 64
+	workers := min(4, runtime.GOMAXPROCS(0))
+	if !readOnly || len(plan.pairs) < minParallelPairs || workers < 2 {
+		for i := range plan.pairs {
+			inspect(i, &plan.validator, session)
+		}
 	} else {
-		for _, result := range report.Entries {
-			if err := writeIssuanceResult(stdout, result); err != nil {
-				failures = append(failures, err)
-				break
-			}
+		// Resolve the issuer before starting workers. The root pool is shared
+		// read-only and each worker has its own output directory cache.
+		if ca, _ := session.publicCA(false); ca != nil {
+			session.verificationRoots()
 		}
+		var group sync.WaitGroup
+		for worker := range workers {
+			group.Go(func() {
+				validator := plan.validator
+				validator.parents = make(map[string]string)
+				local := *session
+				for i := worker; i < len(plan.pairs); i += workers {
+					inspect(i, &validator, &local)
+				}
+			})
+		}
+		group.Wait()
 	}
-	if err := errors.Join(failures...); err != nil {
-		return err
-	}
-	if action == commandProjectCheck && needsIssuance {
-		return errProjectNeedsIssuance
-	}
-	return nil
+	return results, errors.Join(failures...)
 }

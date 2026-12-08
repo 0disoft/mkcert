@@ -83,6 +83,9 @@ const advancedUsage = `Advanced options:
 
 	-diagnose [-json]
 	    Inspect local trust and report reasons and suggested next steps.
+	-diagnose -config FILE [-entry ID]... [-live [-timeout DURATION]] [-json]
+	    Inspect trust and project PEM files together. Add -live to check the
+	    running TLS endpoints declared by a version 2 project.
 
 	-install -repair-macos-trust
 	    Complete a legacy default-only trust entry for the local CA on macOS.
@@ -168,6 +171,7 @@ const caLockName = ".mkcert-ca.lock"
 type mkcert struct {
 	installMode                                    bool
 	repairMacTrust                                 bool
+	diagnoseLive                                   bool
 	jsonOutput                                     bool
 	planMode                                       bool
 	configFile                                     string
@@ -246,6 +250,8 @@ func (m *mkcert) execute(action commandAction, args []string, stdout io.Writer) 
 		return m.status(stdout, selection, m.jsonOutput)
 	case commandDiagnose:
 		return m.diagnose(stdout, selection, m.jsonOutput)
+	case commandProjectDiagnose:
+		return m.runProjectDiagnosis(selection, stdout)
 	case commandUninstall:
 		found, err := m.loadCommandCA(false)
 		if err != nil {

@@ -110,17 +110,24 @@ func (m *mkcert) prepareProjectTLSVerification() (projectPlan, error) {
 		}
 		return projectPlan{}, fmt.Errorf("project TLS verification requires project schema_version 2")
 	}
+	if err := plan.validateTLSEndpoints(len(m.projectEntries) != 0); err != nil {
+		return projectPlan{}, err
+	}
+	return plan, nil
+}
+
+func (plan *projectPlan) validateTLSEndpoints(requireEach bool) error {
 	hasEndpoints := false
 	for _, pair := range plan.pairs {
-		if len(pair.endpoints) == 0 && len(m.projectEntries) != 0 {
-			return projectPlan{}, fmt.Errorf("entry %q has no TLS endpoints", pair.id)
+		if len(pair.endpoints) == 0 && requireEach {
+			return fmt.Errorf("entry %q has no TLS endpoints", pair.id)
 		}
 		hasEndpoints = hasEndpoints || len(pair.endpoints) != 0
 	}
 	if !hasEndpoints {
-		return projectPlan{}, fmt.Errorf("project declares no TLS endpoints")
+		return fmt.Errorf("project declares no TLS endpoints")
 	}
-	return plan, nil
+	return nil
 }
 
 func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, roots *x509.CertPool, report *projectTLSReport) error {

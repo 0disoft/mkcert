@@ -75,6 +75,7 @@ type issuanceSession struct {
 	selection     trustSelection
 	project       bool
 	ca            *x509.Certificate
+	roots         *x509.CertPool
 	publicChecked bool
 	publicErr     error
 	signer        crypto.Signer
@@ -85,11 +86,20 @@ func (s *issuanceSession) publicCA(create bool) (*x509.Certificate, error) {
 	if !s.publicChecked || (create && s.ca == nil && s.publicErr == nil) {
 		found, err := s.root.loadCommandCA(create)
 		s.publicChecked, s.publicErr = true, err
+		s.roots = nil
 		if found {
 			s.ca = s.root.caCert
 		}
 	}
 	return s.ca, s.publicErr
+}
+
+func (s *issuanceSession) verificationRoots() *x509.CertPool {
+	if s.roots == nil {
+		s.roots = x509.NewCertPool()
+		s.roots.AddCert(s.ca)
+	}
+	return s.roots
 }
 
 func (s *issuanceSession) prepareSigning() (crypto.Signer, error) {
@@ -261,7 +271,7 @@ func readExistingPair(paths []string) (existingPair, error) {
 	return existingPair{leaf: leaf}, nil
 }
 
-func certificateReuseReason(leaf, wanted, ca *x509.Certificate, days int, ecdsaKey bool) string {
+func certificateReuseReason(leaf, wanted, ca *x509.Certificate, roots *x509.CertPool, days int, ecdsaKey bool) string {
 	if leaf == nil || leaf.IsCA {
 		return "pair_invalid"
 	}
@@ -284,8 +294,6 @@ func certificateReuseReason(leaf, wanted, ca *x509.Certificate, days int, ecdsaK
 		return "key_type_changed"
 	}
 	now := wanted.NotBefore
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
 	if now.Before(leaf.NotBefore) {
 		return "not_yet_valid"
 	}

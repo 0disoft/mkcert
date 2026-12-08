@@ -77,7 +77,7 @@ func (s *issuanceSession) assessPair(pair existingPair, spec *issuanceSpec, crea
 	}
 	decision.caState, decision.notAfter = "present", &tpl.NotAfter
 	if pair.leaf != nil {
-		decision.reason = certificateReuseReason(pair.leaf, tpl, ca, spec.days, spec.ecdsa)
+		decision.reason = certificateReuseReason(pair.leaf, tpl, ca, s.verificationRoots(), spec.days, spec.ecdsa)
 		if decision.reason == "valid_pair" {
 			decision.action, decision.notAfter = "reuse", &pair.leaf.NotAfter
 		}

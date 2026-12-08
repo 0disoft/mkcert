@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -117,6 +116,14 @@ func diagnoseStore(r trustResult) diagnosisStore {
 
 func (m *mkcert) diagnose(w io.Writer, selection trustSelection, jsonOutput bool) error {
 	status, err := m.inspectStatus(selection)
+	report := diagnoseStatus(status)
+	if jsonOutput {
+		return errors.Join(err, trustFailures(status.Stores), writeIssuanceJSON(w, report))
+	}
+	return errors.Join(err, trustFailures(status.Stores), writeDiagnosis(w, report))
+}
+
+func diagnoseStatus(status statusReport) diagnosisReport {
 	ca := diagnosisCA{caStatus: status.CA, ReasonCode: diagnosisReady}
 	switch {
 	case status.CA.Error != "":
@@ -133,28 +140,26 @@ func (m *mkcert) diagnose(w io.Writer, selection trustSelection, jsonOutput bool
 	for _, store := range status.Stores {
 		report.Stores = append(report.Stores, diagnoseStore(store))
 	}
-	var writeErr error
-	if jsonOutput {
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		writeErr = encoder.Encode(report)
-	} else {
-		var text strings.Builder
-		fmt.Fprintf(&text, "CA: %s [%s]\n", ca.Path, ca.ReasonCode)
-		for _, line := range []string{ca.Error, ca.NextAction} {
-			if line != "" {
-				fmt.Fprintln(&text, "  "+line)
-			}
+	return report
+}
+
+func writeDiagnosis(w io.Writer, report diagnosisReport) error {
+	ca := report.CA
+	var text strings.Builder
+	fmt.Fprintf(&text, "CA: %s [%s]\n", ca.Path, ca.ReasonCode)
+	for _, line := range []string{ca.Error, ca.NextAction} {
+		if line != "" {
+			fmt.Fprintln(&text, "  "+line)
 		}
-		for _, store := range report.Stores {
-			writeTrustResults(&text, []trustResult{store.trustResult})
-			fmt.Fprintf(&text, "  [%s]", store.ReasonCode)
-			if store.NextAction != "" {
-				fmt.Fprintf(&text, " %s", store.NextAction)
-			}
-			fmt.Fprintln(&text)
-		}
-		_, writeErr = io.WriteString(w, text.String())
 	}
-	return errors.Join(err, trustFailures(status.Stores), writeErr)
+	for _, store := range report.Stores {
+		writeTrustResults(&text, []trustResult{store.trustResult})
+		fmt.Fprintf(&text, "  [%s]", store.ReasonCode)
+		if store.NextAction != "" {
+			fmt.Fprintf(&text, " %s", store.NextAction)
+		}
+		fmt.Fprintln(&text)
+	}
+	_, err := io.WriteString(w, text.String())
+	return err
 }

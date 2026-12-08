@@ -1,0 +1,104 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+)
+
+type projectDiagnosisReport struct {
+	SchemaVersion int               `json:"schema_version"`
+	Status        string            `json:"status"`
+	Trust         diagnosisReport   `json:"trust"`
+	Entries       []issuanceResult  `json:"entries"`
+	TLS           *projectTLSReport `json:"tls,omitempty"`
+	Error         string            `json:"error,omitempty"`
+}
+
+func (m *mkcert) runProjectDiagnosis(selection trustSelection, stdout io.Writer) error {
+	status, caErr := m.inspectStatus(selection)
+	report := projectDiagnosisReport{
+		SchemaVersion: 1, Status: "ready", Trust: diagnoseStatus(status), Entries: []issuanceResult{},
+	}
+	// The trust section already resolved the public CA for this report,
+	// including when it was absent or could not be read.
+	session := issuanceSession{root: m, project: true, publicChecked: true, publicErr: caErr}
+	if caErr == nil && status.CA.Present {
+		session.ca = m.caCert
+	}
+	plan, projectErr := m.preflightProject()
+	if projectErr != nil {
+		projectErr = fmt.Errorf("validate project configuration: %w", projectErr)
+	}
+	var pairErr, tlsErr error
+	if projectErr == nil {
+		report.Entries, pairErr = plan.issuanceResults(&session, true)
+		if m.diagnoseLive {
+			report.TLS, tlsErr = m.diagnoseProjectTLS(plan, &session, report.Trust.CA)
+		}
+	}
+	err := errors.Join(caErr, trustFailures(status.Stores), projectErr, pairErr, tlsErr)
+	switch {
+	case err != nil:
+		report.Status, report.Error = "failed", err.Error()
+	case report.Trust.CA.ReasonCode != diagnosisReady || slices.ContainsFunc(report.Trust.Stores, needsTrustAction) ||
+		slices.ContainsFunc(report.Entries, requiresIssuance) || (report.TLS != nil && report.TLS.Status != "verified"):
+		report.Status = "action_required"
+	}
+	if m.jsonOutput {
+		return errors.Join(err, writeIssuanceJSON(stdout, report))
+	}
+	return errors.Join(err, writeProjectDiagnosis(stdout, report))
+}
+
+func needsTrustAction(store diagnosisStore) bool {
+	switch store.ReasonCode {
+	case diagnosisNotRegistered, diagnosisUntrusted, diagnosisIncompletePolicy, diagnosisAliasConflict:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *mkcert) diagnoseProjectTLS(plan projectPlan, session *issuanceSession, ca diagnosisCA) (*projectTLSReport, error) {
+	report := &projectTLSReport{SchemaVersion: 1, Status: "skipped", Results: []tlsVerificationResult{}}
+	var err error
+	if plan.version != 2 {
+		err = fmt.Errorf("-live requires project schema_version 2")
+	} else {
+		err = plan.validateTLSEndpoints(false)
+	}
+	if err != nil {
+		report.ReasonCode, report.Detail = "invalid_project", err.Error()
+		return report, err
+	}
+	if ca.ReasonCode != diagnosisReady {
+		report.ReasonCode = string(ca.ReasonCode)
+		return report, nil
+	}
+	report.Status, report.ExpectedCA = "failed", ca.FingerprintSHA256
+	if err := m.verifyProjectTLSPlan(plan, session.verificationRoots(), report); err != nil {
+		report.Detail = err.Error()
+	}
+	// Failed endpoints are findings. The report retains their exact reasons.
+	return report, nil
+}
+
+func writeProjectDiagnosis(stdout io.Writer, report projectDiagnosisReport) error {
+	if _, err := fmt.Fprintf(stdout, "Project diagnosis [%s]\n", report.Status); err != nil {
+		return err
+	}
+	if err := writeDiagnosis(stdout, report.Trust); err != nil {
+		return err
+	}
+	for _, result := range report.Entries {
+		if err := writeIssuanceResult(stdout, result); err != nil {
+			return err
+		}
+	}
+	if report.TLS != nil {
+		return writeProjectTLSReport(stdout, *report.TLS)
+	}
+	return nil
+}

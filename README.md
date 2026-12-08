@@ -10,6 +10,7 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Task | Fork commands |
 | --- | --- |
 | Inspect a local CA's registration and trust status | [`-status` and `-diagnose`](#diagnosing-trust), with JSON output for scripts |
+| Diagnose trust, generated PEM pairs, and running services together | [`-diagnose -config`](#diagnosing-a-project) |
 | Preview changes and reuse valid certificates | [`-plan`](#previewing-certificate-changes), [`-ensure` and `-days`](#short-lived-certificates-and-reuse) |
 | Share a certificate configuration across a project | [`-config`, `-check`, and `-entry`](#managing-a-projects-certificates) |
 | Trust a public CA on another machine and track its registration | [`-trust-ca` and `-untrust-ca`](#trusting-a-public-ca-on-another-computer) |
@@ -211,6 +212,32 @@ the SSL and basic X.509 policies. The repair operates on the macOS system
 store and preserves customized settings. Fresh installations use both
 explicit policies in a single per-certificate update.
 
+### Diagnosing a project
+
+```sh
+mkcert -diagnose -config mkcert.json
+mkcert -diagnose -config mkcert.json -entry web -live -timeout 5s -json
+```
+
+Project diagnosis checks the active CA and selected trust stores, then
+reports whether each certificate pair can be reused or needs issuance.
+Repeat `-entry` to select specific entries. Diagnosis is read-only and
+leaves the CA signing key unused.
+
+Add `-live` to check the TLS endpoints declared by a schema version 2
+project. The selection must include at least one endpoint. Entries without
+endpoints still get a PEM check. Live checks share a network deadline of
+`5s` by default. A `certificate_mismatch` finding means the server presented
+a different leaf than the one in the project's PEM file. Reload the service
+or check the certificate path it uses.
+
+JSON schema version 1 reports `trust`, `entries` and, when requested and the
+configuration can be read, `tls`. The `status` is `ready`, `action_required`,
+or `failed`. Exit code `0` means a diagnosis was completed, even if it found
+missing certificates, missing trust, or endpoint failures. Invalid input
+and inspection errors are nonzero. Use `-check -config` or `-verify-project`
+when a script needs to reject pending issuance or a TLS failure.
+
 ## Advanced topics
 
 ### Advanced options
@@ -248,6 +275,9 @@ explicit policies in a single per-certificate update.
 
 	-diagnose [-json]
 	    Inspect local trust and report reasons and suggested next steps.
+	-diagnose -config FILE [-entry ID]... [-live [-timeout DURATION]] [-json]
+	    Inspect trust and project PEM files together. Add -live to check the
+	    running TLS endpoints declared by a version 2 project.
 
 	-export-ca [-overlap] [-cert-file FILE] [-json]
 	    Export the active public CA and optionally the other root during overlap.
