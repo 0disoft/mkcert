@@ -47,6 +47,25 @@ mkcert automatically creates and installs a local CA in the system root store, a
 
 > **Warning**: the `rootCA-key.pem` file that mkcert automatically generates gives complete power to intercept secure requests from your machine. Do not share it.
 
+### Install on Windows with Scoop
+
+The 0disoft bucket provides `mkcert-0disoft` for x64 and ARM64. Scoop checks
+the SHA-256 of the matching binary during installation.
+
+```powershell
+scoop bucket add 0disoft https://github.com/0disoft/mkcert
+scoop install 0disoft/mkcert-0disoft
+mkcert-0disoft -version
+```
+
+Use `mkcert-0disoft` in place of `mkcert` in the examples below when using
+the Scoop package. To upgrade, refresh the bucket and update the package.
+
+```powershell
+scoop update
+scoop update mkcert-0disoft
+```
+
 ### Download the 0disoft fork
 
 Download your binary and `SHA256SUMS` from the [latest 0disoft release](https://github.com/0disoft/mkcert/releases/latest).
@@ -85,8 +104,8 @@ or `sudo port install nss`. On Linux, the package providing `certutil` is
 
 ### Upstream packages
 
-Homebrew, MacPorts, Arch, Chocolatey, Scoop, and `dl.filippo.io` distribute
-FiloSottile's upstream mkcert.
+Homebrew, MacPorts, Arch, Chocolatey, the Scoop `extras` bucket, and
+`dl.filippo.io` distribute FiloSottile's upstream mkcert.
 For those channels, see the [upstream installation guide](https://github.com/FiloSottile/mkcert#installation).
 
 ## Fork release history
@@ -176,10 +195,14 @@ TRUST_STORES=system,nss mkcert -diagnose -json
 `-diagnose -json` has its own schema version 1. The `ca` object and each
 entry in `stores` expose a `reason_code` and, when applicable, a
 `next_action`. Examples include `ca_missing`, `profile_missing`,
-`tool_missing`, `permission_denied`, and `trusted_elsewhere`. Exit
-status follows `-status`: inspection errors are nonzero, while findings
-such as a missing CA, absent registration, or inapplicable store can
-be reported successfully.
+`tool_missing`, `permission_denied`, `inspection_timeout`, and
+`trusted_elsewhere`. Exit status follows `-status`: inspection errors are
+nonzero, while findings such as a missing CA, absent registration, or
+inapplicable store can be reported successfully.
+
+On macOS, both the administrator trust export and the CA policy check
+use a 30-second timeout per subprocess. If a store check times out,
+mkcert reports the timeout alongside the results from other stores.
 
 On macOS, a `trust_policy_incomplete` result means the administrator
 entry for this CA has default-only trust settings. Review the entry before
@@ -572,3 +595,8 @@ on an interactive disposable Windows machine with
 Pushing a version tag runs the same verification and prepares a GitHub
 **draft** release after the checks succeed. Review the draft and its assets
 before publishing it.
+
+Publishing a stable release starts the [Update Scoop bucket workflow](.github/workflows/scoop.yml).
+It checks `SHA256SUMS` against the published asset digests and verifies the
+Windows package before updating the bucket. The workflow can also be run
+manually to refresh the manifest from the latest public stable release.
