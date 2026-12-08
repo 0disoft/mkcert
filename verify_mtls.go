@@ -25,15 +25,15 @@ func projectHealthPath(path string) (string, error) {
 	return parsed.EscapedPath(), nil
 }
 
-func (plan *projectPlan) loadTLSClient(id string, roots *x509.CertPool) (*tls.Certificate, error) {
+func (plan projectPlan) loadTLSClient(validator *outputPathValidator, id string, publicOnly bool, roots *x509.CertPool) (*tls.Certificate, error) {
 	out := plan.clients[id]
 	paths := out.paths()
 	for i, path := range paths {
-		resolved, _, err := inspectProjectFile(&plan.validator, plan.dir, path)
+		resolved, _, err := inspectProjectFile(validator, plan.dir, path)
 		if err != nil {
 			return nil, err
 		}
-		if !plan.publicOnly && !samePath(path, resolved) {
+		if !publicOnly && !samePath(path, resolved) {
 			return nil, fmt.Errorf("output %q resolved to a different location after project validation", path)
 		}
 		paths[i] = resolved

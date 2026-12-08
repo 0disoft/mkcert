@@ -118,11 +118,11 @@ func (m *mkcert) verifyProjectTLS(report *projectTLSReport) error {
 	}
 	report.ExpectedCA = sha
 	report.ReasonCode = "invalid_project"
-	plan, err := m.prepareProjectTLSVerification(m.verifyCABundle != "")
+	plan, policy, err := m.prepareProjectTLSVerification(m.verifyCABundle != "")
 	if err != nil {
 		return err
 	}
-	return m.verifyProjectTLSPlan(plan, roots, report)
+	return m.verifyProjectTLSPlan(plan, policy, roots, report)
 }
 
 func (m *mkcert) projectTLSRoots() (*x509.CertPool, string, error) {
@@ -146,21 +146,21 @@ func (m *mkcert) projectTLSRoots() (*x509.CertPool, string, error) {
 	return roots, sha, nil
 }
 
-func (m *mkcert) prepareProjectTLSVerification(publicOnly bool) (projectPlan, error) {
-	plan, err := m.preflightProject(publicOnly)
+func (m *mkcert) prepareProjectTLSVerification(publicOnly bool) (projectPlan, projectPathPolicy, error) {
+	plan, policy, err := m.preflightProject(publicOnly)
 	if err != nil {
-		return projectPlan{}, fmt.Errorf("validate project configuration: %w", err)
+		return projectPlan{}, projectPathPolicy{}, fmt.Errorf("validate project configuration: %w", err)
 	}
 	if plan.version < 2 {
 		if m.verifyProject {
-			return projectPlan{}, fmt.Errorf("-verify-project requires project schema_version 2 or 3")
+			return projectPlan{}, projectPathPolicy{}, fmt.Errorf("-verify-project requires project schema_version 2 or 3")
 		}
-		return projectPlan{}, fmt.Errorf("project TLS verification requires project schema_version 2 or 3")
+		return projectPlan{}, projectPathPolicy{}, fmt.Errorf("project TLS verification requires project schema_version 2 or 3")
 	}
 	if err := plan.validateTLSEndpoints(len(m.projectEntries) != 0); err != nil {
-		return projectPlan{}, err
+		return projectPlan{}, projectPathPolicy{}, err
 	}
-	return plan, nil
+	return plan, policy, nil
 }
 
 func (plan *projectPlan) validateTLSEndpoints(requireEach bool) error {
@@ -177,8 +177,9 @@ func (plan *projectPlan) validateTLSEndpoints(requireEach bool) error {
 	return nil
 }
 
-func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, roots *x509.CertPool, report *projectTLSReport) error {
+func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, policy projectPathPolicy, roots *x509.CertPool, report *projectTLSReport) error {
 	var pending []pendingProjectTLSCheck
+	validator := policy.validator()
 	type clientResult struct {
 		cert *tls.Certificate
 		err  error
@@ -188,7 +189,7 @@ func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, roots *x509.CertPool, re
 		if len(pair.endpoints) == 0 {
 			continue
 		}
-		certPath, sha, leafErr := plan.loadLeaf(pair.output)
+		certPath, sha, leafErr := loadProjectLeaf(&validator, pair.output, policy.publicOnly)
 		for _, endpoint := range pair.endpoints {
 			result := tlsVerificationResult{
 				Endpoint: endpoint.label, ServerName: endpoint.name, Status: "failed",
@@ -204,7 +205,7 @@ func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, roots *x509.CertPool, re
 			case endpoint.clientEntry != "":
 				client, known := clients[endpoint.clientEntry]
 				if !known {
-					client.cert, client.err = plan.loadTLSClient(endpoint.clientEntry, roots)
+					client.cert, client.err = plan.loadTLSClient(&validator, endpoint.clientEntry, policy.publicOnly, roots)
 					clients[endpoint.clientEntry] = client
 				}
 				if client.err != nil {

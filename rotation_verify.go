@@ -73,7 +73,7 @@ func (m *mkcert) verifyRetirementServices(state rotationState, report *projectTL
 	report.ReasonCode = "invalid_project"
 	verifier := *m
 	verifier.CAROOT, verifier.rotationDirs = state.NextDir, state.generationDirs()
-	plan, err := verifier.prepareProjectTLSVerification(false)
+	plan, policy, err := verifier.prepareProjectTLSVerification(false)
 	if err != nil {
 		return "", err
 	}
@@ -87,7 +87,7 @@ func (m *mkcert) verifyRetirementServices(state rotationState, report *projectTL
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	return scope, verifier.verifyProjectTLSPlan(plan, roots, report)
+	return scope, verifier.verifyProjectTLSPlan(plan, policy, roots, report)
 }
 
 func projectRetirementScope(plan projectPlan) (string, error) {

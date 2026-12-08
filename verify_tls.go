@@ -121,11 +121,12 @@ func (m *mkcert) verifyTLSServer(report *tlsVerificationResult) error {
 	if m.configFile != "" {
 		report.ReasonCode = "project_certificate_unavailable"
 		report.ProjectID = m.projectEntries[0]
-		plan, err := m.preflightProject(false)
+		plan, policy, err := m.preflightProject(false)
 		if err != nil {
 			return fmt.Errorf("validate project configuration: %w", err)
 		}
-		report.ProjectCert, report.ProjectSHA256, err = plan.loadLeaf(plan.pairs[0].output)
+		validator := policy.validator()
+		report.ProjectCert, report.ProjectSHA256, err = loadProjectLeaf(&validator, plan.pairs[0].output, policy.publicOnly)
 		if err != nil {
 			return err
 		}
@@ -245,9 +246,9 @@ func tlsErrorReason(err error, fallback string) string {
 	}
 }
 
-func (p *projectPlan) loadLeaf(out certificateOutput) (path, sha256 string, err error) {
-	if p.publicOnly {
-		path, _, err = p.validator.inspect(out.file)
+func loadProjectLeaf(validator *outputPathValidator, out certificateOutput, publicOnly bool) (path, sha256 string, err error) {
+	if publicOnly {
+		path, _, err = validator.inspect(out.file)
 		if err != nil {
 			return "", "", err
 		}
@@ -255,7 +256,7 @@ func (p *projectPlan) loadLeaf(out certificateOutput) (path, sha256 string, err 
 			return "", "", fmt.Errorf("output %q resolved to a different location after project validation", out.file)
 		}
 	} else {
-		paths, err := inspectPairPaths(&p.validator, out, true)
+		paths, err := inspectPairPaths(validator, out, true)
 		if err != nil {
 			return "", "", err
 		}

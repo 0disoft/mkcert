@@ -64,12 +64,20 @@ type projectPair struct {
 }
 
 type projectPlan struct {
-	version    int
-	pairs      []projectPair
-	dir        string
-	clients    map[string]certificateOutput
-	validator  outputPathValidator
+	version int
+	pairs   []projectPair
+	dir     string
+	clients map[string]certificateOutput
+}
+
+type projectPathPolicy struct {
+	scope      outputPathScope
 	publicOnly bool
+}
+
+func (p projectPathPolicy) validator() outputPathValidator {
+	// Directory observations belong to one phase or worker.
+	return outputPathValidator{outputPathScope: p.scope, parents: make(map[string]string)}
 }
 
 type projectResult struct {
@@ -192,37 +200,42 @@ func projectOutputPath(dir, path string) (string, error) {
 	return filepath.Join(dir, path), nil
 }
 
-func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, error) {
+func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, projectPathPolicy, error) {
 	path, err := resolvedPath(m.configFile)
 	if err != nil {
-		return projectPlan{}, err
+		return projectPlan{}, projectPathPolicy{}, err
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return projectPlan{}, err
+		return projectPlan{}, projectPathPolicy{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return projectPlan{}, fmt.Errorf("project configuration %q is not a regular file", path)
+		return projectPlan{}, projectPathPolicy{}, fmt.Errorf("project configuration %q is not a regular file", path)
 	}
 	config, err := readProject(path)
 	if err != nil {
-		return projectPlan{}, err
+		return projectPlan{}, projectPathPolicy{}, err
 	}
-	dir := filepath.Dir(path)
-	var validator outputPathValidator
+	policy := projectPathPolicy{publicOnly: publicOnly}
 	if !publicOnly {
-		validator, err = m.newOutputPathValidator()
+		policy.scope, err = m.outputPathScope()
 		if err != nil {
-			return projectPlan{}, err
+			return projectPlan{}, projectPathPolicy{}, err
 		}
 	}
-	validator.parents = make(map[string]string)
+	plan, err := buildProjectPlan(config, path, info, m.projectEntries, policy)
+	return plan, policy, err
+}
+
+func buildProjectPlan(config projectConfig, path string, info os.FileInfo, entries []string, policy projectPathPolicy) (projectPlan, error) {
+	dir := filepath.Dir(path)
+	validator := policy.validator()
 	paths := projectPathIndex{byPath: make(map[string]projectPath, 2*len(config.Entries)+1)}
 	if err := paths.add(path, "configuration", info); err != nil {
 		return projectPlan{}, err
 	}
-	selected := make(map[string]bool, len(m.projectEntries))
-	for _, id := range m.projectEntries {
+	selected := make(map[string]bool, len(entries))
+	for _, id := range entries {
 		if selected[id] {
 			return projectPlan{}, fmt.Errorf("duplicate selected entry id %q", id)
 		}
@@ -243,7 +256,7 @@ func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, error) {
 		}
 		ids[entry.ID] = true
 		included := len(selected) == 0 || selected[entry.ID]
-		pair, err := prepareProjectPair(entry, dir, &validator, &paths, publicOnly, included)
+		pair, err := prepareProjectPair(entry, dir, &validator, &paths, policy.publicOnly, included)
 		if err != nil {
 			return projectPlan{}, fmt.Errorf("entry %q: %w", entry.ID, err)
 		}
@@ -254,7 +267,7 @@ func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, error) {
 			clients[entry.ID] = pair.output
 		}
 	}
-	for _, id := range m.projectEntries {
+	for _, id := range entries {
 		if !ids[id] {
 			return projectPlan{}, fmt.Errorf("unknown project entry id %q", id)
 		}
@@ -270,10 +283,7 @@ func (m *mkcert) preflightProject(publicOnly bool) (projectPlan, error) {
 			}
 		}
 	}
-	// Keep the resolved CA scope, but refresh directory observations before
-	// consuming any output. Apply also revalidates under its output locks.
-	clear(validator.parents)
-	return projectPlan{version: config.SchemaVersion, pairs: pairs, dir: dir, clients: clients, validator: validator, publicOnly: publicOnly}, nil
+	return projectPlan{version: config.SchemaVersion, pairs: pairs, dir: dir, clients: clients}, nil
 }
 
 func inspectProjectFile(validator *outputPathValidator, dir, path string) (string, os.FileInfo, error) {
@@ -342,7 +352,7 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 }
 
 func (m *mkcert) runProject(action commandAction, selection trustSelection, stdout io.Writer) error {
-	plan, err := m.preflightProject(false)
+	plan, policy, err := m.preflightProject(false)
 	if err != nil {
 		return fmt.Errorf("validate project configuration: %w", err)
 	}
@@ -355,7 +365,7 @@ func (m *mkcert) runProject(action commandAction, selection trustSelection, stdo
 	case commandProjectCheck:
 		report.Mode = "check"
 	}
-	report.Entries, err = plan.issuanceResults(&session, readOnly)
+	report.Entries, err = plan.issuanceResults(&session, policy, readOnly)
 	if m.jsonOutput {
 		err = errors.Join(err, writeIssuanceJSON(stdout, report))
 	} else {
@@ -379,7 +389,7 @@ func requiresIssuance(result issuanceResult) bool {
 	return result.Action == "create" || result.Action == "renew"
 }
 
-func (plan *projectPlan) issuanceResults(session *issuanceSession, readOnly bool) ([]issuanceResult, error) {
+func (plan projectPlan) issuanceResults(session *issuanceSession, policy projectPathPolicy, readOnly bool) ([]issuanceResult, error) {
 	results := make([]issuanceResult, len(plan.pairs))
 	failures := make([]error, len(plan.pairs))
 	inspect := func(i int, validator *outputPathValidator, session *issuanceSession) {
@@ -405,8 +415,9 @@ func (plan *projectPlan) issuanceResults(session *issuanceSession, readOnly bool
 	const minParallelPairs = 64
 	workers := min(4, runtime.GOMAXPROCS(0))
 	if !readOnly || len(plan.pairs) < minParallelPairs || workers < 2 {
+		validator := policy.validator()
 		for i := range plan.pairs {
-			inspect(i, &plan.validator, session)
+			inspect(i, &validator, session)
 		}
 	} else {
 		// Resolve the issuer before starting workers. The root pool is shared
@@ -417,8 +428,7 @@ func (plan *projectPlan) issuanceResults(session *issuanceSession, readOnly bool
 		var group sync.WaitGroup
 		for worker := range workers {
 			group.Go(func() {
-				validator := plan.validator
-				validator.parents = make(map[string]string)
+				validator := policy.validator()
 				local := *session
 				for i := worker; i < len(plan.pairs); i += workers {
 					inspect(i, &validator, &local)

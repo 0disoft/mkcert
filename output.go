@@ -102,18 +102,27 @@ func (m *mkcert) validateOutputPaths(paths []string) ([]string, error) {
 	return validator.paths(paths)
 }
 
-type outputPathValidator struct {
+type outputPathScope struct {
 	caDir        string
 	rotationDirs []string
-	parents      map[string]string
+}
+
+type outputPathValidator struct {
+	outputPathScope
+	parents map[string]string
+}
+
+func (m *mkcert) outputPathScope() (outputPathScope, error) {
+	caDir, err := resolvedPath(m.CAROOT)
+	if err != nil {
+		return outputPathScope{}, fmt.Errorf("resolve CAROOT: %w", err)
+	}
+	return outputPathScope{caDir: caDir, rotationDirs: m.rotationDirs}, nil
 }
 
 func (m *mkcert) newOutputPathValidator() (outputPathValidator, error) {
-	caDir, err := resolvedPath(m.CAROOT)
-	if err != nil {
-		return outputPathValidator{}, fmt.Errorf("resolve CAROOT: %w", err)
-	}
-	return outputPathValidator{caDir: caDir, rotationDirs: m.rotationDirs}, nil
+	scope, err := m.outputPathScope()
+	return outputPathValidator{outputPathScope: scope}, err
 }
 
 func (v *outputPathValidator) paths(paths []string) ([]string, error) {

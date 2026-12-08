@@ -189,6 +189,41 @@ func TestProjectHardlinkCollisionIncludesUnselectedPairs(t *testing.T) {
 	}
 }
 
+func TestProjectPlanRevalidatesOutputsWhenReused(t *testing.T) {
+	dir, ca := setupIssuance(t)
+	path := filepath.Join(dir, "project.json")
+	outputs := filepath.Join(dir, "outputs")
+	if err := os.Mkdir(outputs, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestProject(t, path, projectConfig{SchemaVersion: 1, Entries: []projectEntry{
+		{ID: "api", Names: []string{"api.test"}, CertFile: "outputs/api.pem", KeyFile: "outputs/api-key.pem"},
+	}})
+	m := mkcert{CAROOT: ca, configFile: path}
+	plan, policy, err := m.preflightProject(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := issuanceSession{root: &m, project: true}
+	if results, err := plan.issuanceResults(&session, policy, true); err != nil || results[0].Action != "create" {
+		t.Fatalf("initial plan: %+v, %v", results, err)
+	}
+	previous := filepath.Join(dir, "previous")
+	if err := os.Rename(outputs, previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(previous, outputs); err != nil {
+		if runtime.GOOS == "windows" && os.IsPermission(err) {
+			t.Skipf("creating links requires Windows developer mode or privilege: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if _, err := plan.issuanceResults(&session, policy, true); err == nil ||
+		!strings.Contains(err.Error(), "resolved to a different location after project validation") {
+		t.Fatalf("second run accepted a changed output directory: %v", err)
+	}
+}
+
 func TestLargeProjectCheckKeepsConfigurationOrder(t *testing.T) {
 	dir, _ := setupIssuance(t)
 	certFile, keyFile := filepath.Join(dir, "sample.pem"), filepath.Join(dir, "sample-key.pem")

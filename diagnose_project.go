@@ -27,15 +27,15 @@ func (m *mkcert) runProjectDiagnosis(selection trustSelection, stdout io.Writer)
 	if caErr == nil && status.CA.Present {
 		session.ca = m.caCert
 	}
-	plan, projectErr := m.preflightProject(false)
+	plan, policy, projectErr := m.preflightProject(false)
 	if projectErr != nil {
 		projectErr = fmt.Errorf("validate project configuration: %w", projectErr)
 	}
 	var pairErr, tlsErr error
 	if projectErr == nil {
-		report.Entries, pairErr = plan.issuanceResults(&session, true)
+		report.Entries, pairErr = plan.issuanceResults(&session, policy, true)
 		if m.diagnoseLive {
-			report.TLS, tlsErr = m.diagnoseProjectTLS(plan, &session, report.Trust.CA)
+			report.TLS, tlsErr = m.diagnoseProjectTLS(plan, policy, &session, report.Trust.CA)
 		}
 	}
 	err := errors.Join(caErr, trustFailures(status.Stores), projectErr, pairErr, tlsErr)
@@ -61,7 +61,7 @@ func needsTrustAction(store diagnosisStore) bool {
 	}
 }
 
-func (m *mkcert) diagnoseProjectTLS(plan projectPlan, session *issuanceSession, ca diagnosisCA) (*projectTLSReport, error) {
+func (m *mkcert) diagnoseProjectTLS(plan projectPlan, policy projectPathPolicy, session *issuanceSession, ca diagnosisCA) (*projectTLSReport, error) {
 	report := &projectTLSReport{SchemaVersion: 1, Status: "skipped", Results: []tlsVerificationResult{}}
 	var err error
 	if plan.version < 2 {
@@ -78,7 +78,7 @@ func (m *mkcert) diagnoseProjectTLS(plan projectPlan, session *issuanceSession, 
 		return report, nil
 	}
 	report.Status, report.ExpectedCA = "failed", ca.FingerprintSHA256
-	if err := m.verifyProjectTLSPlan(plan, session.verificationRoots(), report); err != nil {
+	if err := m.verifyProjectTLSPlan(plan, policy, session.verificationRoots(), report); err != nil {
 		report.Detail = err.Error()
 	}
 	// Failed endpoints are findings. The report retains their exact reasons.
