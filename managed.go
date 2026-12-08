@@ -18,8 +18,13 @@ const managedUsage = `Managed projects (v2):
   mkcert managed init --state DIR --ca ID [--from-caroot DIR]
   mkcert managed migrate-project --ca ID --project ID --config LEGACY --out FILE
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
-  mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire]
+  mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
+  mkcert managed rollback --state DIR --ca ID --plan ID --group ID
+  mkcert managed verifier-keygen --out FILE
+  mkcert managed challenge --state DIR --ca ID --plan ID --project ID --check ID --out FILE
+  mkcert managed attest --challenge FILE --key FILE --out FILE
+  mkcert managed submit --state DIR --ca ID --plan ID --proof FILE
   mkcert managed status --state DIR --ca ID [--plan ID]
   mkcert managed prepare-ca|activate-ca|rollback-ca --state DIR --ca ID
   mkcert managed trust --state DIR --ca ID --stores system[,nss,java] [--generation current|next]
@@ -35,6 +40,8 @@ type managedCommand struct {
 	operation, planID, stores, generation                         string
 	overlap, ecdsa                                                bool
 	timeout                                                       time.Duration
+	parallel                                                      int
+	group, check, challenge, key, proof                           string
 }
 
 func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, error) {
@@ -59,6 +66,12 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.BoolVar(&c.overlap, "overlap", false, "include both public roots")
 	flags.BoolVar(&c.ecdsa, "ecdsa", false, "create an ECDSA CA")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
+	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent deployment groups")
+	flags.StringVar(&c.group, "group", "", "deployment group ID")
+	flags.StringVar(&c.check, "check", "", "external check ID")
+	flags.StringVar(&c.challenge, "challenge", "", "external challenge file")
+	flags.StringVar(&c.key, "key", "", "external verifier private key file")
+	flags.StringVar(&c.proof, "proof", "", "signed external proof file")
 	if err := flags.Parse(args[1:]); err != nil {
 		return nil, err
 	}
@@ -70,8 +83,10 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"init":            {"from-caroot", "ecdsa"},
 		"migrate-project": {"project", "config", "out"},
 		"register":        {"config", "legacy"},
-		"plan":            {"project", "operation", "timeout"},
-		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan"},
+		"plan":            {"project", "operation", "timeout", "parallel"},
+		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
+		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
+		"challenge": {"plan", "project", "check", "out"}, "submit": {"plan", "proof"},
 		"status": {"plan"}, "prepare-ca": {"ecdsa"}, "activate-ca": {}, "rollback-ca": {},
 		"trust": {"stores", "generation"}, "export-ca": {"out", "overlap"},
 	}
@@ -79,19 +94,25 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 	if !valid || flags.NArg() != 0 {
 		return fmt.Errorf("invalid managed command or positional arguments")
 	}
-	if c.action != "migrate-project" {
+	offline := c.action == "verifier-keygen" || c.action == "attest"
+	if c.action != "migrate-project" && !offline {
 		options = append(options, "state")
 		if c.root == "" {
 			return fmt.Errorf("--state is required")
 		}
 	}
-	if !managedID.MatchString(c.authority) {
+	if !offline && !managedID.MatchString(c.authority) {
 		return fmt.Errorf("--ca must be a lowercase identifier")
 	}
 	var err error
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name != "ca" && !slices.Contains(options, f.Name) {
+		switch {
+		case (f.Name != "ca" || offline) && !slices.Contains(options, f.Name):
 			err = fmt.Errorf("--%s is unavailable for managed %s", f.Name, c.action)
+		case f.Name == "group" && !managedID.MatchString(c.group):
+			err = fmt.Errorf("invalid deploy group ID")
+		case f.Name == "parallel" && c.operation == "retire":
+			err = fmt.Errorf("--parallel is only available for deployment plans")
 		}
 	})
 	if err != nil {
@@ -113,9 +134,28 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		if c.project != "" && (!managedID.MatchString(c.project) || c.operation == "retire") {
 			return fmt.Errorf("--project selects a deploy project; retirement always covers the entire CA")
 		}
+		if c.parallel < 1 || c.parallel > 4 {
+			return fmt.Errorf("--parallel must be between 1 and 4")
+		}
 	case "apply", "resume", "rollback":
 		if !operationID.MatchString(c.planID) {
 			return fmt.Errorf("a valid --plan ID is required")
+		}
+	case "verifier-keygen":
+		if c.out == "" {
+			return fmt.Errorf("verifier-keygen requires --out FILE")
+		}
+	case "attest":
+		if c.challenge == "" || c.key == "" || c.out == "" || c.timeout <= 0 {
+			return fmt.Errorf("attest requires --challenge FILE, --key FILE, --out FILE and a positive timeout")
+		}
+	case "challenge":
+		if !operationID.MatchString(c.planID) || !managedID.MatchString(c.project) || !managedID.MatchString(c.check) || c.out == "" {
+			return fmt.Errorf("challenge requires --plan ID, --project ID, --check ID and --out FILE")
+		}
+	case "submit":
+		if !operationID.MatchString(c.planID) || c.proof == "" {
+			return fmt.Errorf("submit requires --plan ID and --proof FILE")
 		}
 	case "status":
 		if c.planID != "" && !operationID.MatchString(c.planID) {
@@ -134,20 +174,21 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 }
 
 type managedReport struct {
-	Version  int                   `json:"schema_version"`
-	Action   string                `json:"action"`
-	CA       string                `json:"ca_id"`
-	Project  string                `json:"project_id,omitempty"`
-	PlanID   string                `json:"plan_id,omitempty"`
-	Phase    string                `json:"phase"`
-	Reason   string                `json:"reason_code"`
-	Detail   string                `json:"detail,omitempty"`
-	State    *managedAuthority     `json:"authority,omitempty"`
-	Plan     *managedPlan          `json:"plan,omitempty"`
-	TLS      *projectTLSReport     `json:"tls,omitempty"`
-	Node     []nodeProbeResult     `json:"node,omitempty"`
-	Trust    *publicTrustReport    `json:"trust,omitempty"`
-	Projects []managedProjectProof `json:"project_checks,omitempty"`
+	Version     int                   `json:"schema_version"`
+	Action      string                `json:"action"`
+	CA          string                `json:"ca_id"`
+	Project     string                `json:"project_id,omitempty"`
+	PlanID      string                `json:"plan_id,omitempty"`
+	Phase       string                `json:"phase"`
+	Reason      string                `json:"reason_code"`
+	Detail      string                `json:"detail,omitempty"`
+	State       *managedAuthority     `json:"authority,omitempty"`
+	Plan        *managedPlan          `json:"plan,omitempty"`
+	TLS         *projectTLSReport     `json:"tls,omitempty"`
+	Node        []nodeProbeResult     `json:"node,omitempty"`
+	Trust       *publicTrustReport    `json:"trust,omitempty"`
+	Projects    []managedProjectProof `json:"project_checks,omitempty"`
+	VerifierKey string                `json:"verifier_key,omitempty"`
 }
 
 func (c managedCommand) run(out io.Writer, compose composeCommand) error {
@@ -171,6 +212,14 @@ func (c managedCommand) run(out io.Writer, compose composeCommand) error {
 }
 
 func (c managedCommand) execute(ctx context.Context, compose composeCommand, report *managedReport) error {
+	switch c.action {
+	case "verifier-keygen":
+		key, err := generateManagedVerifier(c.out)
+		report.VerifierKey = key
+		return err
+	case "attest":
+		return attestManagedChallenge(ctx, c.challenge, c.key, c.out, c.timeout, report)
+	}
 	if c.action == "migrate-project" {
 		report.Project = c.project
 		return migrateManagedProject(c.config, c.out, c.authority, c.project)
@@ -208,7 +257,12 @@ func (c managedCommand) execute(ctx context.Context, compose composeCommand, rep
 	case "init":
 		return fmt.Errorf("managed CA %q is already initialized", c.authority)
 	case "apply", "resume", "rollback":
+		if c.group != "" {
+			return store.rollbackGroup(ctx, compose, &state, c.planID, c.group, report)
+		}
 		return store.runPlan(ctx, compose, &state, c.planID, c.action, report)
+	case "challenge", "submit":
+		return store.handleExternalEvidence(state, c, report)
 	case "export-ca":
 		return store.exportRoots(state, c.out, c.overlap)
 	}
@@ -219,7 +273,7 @@ func (c managedCommand) execute(ctx context.Context, compose composeCommand, rep
 	case "register":
 		return store.register(ctx, compose, &state, c.config, c.legacy, report)
 	case "plan":
-		return store.plan(ctx, compose, state, c.operation, c.project, c.timeout, report)
+		return store.plan(ctx, compose, state, c.operation, c.project, c.timeout, c.parallel, report)
 	case "prepare-ca":
 		return store.prepareCA(&state, c.ecdsa)
 	case "activate-ca":

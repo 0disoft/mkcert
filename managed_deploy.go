@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -63,6 +65,8 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 	if err != nil {
 		return nil, err
 	}
+	mtls := input.config.mtlsCertificates()
+	trustRoots := applicationTrustRoots(p.Current, p.OldCA)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
 	for _, spec := range input.config.Certificates {
@@ -75,13 +79,23 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 		}
 		output := s.certificateOutput(artifact, spec.ID)
 		if previous := p.Previous; previous != nil && previous.Issuer == p.Current && previous.Leaves[spec.ID] != "" {
-			prior := s.certificateOutput(previous.Artifact, spec.ID)
+			prior := s.certificateOutput(previous.certificateArtifact(spec.ID), spec.ID)
 			pair, reason, err := readPEMPair(prior.paths())
 			if err != nil || reason != "" || fingerprint(pair.Leaf.Raw) != previous.Leaves[spec.ID] {
 				return nil, fmt.Errorf("previous artifact for %q changed or is unavailable", spec.ID)
 			}
 			if certificateReuseReason(pair.Leaf, template, ca, roots, spec.Days, spec.ECDSA) == "valid_pair" {
-				if err := copyManagedPEM(prior.paths(), output); err != nil {
+				_, bundleErr := os.Lstat(filepath.Join(filepath.Dir(prior.file), "ca.pem"))
+				reuseDir := errors.Is(bundleErr, os.ErrNotExist)
+				if slices.Contains(mtls, spec.ID) {
+					reuseDir = bundleErr == nil && slices.Equal(previous.TrustRoots, trustRoots)
+				}
+				if p.Parallel != 0 && previous.Converged && d.ComposeFile != "" && reuseDir {
+					if d.CertificateArtifacts == nil {
+						d.CertificateArtifacts = make(map[string]string)
+					}
+					d.CertificateArtifacts[spec.ID] = previous.certificateArtifact(spec.ID)
+				} else if err := copyManagedPEM(prior.paths(), output); err != nil {
 					return nil, err
 				}
 				d.Leaves[spec.ID] = previous.Leaves[spec.ID]
@@ -105,11 +119,14 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 	if err := s.writeApplicationTrust(d, input.config, p.Current, p.OldCA); err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(s.artifact(artifact), 0700); err != nil {
+		return nil, err
+	}
 	if err := s.saveArtifactManifest(artifact, input.config); err != nil {
 		return nil, err
 	}
 	if d.ComposeFile != "" {
-		services, err := s.writeComposeOverride(artifact, input.config.Targets)
+		services, err := s.writeComposeOverride(*d, input.config.Targets)
 		if err != nil {
 			return nil, err
 		}
@@ -130,11 +147,11 @@ type managedComposeVolume struct {
 	ReadOnly bool   `json:"read_only"`
 }
 
-func (s managedStore) writeComposeOverride(artifact string, targets []managedTarget) ([]string, error) {
+func (s managedStore) writeComposeOverride(d managedDeployment, targets []managedTarget) ([]string, error) {
 	overrides := make(map[string]managedComposeService, len(targets))
 	var names []string
 	for _, target := range targets {
-		pair := s.certificateOutput(artifact, target.Certificate)
+		pair := s.certificateOutput(d.certificateArtifact(target.Certificate), target.Certificate)
 		volume := managedComposeVolume{
 			Type: "bind", Source: strings.ReplaceAll(filepath.Dir(pair.file), "$", "$$"), Target: managedMount, ReadOnly: true,
 		}
@@ -144,7 +161,7 @@ func (s managedStore) writeComposeOverride(artifact string, targets []managedTar
 	data := struct {
 		Services map[string]managedComposeService `json:"services"`
 	}{overrides}
-	return names, writeCAState(filepath.Join(s.artifact(artifact), "compose.json"), data)
+	return names, writeCAState(filepath.Join(s.artifact(d.Artifact), "compose.json"), data)
 }
 
 func managedComposeConfig(ctx context.Context, run composeCommand, file, name string, timeout time.Duration) (projectCompose, composeConfiguration, error) {
@@ -226,7 +243,7 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, run composeComman
 				return err
 			}
 		}
-		if err := s.convergeCompose(ctx, compose, *d, input.config.Targets, d.Services, p.Timeout); err != nil {
+		if err := s.applyComposeGroups(ctx, compose, config, p, input.config, ca, report); err != nil {
 			return err
 		}
 	}
@@ -242,7 +259,7 @@ func (s managedStore) verifyArtifact(d managedDeployment, config managedProject,
 		return fmt.Errorf("artifact certificate list does not match the project")
 	}
 	for _, spec := range config.Certificates {
-		output := s.certificateOutput(d.Artifact, spec.ID)
+		output := s.certificateOutput(d.certificateArtifact(spec.ID), spec.ID)
 		pair, reason, err := readPEMPair(output.paths())
 		if err != nil || reason != "" || fingerprint(pair.Leaf.Raw) != d.Leaves[spec.ID] || pair.Leaf.CheckSignatureFrom(ca) != nil {
 			return fmt.Errorf("artifact certificate %q changed or is unavailable", spec.ID)
@@ -284,7 +301,7 @@ func (s managedStore) checkComposeMounts(ctx context.Context, compose projectCom
 		return err
 	}
 	for _, target := range targets {
-		want := filepath.Dir(s.certificateOutput(d.Artifact, target.Certificate).file)
+		want := filepath.Dir(s.certificateOutput(d.certificateArtifact(target.Certificate), target.Certificate).file)
 		found := false
 		for _, volume := range rendered.Services[target.Service].Volumes {
 			if volume.Type == "bind" && volume.Target == managedMount && volume.ReadOnly && samePath(volume.Source, want) {
@@ -300,7 +317,7 @@ func (s managedStore) checkComposeMounts(ctx context.Context, compose projectCom
 }
 
 func (s managedStore) verifyManagedDeployment(ctx context.Context, compose projectCompose, cfg composeConfiguration, d managedDeployment, input managedProject, ca *x509.Certificate, timeout time.Duration, report *managedReport) error {
-	plan := projectPlan{dir: s.artifact(d.Artifact), clients: make(map[string]certificateOutput)}
+	plan := projectPlan{dir: filepath.Dir(s.artifact(d.Artifact)), clients: make(map[string]certificateOutput)}
 	endpoints := make(map[string]projectEndpointList)
 	tlsChecks := make(map[string][]managedCheck)
 	var nodes []nodeProbe
@@ -310,6 +327,9 @@ func (s managedStore) verifyManagedDeployment(ctx context.Context, compose proje
 		targets[target.ID] = target
 	}
 	for _, check := range input.Checks {
+		if check.Kind == "external_tls" {
+			continue
+		}
 		if check.Kind == "tls" {
 			tlsChecks[check.Certificate] = append(tlsChecks[check.Certificate], check)
 			endpoints[check.Certificate] = append(endpoints[check.Certificate], projectEndpoint{
@@ -326,7 +346,7 @@ func (s managedStore) verifyManagedDeployment(ctx context.Context, compose proje
 		}
 	}
 	for _, spec := range input.Certificates {
-		output := s.certificateOutput(d.Artifact, spec.ID)
+		output := s.certificateOutput(d.certificateArtifact(spec.ID), spec.ID)
 		list, err := prepareProjectTLSEndpoints(endpoints[spec.ID])
 		if err != nil {
 			return err
@@ -382,17 +402,9 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 		return err
 	}
 	old := *previous
-	var config managedProject
-	manifest := filepath.Join(s.artifact(old.Artifact), "project.json")
-	if err := readCAState(manifest, &config); err != nil {
-		return err
-	}
-	verified, err := prepareManagedProject(config, manifest, config.CA)
+	config, err := s.deploymentManifest(old)
 	if err != nil {
-		return fmt.Errorf("validate the previous deployment manifest: %w", err)
-	}
-	if verified.digest != old.ProjectDigest {
-		return fmt.Errorf("the previous deployment manifest changed")
+		return err
 	}
 	ca, err := s.certificate(old.Issuer, false)
 	if err != nil {

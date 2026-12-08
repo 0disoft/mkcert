@@ -45,7 +45,8 @@
       "items": {
         "oneOf": [
           { "$ref": "#/definitions/tls_check" },
-          { "$ref": "#/definitions/node_check" }
+          { "$ref": "#/definitions/node_check" },
+          { "$ref": "#/definitions/external_tls_check" }
         ]
       }
     }
@@ -90,6 +91,19 @@
           }
         },
         "health_path": { "$ref": "#/definitions/path" }
+      }
+    },
+    "external_tls_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "certificate", "address", "verifier_key"],
+      "properties": {
+        "id": { "$ref": "#/definitions/id" },
+        "kind": { "const": "external_tls" },
+        "certificate": { "$ref": "#/definitions/id" },
+        "address": { "$ref": "#/definitions/nonempty" },
+        "server_name": { "$ref": "#/definitions/nonempty" },
+        "verifier_key": { "type": "string", "pattern": "^[A-Za-z0-9+/]{43}=$" }
       }
     },
     "node_check": {

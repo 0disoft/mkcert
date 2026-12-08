@@ -11,28 +11,32 @@ import (
 )
 
 type managedPlan struct {
-	Version       int                       `json:"schema_version"`
-	ID            string                    `json:"id"`
-	Kind          string                    `json:"operation"`
-	Phase         string                    `json:"phase"`
-	Revision      uint64                    `json:"authority_revision"`
-	Project       string                    `json:"project_id,omitempty"`
-	Digest        string                    `json:"project_sha256,omitempty"`
-	Current       string                    `json:"issuer_sha256"`
-	OldCA         string                    `json:"previous_ca_sha256,omitempty"`
-	Timeout       time.Duration             `json:"timeout_ns"`
-	ComposeFile   string                    `json:"compose_file,omitempty"`
-	ComposeName   string                    `json:"compose_name,omitempty"`
-	ComposeDigest string                    `json:"compose_sha256,omitempty"`
-	Previous      *managedDeployment        `json:"previous_deployment,omitempty"`
-	Deployment    *managedDeployment        `json:"staged_deployment,omitempty"`
-	Overlap       *managedDeployment        `json:"overlap_deployment,omitempty"`
-	OverlapReady  bool                      `json:"overlap_verified,omitempty"`
-	Removals      []managedTrustChange      `json:"trust_changes,omitempty"`
-	TLS           *projectTLSReport         `json:"verified_tls,omitempty"`
-	Node          []nodeProbeResult         `json:"verified_node,omitempty"`
-	Members       []managedRetirementMember `json:"retirement_projects,omitempty"`
-	Proofs        []managedProjectProof     `json:"verified_projects,omitempty"`
+	Version       int                                `json:"schema_version"`
+	ID            string                             `json:"id"`
+	Kind          string                             `json:"operation"`
+	Phase         string                             `json:"phase"`
+	Revision      uint64                             `json:"authority_revision"`
+	Project       string                             `json:"project_id,omitempty"`
+	Digest        string                             `json:"project_sha256,omitempty"`
+	Current       string                             `json:"issuer_sha256"`
+	OldCA         string                             `json:"previous_ca_sha256,omitempty"`
+	Timeout       time.Duration                      `json:"timeout_ns"`
+	ComposeFile   string                             `json:"compose_file,omitempty"`
+	ComposeName   string                             `json:"compose_name,omitempty"`
+	ComposeDigest string                             `json:"compose_sha256,omitempty"`
+	Previous      *managedDeployment                 `json:"previous_deployment,omitempty"`
+	Deployment    *managedDeployment                 `json:"staged_deployment,omitempty"`
+	Overlap       *managedDeployment                 `json:"overlap_deployment,omitempty"`
+	Parallel      int                                `json:"parallel,omitempty"`
+	Grouped       bool                               `json:"grouped,omitempty"`
+	Groups        []managedDeployGroup               `json:"groups,omitempty"`
+	OverlapReady  bool                               `json:"overlap_verified,omitempty"`
+	Removals      []managedTrustChange               `json:"trust_changes,omitempty"`
+	TLS           *projectTLSReport                  `json:"verified_tls,omitempty"`
+	Node          []nodeProbeResult                  `json:"verified_node,omitempty"`
+	Members       []managedRetirementMember          `json:"retirement_projects,omitempty"`
+	Proofs        []managedProjectProof              `json:"verified_projects,omitempty"`
+	Evidence      map[string]managedExternalEvidence `json:"external_evidence,omitempty"`
 }
 
 type managedRetirementMember struct {
@@ -62,7 +66,7 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 		return p, err
 	}
 	if p.Version != 1 || p.ID != id || (p.Kind != "deploy" && p.Kind != "retire") || p.Revision == 0 ||
-		!validManagedPlanScope(p) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
+		!validManagedPlanScope(p) || !validManagedGroups(p) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
 		(p.OldCA != "" && !managedFingerprint(p.OldCA)) || (p.Kind == "retire" && p.OldCA == "") ||
 		(p.Previous != nil && !validManagedDeployment(p.Previous)) || (p.Deployment != nil && !validManagedDeployment(p.Deployment)) ||
 		(p.Overlap != nil && !validManagedDeployment(p.Overlap)) || (p.OverlapReady && p.Overlap == nil) ||
@@ -107,7 +111,7 @@ func (s managedStore) savePlan(p *managedPlan) error {
 	return writeCAState(path, p)
 }
 
-func (s managedStore) plan(ctx context.Context, run composeCommand, state managedAuthority, kind, project string, timeout time.Duration, report *managedReport) error {
+func (s managedStore) plan(ctx context.Context, run composeCommand, state managedAuthority, kind, project string, timeout time.Duration, parallel int, report *managedReport) error {
 	ids := state.projectIDs()
 	if len(ids) == 0 {
 		return fmt.Errorf("register a managed project first")
@@ -115,6 +119,9 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 	p := managedPlan{
 		Version: 1, ID: newOperationID(), Kind: kind, Phase: "planned", Revision: state.Revision,
 		Current: state.Current, OldCA: state.Previous, Timeout: timeout,
+	}
+	if kind == "deploy" {
+		p.Parallel = parallel
 	}
 	switch {
 	case kind == "retire" && len(ids) > 1:
@@ -311,6 +318,7 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		if _, err := s.checkedPlanProject(*state, p); err != nil {
 			return err
 		}
+		p.Deployment.Converged = p.ComposeFile != ""
 	}
 	p.TLS, p.Node = report.TLS, report.Node
 	p.Proofs = report.Projects

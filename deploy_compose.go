@@ -34,10 +34,18 @@ type composeBind struct {
 }
 
 type composeConfiguration struct {
-	Name     string `json:"name"`
-	Services map[string]struct {
-		Volumes []composeBind `json:"volumes"`
-	} `json:"services"`
+	Name     string                          `json:"name"`
+	Services map[string]composeServiceConfig `json:"services"`
+}
+
+type composeServiceConfig struct {
+	Volumes     []composeBind   `json:"volumes"`
+	DependsOn   json.RawMessage `json:"depends_on"`
+	NetworkMode string          `json:"network_mode"`
+	IPC         string          `json:"ipc"`
+	PID         string          `json:"pid"`
+	VolumesFrom []string        `json:"volumes_from"`
+	Links       []string        `json:"links"`
 }
 
 type projectCompose struct {

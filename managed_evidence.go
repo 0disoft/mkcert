@@ -1,0 +1,313 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"os"
+	"slices"
+	"time"
+)
+
+const managedChallengeLifetime = 15 * time.Minute
+
+type managedChallenge struct {
+	Version    int       `json:"schema_version"`
+	Authority  string    `json:"ca_id"`
+	Plan       string    `json:"plan_id"`
+	Revision   uint64    `json:"authority_revision"`
+	Project    string    `json:"project_id"`
+	Digest     string    `json:"project_sha256"`
+	Artifact   string    `json:"artifact"`
+	Check      string    `json:"check_id"`
+	Nonce      string    `json:"nonce"`
+	Address    string    `json:"address"`
+	ServerName string    `json:"server_name"`
+	Key        string    `json:"verifier_key"`
+	CA         string    `json:"ca_sha256"`
+	Leaf       string    `json:"leaf_sha256"`
+	Root       string    `json:"root_pem"`
+	Issued     time.Time `json:"issued_at"`
+	Expires    time.Time `json:"expires_at"`
+}
+
+type managedObservation struct {
+	Challenge managedChallenge `json:"challenge"`
+	Leaf      string           `json:"observed_leaf_sha256"`
+	At        time.Time        `json:"observed_at"`
+}
+
+type managedExternalProof struct {
+	Observation managedObservation `json:"observation"`
+	Signature   []byte             `json:"signature"`
+}
+
+type managedExternalEvidence struct {
+	Challenge managedChallenge      `json:"challenge"`
+	Proof     *managedExternalProof `json:"proof,omitempty"`
+}
+
+type managedVerifierSecret struct {
+	Version int    `json:"schema_version"`
+	Seed    []byte `json:"ed25519_seed"`
+}
+
+func decodeManagedVerifier(value string) (ed25519.PublicKey, error) {
+	key, err := base64.StdEncoding.Strict().DecodeString(value)
+	if err != nil || len(key) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(key) != value {
+		return nil, fmt.Errorf("verifier_key must be a base64-encoded Ed25519 public key")
+	}
+	return ed25519.PublicKey(key), nil
+}
+
+func validateExternalCheck(check managedCheck, cert managedCertificate) error {
+	if cert.Client || check.Target != "" || check.ClientTarget != "" || check.ClientProbe != nil ||
+		check.ClientCertificate != nil || check.HealthPath != nil || check.Service != "" || check.Port != 0 || check.Path != "" {
+		return fmt.Errorf("external_tls checks a public server certificate and accepts no local runtime fields")
+	}
+	if _, err := decodeManagedVerifier(check.VerifierKey); err != nil {
+		return err
+	}
+	parsed, err := prepareProjectTLSEndpoints(projectEndpointList{{Address: check.Address, ServerName: check.ServerName}})
+	if err != nil {
+		return err
+	}
+	template, _, err := leafTemplate(cert.Names, false)
+	if err != nil {
+		return err
+	}
+	return template.VerifyHostname(parsed[0].name)
+}
+
+func generateManagedVerifier(path string) (string, error) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	if err := writeManagedEvidenceFile(path, managedVerifierSecret{Version: 1, Seed: key.Seed()}, 0600); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(pub), nil
+}
+
+func writeManagedEvidenceFile(path string, value any, mode os.FileMode) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeNewManagedFile(path, append(data, '\n'), mode)
+}
+
+func (c managedChallenge) validAt(now time.Time) bool {
+	return c.Version == 1 && managedID.MatchString(c.Authority) && managedID.MatchString(c.Project) &&
+		managedID.MatchString(c.Check) && operationID.MatchString(c.Plan) && operationID.MatchString(c.Nonce) &&
+		managedFingerprint(c.CA) && managedFingerprint(c.Leaf) && managedFingerprint(c.Digest) &&
+		operationID.MatchString(c.Artifact) && c.Revision != 0 && !c.Issued.IsZero() &&
+		c.Expires.Sub(c.Issued) == managedChallengeLifetime && !now.Before(c.Issued.Add(-time.Minute)) && now.Before(c.Expires)
+}
+
+func (o managedObservation) signingBytes() ([]byte, error) {
+	data, err := json.Marshal(o)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("mkcert managed external TLS observation v1\x00"), data...), nil
+}
+
+func attestManagedChallenge(ctx context.Context, challengePath, keyPath, out string, timeout time.Duration, report *managedReport) error {
+	var c managedChallenge
+	if err := readCAState(challengePath, &c); err != nil {
+		return err
+	}
+	if !c.validAt(time.Now()) {
+		return fmt.Errorf("external TLS challenge is invalid, expired or not yet valid")
+	}
+	key, err := decodeManagedVerifier(c.Key)
+	if err != nil {
+		return err
+	}
+	var secret managedVerifierSecret
+	if err := readCAState(keyPath, &secret); err != nil {
+		return err
+	}
+	if secret.Version != 1 || len(secret.Seed) != ed25519.SeedSize {
+		return fmt.Errorf("invalid Ed25519 verifier private key file")
+	}
+	signer := ed25519.NewKeyFromSeed(secret.Seed)
+	if !key.Equal(signer.Public()) {
+		return fmt.Errorf("private key does not match the challenge's enrolled verifier")
+	}
+	block, rest := pem.Decode([]byte(c.Root))
+	if block == nil || block.Type != "CERTIFICATE" || len(rest) != 0 || fingerprint(block.Bytes) != c.CA {
+		return fmt.Errorf("invalid root certificate or CA pin in external challenge")
+	}
+	root, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return err
+	}
+	if err := checkPublicRoot(root, true); err != nil {
+		return err
+	}
+	parsed, err := prepareProjectTLSEndpoints(projectEndpointList{{Address: c.Address, ServerName: &c.ServerName}})
+	if err != nil {
+		return err
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	check := tlsVerificationResult{Endpoint: c.Address, ServerName: c.ServerName, ProjectSHA256: c.Leaf, ProjectID: c.Project, CheckID: c.Check}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := verifyTLSEndpoint(ctx, parsed[0].tlsEndpoint, roots, nil, &check); err != nil {
+		return fmt.Errorf("external TLS check %q failed [%s]: %w", c.Check, check.ReasonCode, err)
+	}
+	now := time.Now().UTC()
+	if !c.validAt(now) {
+		return fmt.Errorf("external TLS challenge expired during verification")
+	}
+	observation := managedObservation{Challenge: c, Leaf: check.ServerSHA256, At: now}
+	message, err := observation.signingBytes()
+	if err != nil {
+		return err
+	}
+	report.CA, report.Project, report.PlanID = c.Authority, c.Project, c.Plan
+	return writeManagedEvidenceFile(out, managedExternalProof{Observation: observation, Signature: ed25519.Sign(signer, message)}, 0644)
+}
+
+func (s managedStore) handleExternalEvidence(state managedAuthority, c managedCommand, report *managedReport) error {
+	p, err := s.loadPlan(c.planID)
+	if err != nil {
+		return err
+	}
+	report.PlanID, report.Plan, report.Phase = p.ID, &p, p.Phase
+	if p.Kind != "retire" || p.Revision != state.Revision || p.Current != state.Current ||
+		p.OldCA != state.Previous || (state.Pending != "" && state.Pending != p.ID) ||
+		(p.Phase != "planned" && p.Phase != "removing") {
+		return fmt.Errorf("external verification requires an unchanged, pending retirement plan")
+	}
+	scopes, err := p.retirementScopes(state)
+	if err != nil {
+		return err
+	}
+	project, checkID := c.project, c.check
+	var proof managedExternalProof
+	if c.action == "submit" {
+		if err := readCAState(c.proof, &proof); err != nil {
+			return err
+		}
+		project, checkID = proof.Observation.Challenge.Project, proof.Observation.Challenge.Check
+	}
+	scopeIndex := slices.IndexFunc(scopes, func(scope managedPlan) bool { return scope.Project == project })
+	if scopeIndex == -1 {
+		return fmt.Errorf("project %q is outside the retirement plan", project)
+	}
+	scope := scopes[scopeIndex]
+	input, err := s.checkedPlanProject(state, scope)
+	if err != nil {
+		return err
+	}
+	if err := scope.validateRetirement(state, input); err != nil {
+		return err
+	}
+	i := slices.IndexFunc(input.config.Checks, func(check managedCheck) bool { return check.ID == checkID && check.Kind == "external_tls" })
+	if i == -1 {
+		return fmt.Errorf("external TLS check %q is outside the retirement plan", checkID)
+	}
+	check := input.config.Checks[i]
+	active := state.project(project).Deployment
+	if p.Evidence == nil {
+		p.Evidence = make(map[string]managedExternalEvidence)
+	}
+	id := project + "/" + checkID
+	now := time.Now().UTC()
+	report.Project = project
+	if c.action == "challenge" {
+		ca, err := s.certificate(p.Current, false)
+		if err != nil {
+			return err
+		}
+		parsed, err := prepareProjectTLSEndpoints(projectEndpointList{{Address: check.Address, ServerName: check.ServerName}})
+		if err != nil {
+			return err
+		}
+		challenge := managedChallenge{
+			Version: 1, Authority: state.ID, Plan: p.ID, Revision: p.Revision, Project: project,
+			Digest: scope.Digest, Artifact: active.Artifact, Check: checkID, Nonce: newOperationID(),
+			Address: parsed[0].address, ServerName: parsed[0].name, Key: check.VerifierKey, CA: p.Current,
+			Leaf: active.Leaves[check.Certificate], Root: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})),
+			Issued: now, Expires: now.Add(managedChallengeLifetime),
+		}
+		if err := writeManagedEvidenceFile(c.out, challenge, 0644); err != nil {
+			return err
+		}
+		p.Evidence[id] = managedExternalEvidence{Challenge: challenge}
+		return s.savePlan(&p)
+	}
+	stored := p.Evidence[id]
+	if accepted := stored.Proof; accepted != nil && !bytes.Equal(accepted.Signature, proof.Signature) {
+		return fmt.Errorf("external TLS challenge for %s/%s has already been used; issue a fresh challenge", project, checkID)
+	}
+	stored.Proof = &proof
+	if err := validateExternalEvidence(stored, p, scope, check, *active, state.ID, now); err != nil {
+		return err
+	}
+	p.Evidence[id] = stored
+	return s.savePlan(&p)
+}
+
+func validateExternalEvidence(entry managedExternalEvidence, p, scope managedPlan, check managedCheck, active managedDeployment, authority string, now time.Time) error {
+	c := entry.Challenge
+	if entry.Proof == nil || !c.validAt(now) ||
+		c.Plan != p.ID || c.Revision != p.Revision || c.Authority != authority ||
+		c.Project != scope.Project || c.Digest != scope.Digest || c.Check != check.ID ||
+		c.Artifact != active.Artifact || c.Leaf != active.Leaves[check.Certificate] ||
+		c.CA != p.Current || c.Key != check.VerifierKey {
+		return fmt.Errorf("external TLS proof for %s/%s is missing, expired or outside the current retirement scope", scope.Project, check.ID)
+	}
+	o := entry.Proof.Observation
+	if o.Challenge != c || o.Leaf != c.Leaf ||
+		o.At.Before(c.Issued.Add(-time.Minute)) || !o.At.Before(c.Expires) ||
+		o.At.After(now.Add(time.Minute)) {
+		return fmt.Errorf("external TLS proof for %s/%s does not match the current challenge", scope.Project, check.ID)
+	}
+	key, err := decodeManagedVerifier(c.Key)
+	if err != nil {
+		return err
+	}
+	message, err := o.signingBytes()
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(key, message, entry.Proof.Signature) {
+		return fmt.Errorf("external TLS signature for %s/%s is invalid", scope.Project, check.ID)
+	}
+	return nil
+}
+
+func (s managedStore) requireExternalProofs(state managedAuthority, p managedPlan, scopes []managedPlan) error {
+	now := time.Now().UTC()
+	for _, scope := range scopes {
+		input, err := s.checkedPlanProject(state, scope)
+		if err != nil {
+			return err
+		}
+		for _, check := range input.config.Checks {
+			if check.Kind != "external_tls" {
+				continue
+			}
+			deployment := state.project(scope.Project).Deployment
+			if deployment == nil {
+				return fmt.Errorf("external TLS check %s/%s has no deployed artifact", scope.Project, check.ID)
+			}
+			if err := validateExternalEvidence(p.Evidence[scope.Project+"/"+check.ID], p, scope, check, *deployment, state.ID, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

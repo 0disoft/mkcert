@@ -72,6 +72,31 @@ If a non-Compose consumer has live checks, the first apply stages the bundle
 and reports the artifact even if the consumer still serves its previous
 certificate. Point the consumer at the staged PEM pair and resume that plan.
 
+### Deploying changed Compose services
+
+A deployment reuses the mounted directory for each unchanged, valid
+certificate with the same application trust bundle. Projects with a verified
+v2.2 deployment and unchanged Compose settings and target bindings only
+converge the affected groups. Services that share credentials or have declared
+Compose, mTLS, or Node check dependencies stay together. A no-change apply
+runs the registered readiness checks without running `docker compose up`.
+First deployments, including existing v2.1 deployments being applied for
+the first time under v2.2, establish a baseline using a full rollout.
+
+Set `mk plan --parallel 1` for sequential execution. The default is two,
+with a maximum of four. `mk status --plan PLAN_ID` shows each affected
+group and its phase. After a group fails, use
+`mk rollback --plan PLAN_ID --group GROUP_ID` to restore and verify only
+that group against the previous deployment. The plan stays pending while
+the project contains mixed generations. `mk resume --plan PLAN_ID` retries
+unfinished or restored groups and rechecks the project before committing.
+The existing rollback command restores the whole deployment.
+
+The JSON deployment's `certificate_artifacts` map lists reused certificate
+directories by certificate ID. Use its entry in place of `artifact` when
+locating a reused PEM pair. To return to a v2.1 binary, use a matching v2.1
+state backup and restore the corresponding Compose deployment.
+
 ### Migrating an existing project
 
 Finish any pending legacy deployment recovery or CA rotation and stop the
@@ -115,6 +140,47 @@ leaf fingerprints and every declared runtime check. The registered
 configuration cannot change during the rotation. Removal covers only
 registrations whose ownership has been recorded. Use the saved retirement
 plan to resume a partial removal or compensate for recorded changes.
+
+### Requiring TLS evidence from another environment
+
+Generate an Ed25519 verifier key on a trusted CI runner or remote machine.
+Keep the private file on that verifier and enroll the returned public
+`verifier_key` in the project's `checks` before beginning the rotation.
+
+```bash
+mkcert managed verifier-keygen --out verifier.key
+```
+
+```json
+{
+  "id": "ci-tls",
+  "kind": "external_tls",
+  "certificate": "web",
+  "address": "dev.example.test:8443",
+  "server_name": "dev.example.test",
+  "verifier_key": "REPLACE_WITH_THE_GENERATED_PUBLIC_KEY"
+}
+```
+
+After applying the deployment from the new CA and planning retirement, issue
+a challenge in the managed environment. Deliver it through a trusted channel
+to the verifier. The verifier connects from its own network and verifies the
+server's name, CA chain and exact deployed leaf before signing. The verifier
+uses the public root in the challenge and its own private signing key.
+
+```bash
+mk challenge --plan RETIRE_PLAN_ID --project web --check ci-tls --out challenge.json
+mkcert managed attest --challenge challenge.json --key verifier.key --out proof.json
+mk submit --plan RETIRE_PLAN_ID --proof proof.json
+mk apply --plan RETIRE_PLAN_ID
+```
+
+Retirement requires a submitted proof for every enrolled external check. Each
+challenge expires after 15 minutes and accepts one signed observation.
+A new challenge replaces the previous challenge and proof for that check.
+If retirement is already pending and a proof expires, request a new challenge,
+submit its proof and use `mk resume`. An `external_tls` check verifies server
+TLS. Keep the local runtime probes for Compose health and mTLS.
 
 ### Sharing a CA across projects
 

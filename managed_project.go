@@ -42,6 +42,7 @@ type managedCheck struct {
 	Kind              string              `json:"kind"`
 	Certificate       string              `json:"certificate"`
 	Target            string              `json:"target,omitempty"`
+	VerifierKey       string              `json:"verifier_key,omitempty"`
 	Address           string              `json:"address,omitempty"`
 	ServerName        *string             `json:"server_name,omitempty"`
 	ClientCertificate *string             `json:"client_certificate,omitempty"`
@@ -122,6 +123,15 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 			return managedProjectInput{}, fmt.Errorf("invalid or duplicate check %q", check.ID)
 		}
 		ids[check.ID] = true
+		if check.Kind == "external_tls" {
+			if err := validateExternalCheck(check, cert); err != nil {
+				return managedProjectInput{}, fmt.Errorf("check %q: %w", check.ID, err)
+			}
+			continue
+		}
+		if check.VerifierKey != "" {
+			return managedProjectInput{}, fmt.Errorf("check %q has a verifier key without external_tls", check.ID)
+		}
 		switch check.Kind {
 		case "tls":
 			if check.Service != "" || check.Port != 0 || check.Path != "" {
@@ -199,7 +209,7 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 func (m managedProjectInput) retirementCoverage() error {
 	checked := make(map[string]bool)
 	for _, check := range m.config.Checks {
-		if check.Kind == "tls" {
+		if check.Kind == "tls" || check.Kind == "external_tls" {
 			checked[check.Certificate] = true
 			if check.ClientCertificate != nil {
 				checked[*check.ClientCertificate] = true
@@ -400,7 +410,7 @@ func (s managedStore) seedManagedDeployment(ctx context.Context, run composeComm
 		if err := validateManagedServices(input, config); err != nil {
 			return nil, err
 		}
-		services, err := s.writeComposeOverride(id, input.config.Targets)
+		services, err := s.writeComposeOverride(*d, input.config.Targets)
 		if err != nil {
 			return nil, err
 		}

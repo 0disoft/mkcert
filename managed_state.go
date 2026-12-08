@@ -75,15 +75,24 @@ type managedRegistration struct {
 }
 
 type managedDeployment struct {
-	Artifact      string            `json:"artifact"`
-	Issuer        string            `json:"issuer_sha256"`
-	ComposeFile   string            `json:"compose_file,omitempty"`
-	ComposeName   string            `json:"compose_name,omitempty"`
-	ComposeDigest string            `json:"compose_sha256,omitempty"`
-	Services      []string          `json:"services,omitempty"`
-	Leaves        map[string]string `json:"leaves"`
-	ProjectDigest string            `json:"project_sha256"`
-	TrustRoots    []string          `json:"application_trust_roots,omitempty"`
+	Artifact             string            `json:"artifact"`
+	Issuer               string            `json:"issuer_sha256"`
+	ComposeFile          string            `json:"compose_file,omitempty"`
+	ComposeName          string            `json:"compose_name,omitempty"`
+	ComposeDigest        string            `json:"compose_sha256,omitempty"`
+	Services             []string          `json:"services,omitempty"`
+	Leaves               map[string]string `json:"leaves"`
+	ProjectDigest        string            `json:"project_sha256"`
+	TrustRoots           []string          `json:"application_trust_roots,omitempty"`
+	Converged            bool              `json:"compose_converged,omitempty"`
+	CertificateArtifacts map[string]string `json:"certificate_artifacts,omitempty"`
+}
+
+func (d managedDeployment) certificateArtifact(id string) string {
+	if artifact := d.CertificateArtifacts[id]; artifact != "" {
+		return artifact
+	}
+	return d.Artifact
 }
 
 func newOperationID() string {
@@ -156,6 +165,11 @@ func managedFingerprint(value string) bool {
 }
 
 func validManagedDeployment(d *managedDeployment) bool {
+	for id, artifact := range d.CertificateArtifacts {
+		if !managedID.MatchString(id) || !managedFingerprint(d.Leaves[id]) || !operationID.MatchString(artifact) {
+			return false
+		}
+	}
 	return operationID.MatchString(d.Artifact) && managedFingerprint(d.Issuer) && managedFingerprint(d.ProjectDigest) &&
 		len(d.Leaves) > 0 && (d.ComposeFile == "" || (filepath.IsAbs(d.ComposeFile) && composeServiceName.MatchString(d.ComposeName) && managedFingerprint(d.ComposeDigest)))
 }

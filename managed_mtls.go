@@ -38,21 +38,29 @@ func (s managedStore) applicationTrustBundle(hashes []string) ([]byte, error) {
 	return bundle, nil
 }
 
+func applicationTrustRoots(issuer, overlap string) []string {
+	roots := []string{issuer}
+	if overlap != "" && overlap != issuer {
+		roots = append(roots, overlap)
+	}
+	return roots
+}
+
 func (s managedStore) writeApplicationTrust(d *managedDeployment, config managedProject, issuer, overlap string) error {
 	ids := config.mtlsCertificates()
 	if len(ids) == 0 {
 		return nil
 	}
-	d.TrustRoots = []string{issuer}
-	if overlap != "" && overlap != issuer {
-		d.TrustRoots = append(d.TrustRoots, overlap)
-	}
+	d.TrustRoots = applicationTrustRoots(issuer, overlap)
 	bundle, err := s.applicationTrustBundle(d.TrustRoots)
 	if err != nil {
 		return err
 	}
 	files := make([]outputFile, 0, len(ids))
 	for _, id := range ids {
+		if d.certificateArtifact(id) != d.Artifact {
+			continue
+		}
 		output := s.certificateOutput(d.Artifact, id)
 		files = append(files, outputFile{path: filepath.Join(filepath.Dir(output.file), "ca.pem"), data: bundle, mode: 0644})
 	}
@@ -73,7 +81,7 @@ func (s managedStore) verifyApplicationTrust(d managedDeployment, config managed
 		return err
 	}
 	for _, id := range ids {
-		output := s.certificateOutput(d.Artifact, id)
+		output := s.certificateOutput(d.certificateArtifact(id), id)
 		actual, err := readManagedFile(filepath.Join(filepath.Dir(output.file), "ca.pem"))
 		if err != nil || !bytes.Equal(expected, actual) {
 			return fmt.Errorf("application trust bundle for certificate %q changed or is unavailable", id)
@@ -92,6 +100,7 @@ func (s managedStore) stageOverlapDeployment(p managedPlan, config managedProjec
 	}
 	d := previous
 	d.Artifact = newOperationID()
+	d.CertificateArtifacts = nil
 	d.ComposeFile, d.ComposeName, d.ComposeDigest = p.ComposeFile, p.ComposeName, p.ComposeDigest
 	complete := false
 	defer func() {
@@ -100,7 +109,7 @@ func (s managedStore) stageOverlapDeployment(p managedPlan, config managedProjec
 		}
 	}()
 	for _, cert := range config.Certificates {
-		prior := s.certificateOutput(previous.Artifact, cert.ID)
+		prior := s.certificateOutput(previous.certificateArtifact(cert.ID), cert.ID)
 		output := s.certificateOutput(d.Artifact, cert.ID)
 		if err := copyManagedPEM(prior.paths(), output); err != nil {
 			return nil, err
@@ -112,7 +121,7 @@ func (s managedStore) stageOverlapDeployment(p managedPlan, config managedProjec
 	if err := s.saveArtifactManifest(d.Artifact, config); err != nil {
 		return nil, err
 	}
-	services, err := s.writeComposeOverride(d.Artifact, config.Targets)
+	services, err := s.writeComposeOverride(d, config.Targets)
 	if err != nil {
 		return nil, err
 	}
