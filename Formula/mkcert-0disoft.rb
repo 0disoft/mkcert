@@ -1,19 +1,19 @@
 class Mkcert0disoft < Formula
   desc "Local development TLS certificates with project and CA lifecycle tools"
   homepage "https://github.com/0disoft/mkcert"
-  version "0.14.0"
+  version "2.2.1"
   license "BSD-3-Clause"
 
   depends_on :macos
 
   on_arm do
-    url "https://github.com/0disoft/mkcert/releases/download/v0.14.0/mkcert-v0.14.0-darwin-arm64"
-    sha256 "fa6230967c91a5148c1dc6c14386d21842fedf0ed62197c54b9248b8af4e30e5"
+    url "https://github.com/0disoft/mkcert/releases/download/v2.2.1/mkcert-v2.2.1-darwin-arm64"
+    sha256 "2383ecd885291d54ce6b94cac4afb090e96c294ef409d3bd98cbb58910951319"
   end
 
   on_intel do
-    url "https://github.com/0disoft/mkcert/releases/download/v0.14.0/mkcert-v0.14.0-darwin-amd64"
-    sha256 "0b0b812559485b4d71e1aa9fcd580ba0b9dc217d12591d396adedd1c33291788"
+    url "https://github.com/0disoft/mkcert/releases/download/v2.2.1/mkcert-v2.2.1-darwin-amd64"
+    sha256 "a002830e25d0e58f4e19917bf42034e536213c2fa06250abd34da5b39db74972"
   end
 
   def install
