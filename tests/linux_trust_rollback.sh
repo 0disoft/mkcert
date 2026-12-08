@@ -58,10 +58,13 @@ python3 -I - <<'PY'
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
+import threading
 
 binary = os.environ["MKCERT_TEST_BINARY"]
 marker = Path(os.environ["MKCERT_TEST_STATE"]) / "fail-refresh"
@@ -218,7 +221,107 @@ assert run("-CAROOT").stdout.strip() == str(next_ca)
 assert (old / "rootCA-key.pem").is_file()
 assert all(s["trusted"] for s in json.loads(run("-status", "-json", env=other_env).stdout)["stores"])
 assert public(run("-untrust-ca", old_hash, "-json")) == []
-assert public(run("-untrust-ca", next_hash, "-json"))[0]["state"] == "removed"
+
+# Keep the same CAROOT through a second rotation and verify services before
+# removing trust in the first successor CA.
+third = scratch / "third-ca"
+second = json.loads(run(*prepare, "-ecdsa", "-next-caroot", str(third)).stdout)
+third_hash = second["next_fingerprint_sha256"]
+assert second["base_caroot"] == str(old) and second["generation"] == 2, second
+assert [row["old_fingerprint_sha256"] for row in second["history"]] == [old_hash], second
+assert second["old_fingerprint_sha256"] == next_hash, second
+assert not (next_ca / ".mkcert-ca-rotation.json").exists()
+check_bundle("prepared", next_hash, third_hash)
+
+@contextmanager
+def tls_service(cert, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(0.1)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    conn.settimeout(1)
+                    try:
+                        with context.wrap_socket(conn, server_side=True):
+                            pass
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield f"127.0.0.1:{listener.getsockname()[1]}"
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
+config = scratch / "service.json"
+
+def service_config(address, name="localhost"):
+    config.write_text(json.dumps({"schema_version": 2, "entries": [{
+        "id": "web", "names": ["localhost"], "ecdsa": True,
+        "cert_file": "service.pem", "key_file": "service-key.pem",
+        "endpoints": [{"address": address, "server_name": name}],
+    }]}))
+
+second_retire = ("-rotate-ca", "retire", "-sha256", next_hash, "-json")
+gated = (*second_retire, "-config", str(config), "-timeout", "3s")
+with tls_service(scratch / "rotation.pem", scratch / "rotation-key.pem") as address:
+    service_config(address)
+    run("-config", str(config))
+    run("-rotate-ca", "activate")
+    run("-config", str(config))
+    stale = json.loads(run(*gated, expected_exit=1).stdout)
+    assert stale["phase"] == "active", stale
+    assert stale["service_verification"]["results"][0]["reason_code"] == "chain_untrusted", stale
+    assert "retirement" not in rotation_status()
+    live_store(rotation_status("-check-trust"), "old", next_hash, True, True, "owned")
+
+with socket.create_server(("127.0.0.1", 0)) as stalled:
+    service_config(f"127.0.0.1:{stalled.getsockname()[1]}")
+    expired = json.loads(run(*gated[:-2], "-timeout", "80ms", expected_exit=1).stdout)
+    assert expired["phase"] == "active" and "retirement" not in rotation_status(), expired
+    assert expired["service_verification"]["results"][0]["reason_code"] == "timeout", expired
+
+other_leaf, other_key = scratch / "other-leaf.pem", scratch / "other-leaf-key.pem"
+run("-ecdsa", "-cert-file", str(other_leaf), "-key-file", str(other_key), "localhost")
+with tls_service(other_leaf, other_key) as address:
+    service_config(address)
+    wrong_leaf = json.loads(run(*gated, expected_exit=1).stdout)
+    assert wrong_leaf["phase"] == "active" and "retirement" not in rotation_status(), wrong_leaf
+    assert wrong_leaf["service_verification"]["results"][0]["reason_code"] == "certificate_mismatch", wrong_leaf
+
+with tls_service(scratch / "service.pem", scratch / "service-key.pem") as address:
+    service_config(address)
+    os.environ["PATH"] = str(scratch / "bin") + os.pathsep + native_path
+    marker.touch()
+    partial = json.loads(run(*gated, expected_exit=1).stdout)
+    assert partial["phase"] == "retiring" and partial["retirement_scope_sha256"], partial
+    assert partial["service_verification"]["status"] == "verified", partial
+    os.environ["PATH"] = native_path
+    run(*second_retire, expected_exit=1)
+    service_config(address, "wrong.test")
+    narrowed = json.loads(run(*gated, expected_exit=1).stdout)
+    assert narrowed["service_verification"]["reason_code"] == "verification_scope_changed", narrowed
+    service_config(address)
+    finished = json.loads(run(*gated).stdout)
+    assert finished["phase"] == "retired" and finished["generation"] == 2, finished
+    assert finished["service_verification"]["expected_ca_fingerprint_sha256"] == third_hash, finished
+    assert [row["disposition"] for row in finished["retirement"]["stores"]] == ["removed"], finished
+
+assert run("-CAROOT").stdout.strip() == str(third)
+check_bundle("retired", third_hash)
+assert public(run("-untrust-ca", third_hash, "-json"))[0]["state"] == "removed"
+print("Two generations and gated retirement verified from one CAROOT")
 
 # The unrelated root was installed with the legacy command and has no
 # ownership receipt. It must survive retirement if later used as the old CA.

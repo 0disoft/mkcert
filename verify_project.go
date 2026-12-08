@@ -92,19 +92,38 @@ func (m *mkcert) verifyProjectTLS(report *projectTLSReport) error {
 	}
 	report.ExpectedCA = fingerprint(m.caCert.Raw)
 	report.ReasonCode = "invalid_project"
+	plan, err := m.prepareProjectTLSVerification()
+	if err != nil {
+		return err
+	}
+	return m.verifyProjectTLSPlan(plan, roots, report)
+}
+
+func (m *mkcert) prepareProjectTLSVerification() (projectPlan, error) {
 	plan, err := m.preflightProject()
 	if err != nil {
-		return fmt.Errorf("validate project configuration: %w", err)
+		return projectPlan{}, fmt.Errorf("validate project configuration: %w", err)
 	}
 	if plan.version != 2 {
-		return fmt.Errorf("-verify-project requires project schema_version 2")
+		if m.verifyProject {
+			return projectPlan{}, fmt.Errorf("-verify-project requires project schema_version 2")
+		}
+		return projectPlan{}, fmt.Errorf("project TLS verification requires project schema_version 2")
 	}
+	hasEndpoints := false
 	for _, pair := range plan.pairs {
 		if len(pair.endpoints) == 0 && len(m.projectEntries) != 0 {
-			return fmt.Errorf("entry %q has no TLS endpoints", pair.id)
+			return projectPlan{}, fmt.Errorf("entry %q has no TLS endpoints", pair.id)
 		}
+		hasEndpoints = hasEndpoints || len(pair.endpoints) != 0
 	}
+	if !hasEndpoints {
+		return projectPlan{}, fmt.Errorf("project declares no TLS endpoints")
+	}
+	return plan, nil
+}
 
+func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, roots *x509.CertPool, report *projectTLSReport) error {
 	var pending []pendingProjectTLSCheck
 	for _, pair := range plan.pairs {
 		if len(pair.endpoints) == 0 {
@@ -124,10 +143,6 @@ func (m *mkcert) verifyProjectTLS(report *projectTLSReport) error {
 			report.Results = append(report.Results, result)
 		}
 	}
-	if len(report.Results) == 0 {
-		return fmt.Errorf("project declares no TLS endpoints")
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), m.verifyTLSTimeout)
 	defer cancel()
 	verifyProjectTLSChecks(ctx, roots, pending, report.Results)

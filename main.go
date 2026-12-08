@@ -107,6 +107,8 @@ const advancedUsage = `Advanced options:
 
 	-rotate-ca ACTION [-next-caroot DIR] [-sha256 FINGERPRINT] [-json]
 	-rotate-ca status [-check-trust] [-json]
+	-rotate-ca migrate [-json]
+	-rotate-ca retire -sha256 FINGERPRINT [-config FILE [-entry ID]... [-timeout DURATION]] [-json]
 	    Prepare, inspect, activate, roll back, or retire a local CA rotation.
 
 	-CAROOT

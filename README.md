@@ -453,9 +453,10 @@ is available. The issuing CA and key stay at their existing `CAROOT`.
 ### Rotating a local CA
 
 Start while the old CA is still valid and trusted in the selected stores.
-Keep `CAROOT` set to the original issuing directory while running the
-rotation commands. Choose a separate, empty or nonexistent directory for
-the next CA.
+Keep `CAROOT` set to the original issuing directory for each rotation,
+including subsequent rotations. Choose a separate, empty or nonexistent
+directory for each next CA. `mkcert -CAROOT` reports the active issuer's
+directory, which may differ from the environment variable.
 
 ```sh
 mkcert -rotate-ca prepare -next-caroot "$next_caroot" -json
@@ -477,6 +478,19 @@ exact registration from effective trust, which can come from another
 entry. A check failure returns a nonzero exit code and keeps the available
 results and error details in the report.
 
+The current state is saved under the fixed `CAROOT`. `status -json` reports
+`base_caroot`, `generation`, and the `history` of previous completed
+generations when present. Once the current generation is `retired`, run
+`prepare -next-caroot NEW_DIR` again from the same `CAROOT` to start the
+next generation. Each retirement record stays in its old CA directory.
+
+To upgrade an existing version 1 rotation, run `mkcert -rotate-ca migrate`
+with `CAROOT` pointing to its original directory. A single rotation can be
+migrated in any phase. For a chain started from successive issuer
+directories, finish all linked rotations before migrating from the first
+directory. Migration preserves the active issuer and trust records. Older
+binaries cannot open the migrated state at that `CAROOT`.
+
 `activate` switches normal commands, including `-CAROOT`, `-ensure` and
 `-config`, to the new CA. Reissue the affected certificates and reload your
 development servers and clients. Before retiring the old trust, you can
@@ -484,17 +498,26 @@ switch issuance back with `mkcert -rotate-ca rollback`. Reapply your
 certificate configuration and reload the consumers after rolling back.
 
 ```sh
-mkcert -rotate-ca retire -sha256 "$old_fingerprint" -json
+mkcert -rotate-ca retire -sha256 "$old_fingerprint" -config mkcert.json -json
 ```
 
-Retire after verifying that clients use the new CA. The command requires
-the original fingerprint and removes only confirmed public-CA registrations
-owned by this workflow. Existing registrations made through other tools or
-the original `-install` command are preserved and may be removed through
-their respective trust stores. Both CA directories and signing keys are
-kept. An interrupted retirement resumes with the same command. Rollback is
-available up to the start of retirement. For another rotation, use the
-current issuing directory as the original `CAROOT` for that rotation.
+Retirement always requires the old CA's recorded fingerprint and removes
+only confirmed public-CA registrations owned by this workflow. Existing
+registrations made through other tools or the original `-install` command
+are preserved. Both CA directories and signing keys are kept. Rollback is
+available up to the start of retirement.
+
+With `-config`, retirement first checks the endpoints declared by a [version 2
+project](#verifying-project-endpoints) against the next CA and each entry's
+issued leaf certificate. Repeat `-entry` to select entries and use `-timeout`
+to change the shared network deadline. Every selected endpoint must verify
+before trust is removed. JSON includes the endpoint results under
+`service_verification`. The command rechecks the rotation state and CA
+fingerprints before starting trust removal. For a retry after an interrupted
+removal, use the same project entry IDs, certificate paths, and endpoint
+addresses and names. The command checks the servers again. For a manual
+cutover, run `retire` with only the old fingerprint after checking your
+clients.
 
 After retirement starts, `status -json` includes the last recorded outcome
 for each checked store under `retirement`, including across retries.

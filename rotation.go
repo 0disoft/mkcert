@@ -18,28 +18,35 @@ const (
 )
 
 type rotationState struct {
-	Version   int             `json:"schema_version"`
-	Phase     string          `json:"phase"`
-	OldDir    string          `json:"old_caroot"`
-	OldSHA256 string          `json:"old_fingerprint_sha256"`
-	NextDir   string          `json:"next_caroot"`
-	NextSHA   string          `json:"next_fingerprint_sha256,omitempty"`
-	ECDSA     bool            `json:"ecdsa"`
-	Stores    []string        `json:"stores"`
-	Verified  []trustLocation `json:"verified_stores,omitempty"`
+	Version         int                 `json:"schema_version"`
+	BaseDir         string              `json:"base_caroot,omitempty"`
+	Generation      int                 `json:"generation,omitempty"`
+	Revision        uint64              `json:"revision,omitempty"`
+	History         []completedRotation `json:"history,omitempty"`
+	RetirementScope string              `json:"retirement_scope_sha256,omitempty"`
+	Phase           string              `json:"phase"`
+	OldDir          string              `json:"old_caroot"`
+	OldSHA256       string              `json:"old_fingerprint_sha256"`
+	NextDir         string              `json:"next_caroot"`
+	NextSHA         string              `json:"next_fingerprint_sha256,omitempty"`
+	ECDSA           bool                `json:"ecdsa"`
+	Stores          []string            `json:"stores"`
+	Verified        []trustLocation     `json:"verified_stores,omitempty"`
 }
 
 type rotationOwner struct {
 	OldDir    string `json:"old_caroot"`
 	OldSHA256 string `json:"old_fingerprint_sha256"`
+	BaseDir   string `json:"base_caroot,omitempty"`
 }
 
 type rotationReport struct {
 	rotationState
-	ActiveDir  string                `json:"active_caroot"`
-	Trust      *publicTrustReport    `json:"trust,omitempty"`
-	LiveTrust  []rotationTrustReport `json:"live_trust,omitempty"`
-	Retirement *rotationRetirement   `json:"retirement,omitempty"`
+	ActiveDir           string                `json:"active_caroot"`
+	Trust               *publicTrustReport    `json:"trust,omitempty"`
+	LiveTrust           []rotationTrustReport `json:"live_trust,omitempty"`
+	Retirement          *rotationRetirement   `json:"retirement,omitempty"`
+	ServiceVerification *projectTLSReport     `json:"service_verification,omitempty"`
 }
 
 func (r rotationState) usesNext() bool {
@@ -51,11 +58,11 @@ func loadRotation(dir string) (rotationState, error) {
 	if err := readCAState(filepath.Join(dir, rotationStateName), &state); err != nil {
 		return state, err
 	}
-	if state.Version != 1 || !filepath.IsAbs(state.OldDir) || !filepath.IsAbs(state.NextDir) || samePath(state.OldDir, state.NextDir) {
+	if !filepath.IsAbs(state.OldDir) || !filepath.IsAbs(state.NextDir) || samePath(state.OldDir, state.NextDir) {
 		return state, fmt.Errorf("invalid CA rotation paths or schema in %q", dir)
 	}
-	oldDir, err := resolvedPath(dir)
-	if err != nil || !samePath(oldDir, state.OldDir) {
+	base, err := resolvedPath(dir)
+	if err != nil || !samePath(base, state.stateDir()) {
 		return state, fmt.Errorf("rotation state does not belong to %q", dir)
 	}
 	for _, sha := range []string{state.OldSHA256, state.NextSHA} {
@@ -75,7 +82,7 @@ func loadRotation(dir string) (rotationState, error) {
 	default:
 		return state, fmt.Errorf("invalid rotation phase %q in %q", state.Phase, dir)
 	}
-	return state, nil
+	return state, state.validateGenerations()
 }
 
 func activeCAROOT() (string, []string, error) {
@@ -92,6 +99,11 @@ func activeCAROOT() (string, []string, error) {
 		}
 		if err != nil {
 			return "", nil, err
+		}
+		if state.Version == 2 {
+			activeDir, sha := state.activeGeneration()
+			_, err := rotationCA(activeDir, sha, false, false)
+			return activeDir, append(rotationDirs, state.generationDirs()...), err
 		}
 		if seen[state.OldDir] {
 			return "", nil, fmt.Errorf("cycle in CA rotation starting at %q", getCAROOT())
@@ -145,6 +157,10 @@ func (m *mkcert) runRotation(stdout io.Writer) error {
 		return errors.Join(actionErr, writeIssuanceJSON(stdout, report))
 	}
 	_, err := fmt.Fprintf(stdout, "CA rotation %s\nActive CAROOT: %s\n", report.Phase, report.ActiveDir)
+	if err == nil && report.Version == 2 {
+		_, err = fmt.Fprintf(stdout, "Rotation CAROOT: %s\nGeneration: %d (%d previous completed)\n",
+			report.BaseDir, report.Generation, len(report.History))
+	}
 	if err == nil && report.OldSHA256 != "" {
 		_, err = fmt.Fprintf(stdout, "Old CA %s (%s)\nNext CA %s (%s)\n", report.OldSHA256, report.OldDir, report.NextSHA, report.NextDir)
 	}
@@ -153,6 +169,9 @@ func (m *mkcert) runRotation(stdout io.Writer) error {
 	}
 	if err == nil {
 		err = writeRotationTrust(stdout, report)
+	}
+	if err == nil && report.ServiceVerification != nil {
+		err = writeProjectTLSReport(stdout, *report.ServiceVerification)
 	}
 	return errors.Join(actionErr, err)
 }
@@ -165,6 +184,12 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 	base, err := resolvedPath(base)
 	if err != nil {
 		return rotationReport{}, err
+	}
+	if err := verifyRotationBase(base); err != nil {
+		return rotationReport{}, err
+	}
+	if m.rotateAction == "retire" && m.configFile != "" {
+		return m.retireVerifiedRotation(base)
 	}
 	if m.rotateAction != "status" {
 		if baseInfo, err := os.Stat(base); err != nil || !baseInfo.IsDir() {
@@ -187,7 +212,7 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 			}
 			return report, nil
 		case "prepare":
-			state, err = m.startRotation(base)
+			state, err = m.startRotation(base, rotationState{})
 		default:
 			return rotationReport{}, fmt.Errorf("no rotation in %q; run -rotate-ca prepare first", base)
 		}
@@ -195,7 +220,13 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 	if err != nil {
 		return rotationReport{}, err
 	}
-	report := rotationReport{rotationState: state, ActiveDir: state.OldDir}
+	if m.rotateAction == "prepare" && state.Version == 2 && state.Phase == "retired" {
+		state, err = m.startRotation(base, state)
+		if err != nil {
+			return rotationReport{}, err
+		}
+	}
+	report := newRotationReport(state)
 	switch m.rotateAction {
 	case "status":
 		err = report.inspectStatus(m.checkRotationTrust)
@@ -207,14 +238,18 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 		err = switchRotation(&report.rotationState, false)
 	case "retire":
 		err = m.retireRotation(&report)
+	case "migrate":
+		var migrated rotationState
+		migrated, err = migrateRotation(base, state)
+		if err == nil {
+			report = newRotationReport(migrated)
+		}
 	}
-	if report.usesNext() {
-		report.ActiveDir = report.NextDir
-	}
+	report.ActiveDir, _ = report.activeGeneration()
 	return report, err
 }
 
-func (m *mkcert) startRotation(base string) (rotationState, error) {
+func (m *mkcert) startRotation(base string, previous rotationState) (rotationState, error) {
 	if m.nextCAROOT == "" {
 		return rotationState{}, fmt.Errorf("a new rotation requires -next-caroot DIR")
 	}
@@ -222,8 +257,10 @@ func (m *mkcert) startRotation(base string) (rotationState, error) {
 	if err != nil {
 		return rotationState{}, err
 	}
-	if samePath(base, next) {
-		return rotationState{}, fmt.Errorf("the next CA requires a different directory")
+	for _, dir := range append(previous.generationDirs(), base) {
+		if samePath(dir, next) {
+			return rotationState{}, fmt.Errorf("the next CA requires a directory outside the recorded CA generations")
+		}
 	}
 	entries, err := os.ReadDir(next)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -232,7 +269,11 @@ func (m *mkcert) startRotation(base string) (rotationState, error) {
 	if len(entries) != 0 {
 		return rotationState{}, fmt.Errorf("the next CA directory %q must be empty", next)
 	}
-	old, err := rotationCA(base, "", true, false)
+	oldDir, expected := base, ""
+	if previous.Version != 0 {
+		oldDir, expected = previous.activeGeneration()
+	}
+	old, err := rotationCA(oldDir, expected, true, false)
 	if err != nil {
 		return rotationState{}, err
 	}
@@ -243,7 +284,11 @@ func (m *mkcert) startRotation(base string) (rotationState, error) {
 	if len(selection) == 0 {
 		return rotationState{}, fmt.Errorf("select at least one trust store for the next CA")
 	}
-	state := rotationState{Version: 1, Phase: "preparing", OldDir: base, OldSHA256: fingerprint(old.Raw), NextDir: next, ECDSA: m.ecdsa}
+	state := rotationState{Version: 2, BaseDir: base, Generation: previous.Generation + 1, Revision: 1,
+		Phase: "preparing", OldDir: oldDir, OldSHA256: fingerprint(old.Raw), NextDir: next, ECDSA: m.ecdsa}
+	if previous.Version != 0 {
+		state.History = append(previous.History, previous.completedGeneration())
+	}
 	for store := range selection {
 		state.Stores = append(state.Stores, store)
 	}
@@ -252,16 +297,22 @@ func (m *mkcert) startRotation(base string) (rotationState, error) {
 }
 
 func (state rotationState) save() error {
-	return writeCAState(filepath.Join(state.OldDir, rotationStateName), state)
+	return writeCAState(filepath.Join(state.stateDir(), rotationStateName), state)
 }
 
 func (state *rotationState) setPhase(phase string) error {
 	next := *state
 	next.Phase = phase
+	if next.Version == 2 {
+		if next.Revision == ^uint64(0) {
+			return fmt.Errorf("CA rotation revision limit reached")
+		}
+		next.Revision++
+	}
 	if err := next.save(); err != nil {
 		return err
 	}
-	state.Phase = phase
+	*state = next
 	return nil
 }
 
@@ -276,11 +327,12 @@ func (state rotationState) reserveNext() error {
 	}
 	defer unlock()
 	path := filepath.Join(state.NextDir, rotationOwnerName)
-	expected := rotationOwner{state.OldDir, state.OldSHA256}
+	expected := rotationOwner{OldDir: state.OldDir, OldSHA256: state.OldSHA256, BaseDir: state.BaseDir}
 	var owner rotationOwner
 	err = readCAState(path, &owner)
 	if err == nil {
-		if owner != expected {
+		if owner.OldDir != expected.OldDir || owner.OldSHA256 != expected.OldSHA256 ||
+			(owner.BaseDir != "" && owner.BaseDir != expected.BaseDir) {
 			return fmt.Errorf("the next CA directory is reserved by another rotation")
 		}
 		return nil
@@ -406,19 +458,29 @@ func switchRotation(state *rotationState, activate bool) error {
 	return state.setPhase(phase)
 }
 
-func (m *mkcert) retireRotation(report *rotationReport) error {
-	state := &report.rotationState
+func (m *mkcert) validateRetirement(state rotationState) error {
 	expected, err := parseFingerprint(m.expectedSHA256)
 	if err != nil || expected != state.OldSHA256 {
 		return fmt.Errorf("retirement requires the recorded old CA fingerprint")
 	}
+	if !state.usesNext() {
+		return fmt.Errorf("activate the next CA and update its consumers before retirement")
+	}
+	return nil
+}
+
+func (m *mkcert) retireRotation(report *rotationReport) error {
+	state := &report.rotationState
+	if err := m.validateRetirement(*state); err != nil {
+		return err
+	}
 	if state.Phase == "retired" {
 		return report.inspectStatus(false)
 	}
-	if state.Phase != "active" && state.Phase != "retiring" {
-		return fmt.Errorf("activate the next CA and update its consumers before retirement")
+	if state.RetirementScope != "" && (report.ServiceVerification == nil || report.ServiceVerification.Status != "verified") {
+		return fmt.Errorf("resume retirement with -config and the original TLS verification scope")
 	}
-	old, err := rotationCA(state.OldDir, expected, false, false)
+	old, err := rotationCA(state.OldDir, state.OldSHA256, false, false)
 	if err != nil {
 		return err
 	}

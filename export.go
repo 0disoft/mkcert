@@ -90,11 +90,10 @@ func (m *mkcert) overlapCA() (*x509.Certificate, string, error) {
 		return nil, state.Phase, nil
 	}
 
-	activeDir, activeSHA := state.OldDir, state.OldSHA256
+	activeDir, activeSHA := state.activeGeneration()
 	otherDir, otherSHA := state.NextDir, state.NextSHA
 	if state.usesNext() {
-		activeDir, otherDir = otherDir, activeDir
-		activeSHA, otherSHA = otherSHA, activeSHA
+		otherDir, otherSHA = state.OldDir, state.OldSHA256
 	}
 	resolved, err := resolvedPath(m.CAROOT)
 	if err != nil {

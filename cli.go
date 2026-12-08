@@ -69,7 +69,7 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 	if supplied["verify-project"] {
 		return c.validateProjectVerification(supplied)
 	}
-	if supplied["verify-tls"] || supplied["timeout"] {
+	if supplied["verify-tls"] || (supplied["timeout"] && !supplied["rotate-ca"]) {
 		return c.validateTLSVerification(supplied)
 	}
 	if c.exportMode || supplied["overlap"] {
@@ -259,12 +259,23 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 			if c.expectedSHA256 == "" {
 				return fmt.Errorf("-rotate-ca retire requires the old CA's -sha256 fingerprint")
 			}
-			allowed = append(allowed, "sha256")
+			allowed = append(allowed, "sha256", "config", "entry", "timeout")
+			if c.configFile == "" && (supplied["config"] || supplied["entry"] || supplied["timeout"]) {
+				return fmt.Errorf("retirement TLS verification requires -config FILE")
+			}
+			if c.verifyTLSTimeout <= 0 {
+				return fmt.Errorf("-timeout must be positive")
+			}
+			for _, id := range c.projectEntries {
+				if id == "" {
+					return fmt.Errorf("-entry requires an entry ID")
+				}
+			}
 		case "status":
 			allowed = append(allowed, "check-trust")
-		case "activate", "rollback":
+		case "activate", "rollback", "migrate":
 		default:
-			return fmt.Errorf("-rotate-ca requires prepare, status, activate, rollback, or retire")
+			return fmt.Errorf("-rotate-ca requires prepare, status, activate, rollback, retire, or migrate")
 		}
 	default:
 		return fmt.Errorf("use -trust-ca FILE with -sha256 FINGERPRINT, -untrust-ca FINGERPRINT, or -rotate-ca ACTION")

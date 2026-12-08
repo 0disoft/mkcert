@@ -12,6 +12,8 @@ import (
 	"github.com/gofrs/flock"
 )
 
+const maxCAStateSize = 1 << 20
+
 func openRegular(path string) (*os.File, error) {
 	if err := validateOutput(path); err != nil {
 		return nil, err
@@ -25,7 +27,7 @@ func readCAState(path string, value any) error {
 		return err
 	}
 	defer file.Close()
-	d := json.NewDecoder(io.LimitReader(file, 1<<20))
+	d := json.NewDecoder(io.LimitReader(file, maxCAStateSize))
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {
 		return fmt.Errorf("read %q: %w", path, err)
@@ -40,6 +42,9 @@ func writeCAState(path string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
+	}
+	if len(data)+1 > maxCAStateSize {
+		return fmt.Errorf("CA state %q exceeds %d bytes", path, maxCAStateSize)
 	}
 	return writeFiles([]outputFile{{path: path, data: append(data, '\n'), mode: 0600}})
 }
