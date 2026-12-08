@@ -18,7 +18,7 @@ const managedUsage = `Managed projects (v2):
   mkcert managed init --state DIR --ca ID [--from-caroot DIR]
   mkcert managed migrate-project --ca ID --project ID --config LEGACY --out FILE
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
-  mkcert managed plan --state DIR --ca ID [--operation deploy|retire]
+  mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
   mkcert managed status --state DIR --ca ID [--plan ID]
   mkcert managed prepare-ca|activate-ca|rollback-ca --state DIR --ca ID
@@ -70,7 +70,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"init":            {"from-caroot", "ecdsa"},
 		"migrate-project": {"project", "config", "out"},
 		"register":        {"config", "legacy"},
-		"plan":            {"operation", "timeout"},
+		"plan":            {"project", "operation", "timeout"},
 		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan"},
 		"status": {"plan"}, "prepare-ca": {"ecdsa"}, "activate-ca": {}, "rollback-ca": {},
 		"trust": {"stores", "generation"}, "export-ca": {"out", "overlap"},
@@ -110,6 +110,9 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		if (c.operation != "deploy" && c.operation != "retire") || c.timeout <= 0 {
 			return fmt.Errorf("plan requires deploy or retire and a positive timeout")
 		}
+		if c.project != "" && (!managedID.MatchString(c.project) || c.operation == "retire") {
+			return fmt.Errorf("--project selects a deploy project; retirement always covers the entire CA")
+		}
 	case "apply", "resume", "rollback":
 		if !operationID.MatchString(c.planID) {
 			return fmt.Errorf("a valid --plan ID is required")
@@ -131,19 +134,20 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 }
 
 type managedReport struct {
-	Version int                `json:"schema_version"`
-	Action  string             `json:"action"`
-	CA      string             `json:"ca_id"`
-	Project string             `json:"project_id,omitempty"`
-	PlanID  string             `json:"plan_id,omitempty"`
-	Phase   string             `json:"phase"`
-	Reason  string             `json:"reason_code"`
-	Detail  string             `json:"detail,omitempty"`
-	State   *managedAuthority  `json:"authority,omitempty"`
-	Plan    *managedPlan       `json:"plan,omitempty"`
-	TLS     *projectTLSReport  `json:"tls,omitempty"`
-	Node    []nodeProbeResult  `json:"node,omitempty"`
-	Trust   *publicTrustReport `json:"trust,omitempty"`
+	Version  int                   `json:"schema_version"`
+	Action   string                `json:"action"`
+	CA       string                `json:"ca_id"`
+	Project  string                `json:"project_id,omitempty"`
+	PlanID   string                `json:"plan_id,omitempty"`
+	Phase    string                `json:"phase"`
+	Reason   string                `json:"reason_code"`
+	Detail   string                `json:"detail,omitempty"`
+	State    *managedAuthority     `json:"authority,omitempty"`
+	Plan     *managedPlan          `json:"plan,omitempty"`
+	TLS      *projectTLSReport     `json:"tls,omitempty"`
+	Node     []nodeProbeResult     `json:"node,omitempty"`
+	Trust    *publicTrustReport    `json:"trust,omitempty"`
+	Projects []managedProjectProof `json:"project_checks,omitempty"`
 }
 
 func (c managedCommand) run(out io.Writer, compose composeCommand) error {
@@ -215,7 +219,7 @@ func (c managedCommand) execute(ctx context.Context, compose composeCommand, rep
 	case "register":
 		return store.register(ctx, compose, &state, c.config, c.legacy, report)
 	case "plan":
-		return store.plan(ctx, compose, state, c.operation, c.timeout, report)
+		return store.plan(ctx, compose, state, c.operation, c.project, c.timeout, report)
 	case "prepare-ca":
 		return store.prepareCA(&state, c.ecdsa)
 	case "activate-ca":

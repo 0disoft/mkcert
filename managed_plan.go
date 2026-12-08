@@ -6,28 +6,46 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
 type managedPlan struct {
-	Version       int                  `json:"schema_version"`
-	ID            string               `json:"id"`
-	Kind          string               `json:"operation"`
-	Phase         string               `json:"phase"`
-	Revision      uint64               `json:"authority_revision"`
-	Project       string               `json:"project_id"`
-	Digest        string               `json:"project_sha256"`
-	Current       string               `json:"issuer_sha256"`
-	OldCA         string               `json:"previous_ca_sha256,omitempty"`
-	Timeout       time.Duration        `json:"timeout_ns"`
-	ComposeFile   string               `json:"compose_file,omitempty"`
-	ComposeName   string               `json:"compose_name,omitempty"`
-	ComposeDigest string               `json:"compose_sha256,omitempty"`
-	Previous      *managedDeployment   `json:"previous_deployment,omitempty"`
-	Deployment    *managedDeployment   `json:"staged_deployment,omitempty"`
-	Removals      []managedTrustChange `json:"trust_changes,omitempty"`
-	TLS           *projectTLSReport    `json:"verified_tls,omitempty"`
-	Node          []nodeProbeResult    `json:"verified_node,omitempty"`
+	Version       int                       `json:"schema_version"`
+	ID            string                    `json:"id"`
+	Kind          string                    `json:"operation"`
+	Phase         string                    `json:"phase"`
+	Revision      uint64                    `json:"authority_revision"`
+	Project       string                    `json:"project_id,omitempty"`
+	Digest        string                    `json:"project_sha256,omitempty"`
+	Current       string                    `json:"issuer_sha256"`
+	OldCA         string                    `json:"previous_ca_sha256,omitempty"`
+	Timeout       time.Duration             `json:"timeout_ns"`
+	ComposeFile   string                    `json:"compose_file,omitempty"`
+	ComposeName   string                    `json:"compose_name,omitempty"`
+	ComposeDigest string                    `json:"compose_sha256,omitempty"`
+	Previous      *managedDeployment        `json:"previous_deployment,omitempty"`
+	Deployment    *managedDeployment        `json:"staged_deployment,omitempty"`
+	Overlap       *managedDeployment        `json:"overlap_deployment,omitempty"`
+	OverlapReady  bool                      `json:"overlap_verified,omitempty"`
+	Removals      []managedTrustChange      `json:"trust_changes,omitempty"`
+	TLS           *projectTLSReport         `json:"verified_tls,omitempty"`
+	Node          []nodeProbeResult         `json:"verified_node,omitempty"`
+	Members       []managedRetirementMember `json:"retirement_projects,omitempty"`
+	Proofs        []managedProjectProof     `json:"verified_projects,omitempty"`
+}
+
+type managedRetirementMember struct {
+	Project  string `json:"project_id"`
+	Digest   string `json:"project_sha256"`
+	Artifact string `json:"artifact"`
+}
+
+type managedProjectProof struct {
+	Project string            `json:"project_id"`
+	TLS     *projectTLSReport `json:"tls,omitempty"`
+	Node    []nodeProbeResult `json:"node,omitempty"`
+	Detail  string            `json:"detail,omitempty"`
 }
 
 type managedTrustChange struct {
@@ -44,9 +62,10 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 		return p, err
 	}
 	if p.Version != 1 || p.ID != id || (p.Kind != "deploy" && p.Kind != "retire") || p.Revision == 0 ||
-		!managedID.MatchString(p.Project) || !managedFingerprint(p.Digest) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
+		!validManagedPlanScope(p) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
 		(p.OldCA != "" && !managedFingerprint(p.OldCA)) || (p.Kind == "retire" && p.OldCA == "") ||
 		(p.Previous != nil && !validManagedDeployment(p.Previous)) || (p.Deployment != nil && !validManagedDeployment(p.Deployment)) ||
+		(p.Overlap != nil && !validManagedDeployment(p.Overlap)) || (p.OverlapReady && p.Overlap == nil) ||
 		(p.ComposeFile != "" && (!filepath.IsAbs(p.ComposeFile) || !composeServiceName.MatchString(p.ComposeName) || !managedFingerprint(p.ComposeDigest))) {
 		return p, fmt.Errorf("invalid managed plan")
 	}
@@ -56,6 +75,24 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 		return p, fmt.Errorf("invalid managed plan phase %q", p.Phase)
 	}
 	return p, nil
+}
+
+func validManagedPlanScope(p managedPlan) bool {
+	if len(p.Members) == 0 {
+		return managedID.MatchString(p.Project) && managedFingerprint(p.Digest)
+	}
+	if p.Kind != "retire" || len(p.Members) < 2 || p.Project != "" || p.Digest != "" {
+		return false
+	}
+	var last string
+	for _, member := range p.Members {
+		if !managedID.MatchString(member.Project) || member.Project <= last ||
+			!managedFingerprint(member.Digest) || !operationID.MatchString(member.Artifact) {
+			return false
+		}
+		last = member.Project
+	}
+	return true
 }
 
 func (s managedStore) planPath(id string) string {
@@ -70,44 +107,83 @@ func (s managedStore) savePlan(p *managedPlan) error {
 	return writeCAState(path, p)
 }
 
-func (s managedStore) plan(ctx context.Context, run composeCommand, state managedAuthority, kind string, timeout time.Duration, report *managedReport) error {
-	input, err := s.registeredProject(state)
-	if err != nil {
-		return err
+func (s managedStore) plan(ctx context.Context, run composeCommand, state managedAuthority, kind, project string, timeout time.Duration, report *managedReport) error {
+	ids := state.projectIDs()
+	if len(ids) == 0 {
+		return fmt.Errorf("register a managed project first")
 	}
 	p := managedPlan{
 		Version: 1, ID: newOperationID(), Kind: kind, Phase: "planned", Revision: state.Revision,
-		Project: input.config.ID, Digest: input.digest, Current: state.Current, OldCA: state.Previous,
-		Timeout: timeout, Previous: state.Deployment,
+		Current: state.Current, OldCA: state.Previous, Timeout: timeout,
 	}
-	if input.composeFile != "" {
-		name := ""
-		if state.Deployment != nil {
-			name = state.Deployment.ComposeName
+	switch {
+	case kind == "retire" && len(ids) > 1:
+		for _, id := range ids {
+			item := p
+			input, err := s.bindPlanToProject(ctx, run, state, &item, id)
+			if err != nil {
+				return fmt.Errorf("project %q: %w", id, err)
+			}
+			if err := item.validateRetirement(state, input); err != nil {
+				return fmt.Errorf("project %q: %w", id, err)
+			}
+			p.Members = append(p.Members, managedRetirementMember{Project: id, Digest: item.Digest, Artifact: item.Previous.Artifact})
 		}
-		compose, config, err := managedComposeConfig(ctx, run, input.composeFile, name, timeout)
+	default:
+		if project == "" {
+			if len(ids) != 1 {
+				return fmt.Errorf("select a deploy project with --project ID")
+			}
+			project = ids[0]
+		}
+		input, err := s.bindPlanToProject(ctx, run, state, &p, project)
 		if err != nil {
 			return err
 		}
-		if err := validateManagedServices(input, config); err != nil {
-			return err
-		}
-		p.ComposeFile, p.ComposeName, p.ComposeDigest = input.composeFile, compose.name, compose.revision
-	}
-	if kind == "retire" {
-		if err := p.validateRetirement(state, input); err != nil {
-			return err
+		if kind == "retire" {
+			if err := p.validateRetirement(state, input); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.savePlan(&p); err != nil {
 		return err
 	}
+	report.Project = p.Project
 	report.Plan, report.PlanID, report.Phase = &p, p.ID, p.Phase
 	return nil
 }
 
+func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand, state managedAuthority, p *managedPlan, project string) (managedProjectInput, error) {
+	input, err := s.registeredProject(state, project)
+	if err != nil {
+		return input, err
+	}
+	p.Project, p.Digest, p.Previous = input.config.ID, input.digest, state.project(project).Deployment
+	if input.composeFile != "" {
+		name := ""
+		if p.Previous != nil {
+			name = p.Previous.ComposeName
+		}
+		compose, config, err := managedComposeConfig(ctx, run, input.composeFile, name, p.Timeout)
+		if err != nil {
+			return input, err
+		}
+		if err := validateManagedServices(input, config); err != nil {
+			return input, err
+		}
+		for _, id := range state.projectIDs() {
+			if other := state.project(id).Deployment; id != project && other != nil && other.ComposeName == compose.name {
+				return input, fmt.Errorf("Compose project name %q already belongs to managed project %q", compose.name, id)
+			}
+		}
+		p.ComposeFile, p.ComposeName, p.ComposeDigest = input.composeFile, compose.name, compose.revision
+	}
+	return input, nil
+}
+
 func (p managedPlan) validateRetirement(state managedAuthority, input managedProjectInput) error {
-	d := state.Deployment
+	d := state.project(p.Project).Deployment
 	if p.OldCA == "" || p.OldCA != state.Previous || d == nil || d.Issuer != state.Current ||
 		d.ProjectDigest != input.digest || d.ComposeDigest != p.ComposeDigest ||
 		d.ComposeName != p.ComposeName || d.ComposeFile != p.ComposeFile {
@@ -116,18 +192,46 @@ func (p managedPlan) validateRetirement(state managedAuthority, input managedPro
 	return input.retirementCoverage()
 }
 
+func (p managedPlan) retirementScopes(state managedAuthority) ([]managedPlan, error) {
+	ids := state.projectIDs()
+	if len(p.Members) == 0 {
+		if len(ids) != 1 || ids[0] != p.Project {
+			return nil, fmt.Errorf("the registered project set changed; make a new retirement plan")
+		}
+		return []managedPlan{p}, nil
+	}
+	memberIDs := make([]string, 0, len(p.Members))
+	var scopes []managedPlan
+	for _, member := range p.Members {
+		memberIDs = append(memberIDs, member.Project)
+		d := state.project(member.Project).Deployment
+		if d == nil || d.Artifact != member.Artifact || d.ProjectDigest != member.Digest {
+			return nil, fmt.Errorf("project %q no longer matches the retirement plan", member.Project)
+		}
+		scopes = append(scopes, managedPlan{
+			Project: member.Project, Digest: member.Digest, OldCA: p.OldCA, Current: p.Current, Timeout: p.Timeout,
+			ComposeFile: d.ComposeFile, ComposeName: d.ComposeName, ComposeDigest: d.ComposeDigest,
+		})
+	}
+	if !slices.Equal(ids, memberIDs) {
+		return nil, fmt.Errorf("the registered project set changed; make a new retirement plan")
+	}
+	return scopes, nil
+}
+
 func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *managedAuthority, id, action string, report *managedReport) error {
 	p, err := s.loadPlan(id)
 	if err != nil {
 		return err
 	}
 	report.Plan, report.PlanID, report.Phase = &p, p.ID, p.Phase
+	report.Project = p.Project
 	defer func() { report.Phase = p.Phase }()
 
 	if state.Pending != "" && state.Pending != p.ID {
 		return fmt.Errorf("plan %s must finish before running %s", state.Pending, p.ID)
 	}
-	if state.Project == nil || state.Project.ID != p.Project {
+	if p.Project != "" && state.project(p.Project).Registration.ID == "" {
 		return fmt.Errorf("the managed project for this plan is unavailable")
 	}
 	if state.Pending == "" && state.Last == p.ID {
@@ -137,12 +241,24 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		if p.Phase == "rolled_back" || (p.Phase == "complete" && action != "rollback") {
 			return nil
 		}
-		// Only the latest, unchanged completed plan can be compensated.
-		if state.Revision != p.Revision+1 {
+		if p.Kind == "retire" && state.Revision != p.Revision+1 {
 			return fmt.Errorf("authority changed after this plan completed")
 		}
-		if action == "rollback" || p.Phase == "reverting" {
+		if p.Kind == "retire" && (action == "rollback" || p.Phase == "reverting") {
 			return s.beginRollback(ctx, run, state, &p, report)
+		}
+	}
+	if state.Pending == p.ID && (p.Phase == "reverting" || p.Phase == "reverted") {
+		return s.beginRollback(ctx, run, state, &p, report)
+	}
+	if state.Pending == "" && p.Kind == "deploy" && (p.Phase == "complete" || p.Phase == "reverting") {
+		d := state.project(p.Project).Deployment
+		if d != nil && p.Deployment != nil && d.Artifact == p.Deployment.Artifact &&
+			state.Current == p.Current && state.Previous == p.OldCA {
+			if action == "rollback" || p.Phase == "reverting" {
+				return s.beginRollback(ctx, run, state, &p, report)
+			}
+			return nil
 		}
 	}
 	if state.Revision != p.Revision || p.Current != state.Current {
@@ -161,18 +277,17 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		return s.commitPlan(state, &p)
 	}
 
-	input, err := s.registeredProject(*state)
-	if err != nil {
-		return err
-	}
-	if input.digest != p.Digest || input.composeFile != p.ComposeFile {
-		return fmt.Errorf("project configuration changed after planning")
-	}
-	if _, _, err := p.checkedCompose(ctx, run); err != nil {
-		return err
-	}
+	var input managedProjectInput
 	if p.Kind == "retire" {
-		if err := p.validateRetirement(*state, input); err != nil {
+		if _, err := p.retirementScopes(*state); err != nil {
+			return err
+		}
+	} else {
+		input, err = s.checkedPlanProject(*state, p)
+		if err != nil {
+			return err
+		}
+		if _, _, err := p.checkedCompose(ctx, run); err != nil {
 			return err
 		}
 	}
@@ -187,26 +302,31 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	case "deploy":
 		err = s.applyDeploymentPlan(ctx, run, &p, input, report)
 	case "retire":
-		err = s.applyRetirementPlan(ctx, run, state, &p, input, report)
+		err = s.applyRetirementPlan(ctx, run, state, &p, report)
 	}
 	if err != nil {
 		return fmt.Errorf("%w; plan %s can be resumed or rolled back", err, p.ID)
 	}
 	if p.Kind == "deploy" {
-		current, err := s.registeredProject(*state)
-		if err != nil {
+		if _, err := s.checkedPlanProject(*state, p); err != nil {
 			return err
-		}
-		if current.digest != p.Digest || current.composeFile != p.ComposeFile {
-			return fmt.Errorf("project changed during deployment; resume or roll back the plan")
 		}
 	}
 	p.TLS, p.Node = report.TLS, report.Node
+	p.Proofs = report.Projects
 	p.Phase = "verified"
 	if err := s.savePlan(&p); err != nil {
 		return err
 	}
 	return s.commitPlan(state, &p)
+}
+
+func (s managedStore) checkedPlanProject(state managedAuthority, p managedPlan) (managedProjectInput, error) {
+	input, err := s.registeredProject(state, p.Project)
+	if err == nil && (input.digest != p.Digest || input.composeFile != p.ComposeFile) {
+		err = fmt.Errorf("project configuration changed after planning")
+	}
+	return input, err
 }
 
 func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error {
@@ -215,14 +335,18 @@ func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error 
 	}
 	switch {
 	case p.Phase == "reverted" && p.Kind == "deploy":
-		state.Deployment = p.Previous
+		slot := state.project(p.Project)
+		slot.Deployment = p.rollbackDeployment()
+		state.setProject(slot)
 	case p.Phase == "reverted" && p.Kind == "retire":
 		state.Previous = p.OldCA
 		if n := len(state.History); n > 0 && state.History[n-1] == p.OldCA {
 			state.History = state.History[:n-1]
 		}
 	case p.Kind == "deploy":
-		state.Deployment = p.Deployment
+		slot := state.project(p.Project)
+		slot.Deployment = p.Deployment
+		state.setProject(slot)
 	case p.Kind == "retire":
 		state.History = append(state.History, state.Previous)
 		state.Previous = ""

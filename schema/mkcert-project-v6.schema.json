@@ -65,8 +65,12 @@
       "required": ["id", "kind", "certificate", "address"],
       "dependencies": {
         "client_certificate": ["health_path"],
-        "health_path": ["client_certificate"]
+        "health_path": ["client_certificate"],
+        "client_target": ["target", "client_certificate", "client_probe"],
+        "client_probe": ["client_target"]
       },
+      "if": { "required": ["target", "client_certificate"] },
+      "then": { "required": ["client_target", "client_probe"] },
       "properties": {
         "id": { "$ref": "#/definitions/id" },
         "kind": { "const": "tls" },
@@ -75,6 +79,16 @@
         "address": { "$ref": "#/definitions/nonempty" },
         "server_name": { "$ref": "#/definitions/nonempty" },
         "client_certificate": { "$ref": "#/definitions/id" },
+        "client_target": { "$ref": "#/definitions/id" },
+        "client_probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port", "path"],
+          "properties": {
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "path": { "$ref": "#/definitions/path" }
+          }
+        },
         "health_path": { "$ref": "#/definitions/path" }
       }
     },

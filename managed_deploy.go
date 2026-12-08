@@ -102,6 +102,9 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 			return nil, err
 		}
 	}
+	if err := s.writeApplicationTrust(d, input.config, p.Current, p.OldCA); err != nil {
+		return nil, err
+	}
 	if err := s.saveArtifactManifest(artifact, input.config); err != nil {
 		return nil, err
 	}
@@ -214,6 +217,15 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, run composeComman
 		return err
 	}
 	if d.ComposeFile != "" {
+		overlapReady := p.OverlapReady
+		if err := s.applyOverlapTrust(ctx, compose, config, p, input.config, report); err != nil {
+			return err
+		}
+		if !overlapReady && p.OverlapReady {
+			if _, _, err := p.checkedCompose(ctx, run); err != nil {
+				return err
+			}
+		}
 		if err := s.convergeCompose(ctx, compose, *d, input.config.Targets, d.Services, p.Timeout); err != nil {
 			return err
 		}
@@ -236,7 +248,7 @@ func (s managedStore) verifyArtifact(d managedDeployment, config managedProject,
 			return fmt.Errorf("artifact certificate %q changed or is unavailable", spec.ID)
 		}
 	}
-	return nil
+	return s.verifyApplicationTrust(d, config)
 }
 
 func (s managedStore) convergeCompose(ctx context.Context, compose projectCompose, d managedDeployment, targets []managedTarget, services []string, timeout time.Duration) error {
@@ -292,12 +304,23 @@ func (s managedStore) verifyManagedDeployment(ctx context.Context, compose proje
 	endpoints := make(map[string]projectEndpointList)
 	tlsChecks := make(map[string][]managedCheck)
 	var nodes []nodeProbe
+	clientPins := make(map[string]string)
+	targets := make(map[string]managedTarget)
+	for _, target := range input.Targets {
+		targets[target.ID] = target
+	}
 	for _, check := range input.Checks {
 		if check.Kind == "tls" {
 			tlsChecks[check.Certificate] = append(tlsChecks[check.Certificate], check)
 			endpoints[check.Certificate] = append(endpoints[check.Certificate], projectEndpoint{
 				Address: check.Address, ServerName: check.ServerName, ClientEntry: check.ClientCertificate, HealthPath: check.HealthPath,
 			})
+			if check.ClientTarget != "" {
+				target := targets[check.ClientTarget]
+				path, _ := projectHealthPath(check.ClientProbe.Path)
+				nodes = append(nodes, nodeProbe{ID: check.ID, Entry: check.Certificate, Service: target.Service, Port: check.ClientProbe.Port, Path: path})
+				clientPins[check.ID] = d.Leaves[target.Certificate]
+			}
 		} else {
 			nodes = append(nodes, nodeProbe{ID: check.ID, Entry: check.Certificate, Service: check.Service, Port: check.Port, Path: check.Path})
 		}
@@ -328,6 +351,9 @@ func (s managedStore) verifyManagedDeployment(ctx context.Context, compose proje
 	}
 	if len(nodes) > 0 {
 		report.Node = newNodeProbeResults(nodes, d.Leaves)
+		for i := range report.Node {
+			report.Node[i].ExpectedClient = clientPins[report.Node[i].ID]
+		}
 		nodeCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		return verifyNodeProbeResults(nodeCtx, compose, cfg, report.Node)
@@ -336,7 +362,7 @@ func (s managedStore) verifyManagedDeployment(ctx context.Context, compose proje
 }
 
 func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeCommand, p managedPlan, report *managedReport) error {
-	if p.Deployment == nil || p.ComposeFile == "" {
+	if p.Deployment == nil {
 		return nil
 	}
 	compose, cfg, err := p.checkedCompose(ctx, run)
@@ -345,16 +371,28 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 	}
 	restoreCtx, cancel := context.WithTimeout(ctx, p.Timeout)
 	defer cancel()
-	if p.Previous == nil {
+	previous := p.rollbackDeployment()
+	if previous == nil {
+		if p.ComposeFile == "" {
+			return nil
+		}
 		// A first deployment has no verified managed baseline. The base
 		// configuration declares the services to restore.
 		_, err = compose.command(restoreCtx, append([]string{"up", "--detach", "--no-deps", "--wait"}, p.Deployment.Services...)...)
 		return err
 	}
-	old := *p.Previous
+	old := *previous
 	var config managedProject
-	if err := readCAState(filepath.Join(s.artifact(old.Artifact), "project.json"), &config); err != nil {
+	manifest := filepath.Join(s.artifact(old.Artifact), "project.json")
+	if err := readCAState(manifest, &config); err != nil {
 		return err
+	}
+	verified, err := prepareManagedProject(config, manifest, config.CA)
+	if err != nil {
+		return fmt.Errorf("validate the previous deployment manifest: %w", err)
+	}
+	if verified.digest != old.ProjectDigest {
+		return fmt.Errorf("the previous deployment manifest changed")
 	}
 	ca, err := s.certificate(old.Issuer, false)
 	if err != nil {
@@ -363,12 +401,15 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 	if err := s.verifyArtifact(old, config, ca); err != nil {
 		return err
 	}
-	if old.ComposeFile == "" || !reflect.DeepEqual(old.Services, p.Deployment.Services) {
+	if p.ComposeFile != "" && (old.ComposeFile == "" || !reflect.DeepEqual(old.Services, p.Deployment.Services)) {
 		if _, err := compose.command(restoreCtx, append([]string{"up", "--detach", "--no-deps", "--wait"}, p.Deployment.Services...)...); err != nil {
 			return err
 		}
 	}
 	if old.ComposeFile != "" {
+		if p.ComposeFile == "" {
+			return fmt.Errorf("restore the project's Compose configuration before rolling back its previous deployment")
+		}
 		if old.ComposeName != p.ComposeName {
 			return fmt.Errorf("previous deployment belongs to a different Compose project")
 		}

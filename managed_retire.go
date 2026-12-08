@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
 )
 
-func (s managedStore) applyRetirementPlan(ctx context.Context, run composeCommand, state *managedAuthority, p *managedPlan, input managedProjectInput, report *managedReport) error {
+func (s managedStore) applyRetirementPlan(ctx context.Context, run composeCommand, state *managedAuthority, p *managedPlan, report *managedReport) error {
+	scopes, err := p.retirementScopes(*state)
+	if err != nil {
+		return err
+	}
 	if err := s.verifyNextTrust(p.Current, appendUniqueLocations(slices.Clone(state.Location[p.OldCA]), state.Location[p.Current])); err != nil {
 		return err
 	}
@@ -16,7 +21,46 @@ func (s managedStore) applyRetirementPlan(ctx context.Context, run composeComman
 	if err != nil {
 		return err
 	}
-	active := *state.Deployment
+	for _, scope := range scopes {
+		var check managedReport
+		err := s.verifyRetirementProject(ctx, run, *state, scope, ca, &check)
+		if len(scopes) == 1 {
+			report.TLS, report.Node = check.TLS, check.Node
+		} else {
+			proof := managedProjectProof{Project: scope.Project, TLS: check.TLS, Node: check.Node}
+			if err != nil {
+				proof.Detail = err.Error()
+			}
+			report.Projects = append(report.Projects, proof)
+		}
+		if err != nil {
+			return fmt.Errorf("project %q: %w", scope.Project, err)
+		}
+	}
+	// Recheck earlier members after the last project's network probes.
+	for _, scope := range scopes {
+		if _, err := s.checkedPlanProject(*state, scope); err != nil {
+			return fmt.Errorf("project %q: %w", scope.Project, err)
+		}
+		if _, _, err := scope.checkedCompose(ctx, run); err != nil {
+			return fmt.Errorf("project %q: %w", scope.Project, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.removeManagedTrust(p, report)
+}
+
+func (s managedStore) verifyRetirementProject(ctx context.Context, run composeCommand, state managedAuthority, p managedPlan, ca *x509.Certificate, report *managedReport) error {
+	input, err := s.checkedPlanProject(state, p)
+	if err != nil {
+		return err
+	}
+	if err := p.validateRetirement(state, input); err != nil {
+		return err
+	}
+	active := *state.project(p.Project).Deployment
 	if err := s.verifyArtifact(active, input.config, ca); err != nil {
 		return err
 	}
@@ -24,23 +68,7 @@ func (s managedStore) applyRetirementPlan(ctx context.Context, run composeComman
 	if err != nil {
 		return err
 	}
-	if err := s.verifyManagedDeployment(ctx, compose, config, active, input.config, ca, p.Timeout, report); err != nil {
-		return err
-	}
-	current, err := s.registeredProject(*state)
-	if err != nil {
-		return err
-	}
-	if current.digest != p.Digest || current.composeFile != p.ComposeFile {
-		return fmt.Errorf("project changed during retirement verification")
-	}
-	if _, _, err := p.checkedCompose(ctx, run); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return s.removeManagedTrust(p, report)
+	return s.verifyManagedDeployment(ctx, compose, config, active, input.config, ca, p.Timeout, report)
 }
 
 func (s managedStore) removeManagedTrust(p *managedPlan, report *managedReport) error {

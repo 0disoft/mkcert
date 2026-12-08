@@ -38,17 +38,24 @@ type managedTarget struct {
 }
 
 type managedCheck struct {
-	ID                string  `json:"id"`
-	Kind              string  `json:"kind"`
-	Certificate       string  `json:"certificate"`
-	Target            string  `json:"target,omitempty"`
-	Address           string  `json:"address,omitempty"`
-	ServerName        *string `json:"server_name,omitempty"`
-	ClientCertificate *string `json:"client_certificate,omitempty"`
-	HealthPath        *string `json:"health_path,omitempty"`
-	Service           string  `json:"service,omitempty"`
-	Port              int     `json:"port,omitempty"`
-	Path              string  `json:"path,omitempty"`
+	ID                string              `json:"id"`
+	Kind              string              `json:"kind"`
+	Certificate       string              `json:"certificate"`
+	Target            string              `json:"target,omitempty"`
+	Address           string              `json:"address,omitempty"`
+	ServerName        *string             `json:"server_name,omitempty"`
+	ClientCertificate *string             `json:"client_certificate,omitempty"`
+	ClientTarget      string              `json:"client_target,omitempty"`
+	ClientProbe       *managedClientProbe `json:"client_probe,omitempty"`
+	HealthPath        *string             `json:"health_path,omitempty"`
+	Service           string              `json:"service,omitempty"`
+	Port              int                 `json:"port,omitempty"`
+	Path              string              `json:"path,omitempty"`
+}
+
+type managedClientProbe struct {
+	Port int    `json:"port"`
+	Path string `json:"path"`
 }
 
 type managedProjectInput struct {
@@ -94,9 +101,9 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 	}
 	targets, services := make(map[string]managedTarget), make(map[string]bool)
 	for _, target := range config.Targets {
-		cert, ok := specs[target.Certificate]
+		_, ok := specs[target.Certificate]
 		if compose == "" || !managedID.MatchString(target.ID) || !composeServiceName.MatchString(target.Service) ||
-			targets[target.ID].ID != "" || services[target.Service] || !ok || cert.Client {
+			targets[target.ID].ID != "" || services[target.Service] || !ok {
 			return managedProjectInput{}, fmt.Errorf("invalid, duplicate or unsupported Compose target %q", target.ID)
 		}
 		targets[target.ID], services[target.Service] = target, true
@@ -120,10 +127,19 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 			if check.Service != "" || check.Port != 0 || check.Path != "" {
 				return managedProjectInput{}, fmt.Errorf("TLS check %q contains Node fields", check.ID)
 			}
-			if check.ClientCertificate != nil {
-				if check.Target != "" || !specs[*check.ClientCertificate].Client {
-					return managedProjectInput{}, fmt.Errorf("check %q needs a client certificate and an unmanaged TLS listener", check.ID)
+			if check.ClientCertificate != nil && !specs[*check.ClientCertificate].Client {
+				return managedProjectInput{}, fmt.Errorf("check %q needs an issued client certificate", check.ID)
+			}
+			if check.ClientTarget != "" || check.ClientProbe != nil || (check.Target != "" && check.ClientCertificate != nil) {
+				client, ok := targets[check.ClientTarget]
+				if check.Target == "" || check.Target == check.ClientTarget || !ok || check.ClientProbe == nil ||
+					check.ClientCertificate == nil || *check.ClientCertificate != client.Certificate {
+					return managedProjectInput{}, fmt.Errorf("managed mTLS check %q needs matching server and client targets and a client probe", check.ID)
 				}
+				if _, err := projectHealthPath(check.ClientProbe.Path); err != nil || check.ClientProbe.Port < 1 || check.ClientProbe.Port > 65535 {
+					return managedProjectInput{}, fmt.Errorf("invalid client probe for check %q", check.ID)
+				}
+				targetChecks[client.ID] = true
 			}
 			endpoint := projectEndpoint{Address: check.Address, ServerName: check.ServerName, ClientEntry: check.ClientCertificate, HealthPath: check.HealthPath}
 			parsed, err := prepareProjectTLSEndpoints(projectEndpointList{endpoint})
@@ -131,7 +147,7 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 				return managedProjectInput{}, fmt.Errorf("check %q: %w", check.ID, err)
 			}
 			if check.Target != "" {
-				if targets[check.Target].Certificate != check.Certificate {
+				if cert.Client || targets[check.Target].Certificate != check.Certificate {
 					return managedProjectInput{}, fmt.Errorf("TLS check %q does not match its Compose target certificate", check.ID)
 				}
 				ip, _ := netip.ParseAddrPort(parsed[0].address)
@@ -152,7 +168,8 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 			}
 			endpoints[cert.ID] = append(endpoints[cert.ID], endpoint)
 		case "node":
-			if check.Address != "" || check.Target != "" || check.ServerName != nil || check.ClientCertificate != nil || check.HealthPath != nil {
+			if check.Address != "" || check.Target != "" || check.ServerName != nil || check.ClientCertificate != nil ||
+				check.HealthPath != nil || check.ClientProbe != nil || check.ClientTarget != "" {
 				return managedProjectInput{}, fmt.Errorf("Node check %q contains TLS fields", check.ID)
 			}
 			nodes = append(nodes, nodeProbe{ID: check.ID, Entry: cert.ID, Service: check.Service, Port: check.Port, Path: check.Path})
@@ -162,7 +179,7 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 	}
 	for _, target := range config.Targets {
 		if !targetChecks[target.ID] {
-			return managedProjectInput{}, fmt.Errorf("Compose target %q requires its own TLS check", target.ID)
+			return managedProjectInput{}, fmt.Errorf("Compose target %q requires its own TLS check or mTLS client probe", target.ID)
 		}
 	}
 	var entries []projectEntry
@@ -197,19 +214,20 @@ func (m managedProjectInput) retirementCoverage() error {
 	return nil
 }
 
-func (s managedStore) registeredProject(state managedAuthority) (managedProjectInput, error) {
-	if state.Project == nil {
-		return managedProjectInput{}, fmt.Errorf("register a managed project first")
+func (s managedStore) registeredProject(state managedAuthority, id string) (managedProjectInput, error) {
+	entry := state.project(id).Registration
+	if entry.ID == "" {
+		return managedProjectInput{}, fmt.Errorf("managed project %q is not registered", id)
 	}
-	path, err := resolvedPath(state.Project.Config)
+	path, err := resolvedPath(entry.Config)
 	if err != nil {
 		return managedProjectInput{}, err
 	}
-	if !samePath(path, state.Project.Config) {
+	if !samePath(path, entry.Config) {
 		return managedProjectInput{}, fmt.Errorf("registered project path changed; register the new path explicitly")
 	}
 	p, err := loadManagedProject(path, state.ID)
-	if err == nil && (p.config.ID != state.Project.ID || p.digest != state.Project.Digest) {
+	if err == nil && (p.config.ID != entry.ID || p.digest != entry.Digest) {
 		err = fmt.Errorf("project differs from the registered configuration; restore it or register the revision")
 	}
 	return p, err
@@ -224,26 +242,32 @@ func (s managedStore) register(ctx context.Context, run composeCommand, state *m
 	if err != nil {
 		return err
 	}
-	if state.Project != nil && input.config.ID != state.Project.ID {
-		return fmt.Errorf("this authority already manages project %q", state.Project.ID)
-	}
-	if state.Project != nil && input.digest != state.Project.Digest && (state.Next != "" || state.Previous != "") {
-		return fmt.Errorf("registered targets and checks cannot change during a CA rotation")
-	}
-	if legacy != "" {
-		if state.Project != nil {
-			return fmt.Errorf("--legacy can seed only the first registration")
+	slot := state.project(input.config.ID)
+	if state.Next != "" || state.Previous != "" {
+		if slot.Registration.ID != "" && input.digest != slot.Registration.Digest {
+			return fmt.Errorf("registered targets and checks cannot change during a CA rotation")
 		}
-		if err := s.seedManagedDeployment(ctx, run, state, input, legacy); err != nil {
+		if err := input.retirementCoverage(); err != nil {
 			return err
 		}
 	}
-	state.Project = &managedRegistration{ID: input.config.ID, Config: path, Digest: input.digest}
+	if legacy != "" {
+		if slot.Registration.ID != "" {
+			return fmt.Errorf("--legacy can seed only the first registration")
+		}
+		deployment, err := s.seedManagedDeployment(ctx, run, state.Current, input, legacy)
+		if err != nil {
+			return err
+		}
+		slot.Deployment = deployment
+	}
+	slot.Registration = managedRegistration{ID: input.config.ID, Config: path, Digest: input.digest}
+	state.setProject(slot)
 	state.Revision++
 	if err := s.save(state); err != nil {
 		return err
 	}
-	report.Project = state.Project.ID
+	report.Project = input.config.ID
 	return nil
 }
 
@@ -314,18 +338,18 @@ func migrateManagedProject(in, out, ca, project string) error {
 	return writeNewManagedFile(destination, append(data, '\n'), 0644)
 }
 
-func (s managedStore) seedManagedDeployment(ctx context.Context, run composeCommand, state *managedAuthority, input managedProjectInput, legacy string) error {
+func (s managedStore) seedManagedDeployment(ctx context.Context, run composeCommand, issuer string, input managedProjectInput, legacy string) (*managedDeployment, error) {
 	path, err := resolvedPath(legacy)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	original, err := readProject(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	ca, err := s.certificate(state.Current, false)
+	ca, err := s.certificate(issuer, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	id := newOperationID()
 	pins := make(map[string]string)
@@ -336,7 +360,7 @@ func (s managedStore) seedManagedDeployment(ctx context.Context, run composeComm
 	for _, cert := range input.config.Certificates {
 		entry, ok := entries[cert.ID]
 		if !ok {
-			return fmt.Errorf("legacy project has no matching PEM pair for %q", cert.ID)
+			return nil, fmt.Errorf("legacy project has no matching PEM pair for %q", cert.ID)
 		}
 		dir := filepath.Dir(path)
 		validator := &outputPathValidator{}
@@ -344,45 +368,45 @@ func (s managedStore) seedManagedDeployment(ctx context.Context, run composeComm
 		for _, field := range []string{entry.CertFile, entry.KeyFile} {
 			file, err := projectOutputPath(dir, field)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			resolved, _, err := inspectProjectFile(validator, dir, file)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			source = append(source, resolved)
 		}
 		unlock, err := lockPEMPair(source)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		err = s.copyManagedPair(id, cert, source, ca, pins)
 		unlock()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	state.Deployment = &managedDeployment{
-		Artifact: id, Issuer: state.Current, Leaves: pins, ProjectDigest: input.digest,
+	d := &managedDeployment{
+		Artifact: id, Issuer: issuer, Leaves: pins, ProjectDigest: input.digest,
+	}
+	if err := s.writeApplicationTrust(d, input.config, issuer, ""); err != nil {
+		return nil, err
 	}
 	if input.composeFile != "" {
 		compose, config, err := managedComposeConfig(ctx, run, input.composeFile, "", 30*time.Second)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := validateManagedServices(input, config); err != nil {
-			return err
+			return nil, err
 		}
 		services, err := s.writeComposeOverride(id, input.config.Targets)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		state.Deployment.ComposeFile = input.composeFile
-		state.Deployment.ComposeName = compose.name
-		state.Deployment.ComposeDigest = compose.revision
-		state.Deployment.Services = services
+		d.ComposeFile, d.ComposeName, d.ComposeDigest, d.Services = input.composeFile, compose.name, compose.revision, services
 	}
-	return s.saveArtifactManifest(id, input.config)
+	return d, s.saveArtifactManifest(id, input.config)
 }
 
 func (s managedStore) copyManagedPair(artifact string, cert managedCertificate, source []string, ca *x509.Certificate, pins map[string]string) error {

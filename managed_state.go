@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,18 +21,51 @@ type managedStore struct {
 }
 
 type managedAuthority struct {
-	Version    int                        `json:"schema_version"`
-	ID         string                     `json:"ca_id"`
-	Revision   uint64                     `json:"revision"`
-	Current    string                     `json:"current_sha256"`
-	Next       string                     `json:"next_sha256,omitempty"`
-	Previous   string                     `json:"previous_sha256,omitempty"`
-	History    []string                   `json:"history,omitempty"`
-	Location   map[string][]trustLocation `json:"verified_trust_locations,omitempty"`
-	Project    *managedRegistration       `json:"project,omitempty"`
-	Deployment *managedDeployment         `json:"deployment,omitempty"`
-	Pending    string                     `json:"pending_plan,omitempty"`
-	Last       string                     `json:"last_completed_plan,omitempty"`
+	Version    int                            `json:"schema_version"`
+	ID         string                         `json:"ca_id"`
+	Revision   uint64                         `json:"revision"`
+	Current    string                         `json:"current_sha256"`
+	Next       string                         `json:"next_sha256,omitempty"`
+	Previous   string                         `json:"previous_sha256,omitempty"`
+	History    []string                       `json:"history,omitempty"`
+	Location   map[string][]trustLocation     `json:"verified_trust_locations,omitempty"`
+	Project    *managedRegistration           `json:"project,omitempty"`
+	Deployment *managedDeployment             `json:"deployment,omitempty"`
+	Projects   map[string]managedProjectState `json:"projects,omitempty"`
+	Pending    string                         `json:"pending_plan,omitempty"`
+	Last       string                         `json:"last_completed_plan,omitempty"`
+}
+
+type managedProjectState struct {
+	Registration managedRegistration `json:"registration"`
+	Deployment   *managedDeployment  `json:"deployment,omitempty"`
+}
+
+func (a managedAuthority) projectIDs() []string {
+	if a.Project != nil {
+		return []string{a.Project.ID}
+	}
+	return slices.Sorted(maps.Keys(a.Projects))
+}
+
+func (a managedAuthority) project(id string) managedProjectState {
+	if a.Project != nil && a.Project.ID == id {
+		return managedProjectState{Registration: *a.Project, Deployment: a.Deployment}
+	}
+	return a.Projects[id]
+}
+
+func (a *managedAuthority) setProject(p managedProjectState) {
+	id := p.Registration.ID
+	if len(a.Projects) == 0 && (a.Project == nil || a.Project.ID == id) {
+		a.Project, a.Deployment = &p.Registration, p.Deployment
+		return
+	}
+	if a.Projects == nil {
+		a.Projects = map[string]managedProjectState{a.Project.ID: a.project(a.Project.ID)}
+		a.Project, a.Deployment = nil, nil
+	}
+	a.Projects[id] = p
 }
 
 type managedRegistration struct {
@@ -49,6 +83,7 @@ type managedDeployment struct {
 	Services      []string          `json:"services,omitempty"`
 	Leaves        map[string]string `json:"leaves"`
 	ProjectDigest string            `json:"project_sha256"`
+	TrustRoots    []string          `json:"application_trust_roots,omitempty"`
 }
 
 func newOperationID() string {
@@ -101,6 +136,16 @@ func (s managedStore) load() (managedAuthority, error) {
 	}
 	if state.Deployment != nil && (state.Project == nil || !validManagedDeployment(state.Deployment)) {
 		return state, fmt.Errorf("invalid managed deployment")
+	}
+	if len(state.Projects) != 0 && (state.Project != nil || len(state.Projects) < 2) {
+		return state, fmt.Errorf("invalid managed project registry")
+	}
+	for id, project := range state.Projects {
+		entry := project.Registration
+		if !managedID.MatchString(id) || id != entry.ID || !filepath.IsAbs(entry.Config) || !managedFingerprint(entry.Digest) ||
+			(project.Deployment != nil && !validManagedDeployment(project.Deployment)) {
+			return state, fmt.Errorf("invalid managed project registration %q", id)
+		}
 	}
 	return state, nil
 }
@@ -382,12 +427,18 @@ func (s managedStore) prepareCA(state *managedAuthority, ecdsa bool) error {
 	if state.Next != "" || state.Previous != "" {
 		return fmt.Errorf("finish or roll back the current CA rotation first")
 	}
-	project, err := s.registeredProject(*state)
-	if err != nil {
-		return err
+	ids := state.projectIDs()
+	if len(ids) == 0 {
+		return fmt.Errorf("register a managed project first")
 	}
-	if err := project.retirementCoverage(); err != nil {
-		return err
+	for _, id := range ids {
+		project, err := s.registeredProject(*state, id)
+		if err != nil {
+			return fmt.Errorf("project %q: %w", id, err)
+		}
+		if err := project.retirementCoverage(); err != nil {
+			return fmt.Errorf("project %q: %w", id, err)
+		}
 	}
 	sha, err := s.createRoot(ecdsa)
 	if err != nil {
@@ -415,8 +466,10 @@ func (s managedStore) rollbackCA(state *managedAuthority) error {
 	case state.Next != "":
 		state.Next = ""
 	case state.Previous != "":
-		if state.Deployment != nil && state.Deployment.Issuer != state.Previous {
-			return fmt.Errorf("roll back the deployment before switching the CA back")
+		for _, id := range state.projectIDs() {
+			if d := state.project(id).Deployment; d != nil && d.Issuer != state.Previous {
+				return fmt.Errorf("roll back project %q before switching the CA back", id)
+			}
 		}
 		state.Current, state.Previous = state.Previous, ""
 	default:

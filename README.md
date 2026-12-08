@@ -116,10 +116,67 @@ configuration cannot change during the rotation. Removal covers only
 registrations whose ownership has been recorded. Use the saved retirement
 plan to resume a partial removal or compensate for recorded changes.
 
-This version manages one registered project per CA and one certificate mount
-per Compose service. Compose deployment accepts TLS server targets. An mTLS
-probe can check a separately deployed listener. The standalone commands and
-schemas v1–v5 are documented below.
+### Sharing a CA across projects
+
+Use a distinct project ID for each manifest and register them against the
+same managed CA. Use `mk plan --project ID` for each deployment and give
+separate Compose projects distinct Compose names. A single registration
+can omit `--project`. The JSON report lists each registered project's
+deployment under `authority.projects` when the CA is shared.
+
+During a CA rotation, deploy each project with the next CA before planning
+retirement. The saved retirement plan covers every registered project.
+Adding a registration before applying the plan requires planning again.
+A failed project check keeps retirement pending and reports the affected
+project. You can roll back an individual project's latest unchanged
+deployment without undoing another project's deployment. After retirement,
+the saved retirement plan covers compensation for the CA trust changes.
+
+### Rolling out mTLS with Compose
+
+Declare separate server and client certificates and map each to its own
+Compose service. Set `client: true` on the client certificate. Both services
+read their generation from `/run/mkcert/tls.crt` and
+`/run/mkcert/tls.key`. Configure the server to require and validate client
+certificates using `/run/mkcert/ca.pem` and the client to validate the server
+using its own mounted `ca.pem`.
+
+This TLS check links the server target `api` and client target `frontend`.
+The `client_probe` runs inside the client service and requests its loopback
+readiness route.
+
+```json
+{
+  "id": "mutual-tls",
+  "kind": "tls",
+  "target": "api",
+  "certificate": "api",
+  "address": "127.0.0.1:8443",
+  "server_name": "localhost",
+  "client_certificate": "frontend",
+  "client_target": "frontend",
+  "health_path": "/ready",
+  "client_probe": {"port": 3000, "path": "/certificates/ready"}
+}
+```
+
+The client readiness route makes its own request with its mounted
+credentials and configured trust. Its JSON response supplies
+`status: "ready"`, `peer_leaf_sha256` from the TLS connection, and
+`client_leaf_sha256` as observed by the server and returned to the client.
+mkcert also verifies the server directly and requires TLS to reject a
+connection without client credentials. The client container needs Node.js
+for mkcert's loopback probe helper.
+
+Deploy the mTLS configuration before the first CA rotation. When rotating,
+mkcert first deploys overlapping trust on both services with their prior
+certificates and verifies that connection. It then switches both PEM pairs
+to the new CA and verifies the new fingerprints. Rollback restores the
+prior pairs with overlapping trust. After CA retirement, apply a deployment
+for each mTLS project to narrow its application trust bundle to the current
+root.
+
+The standalone commands and schemas v1–v5 are documented below.
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
 

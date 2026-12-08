@@ -66,11 +66,13 @@ type projectReadinessReport struct {
 
 type nodeProbeResult struct {
 	nodeProbe
-	Status       string `json:"status"`
-	ReasonCode   string `json:"reason_code"`
-	HTTPStatus   int    `json:"http_status,omitempty"`
-	ExpectedLeaf string `json:"expected_leaf_sha256,omitempty"`
-	PeerLeaf     string `json:"peer_leaf_sha256,omitempty"`
+	Status         string `json:"status"`
+	ReasonCode     string `json:"reason_code"`
+	HTTPStatus     int    `json:"http_status,omitempty"`
+	ExpectedLeaf   string `json:"expected_leaf_sha256,omitempty"`
+	PeerLeaf       string `json:"peer_leaf_sha256,omitempty"`
+	ExpectedClient string `json:"expected_client_leaf_sha256,omitempty"`
+	ClientLeaf     string `json:"client_leaf_sha256,omitempty"`
 }
 
 func (m *mkcert) runProjectReadiness(stdout io.Writer, run composeCommand) error {
@@ -269,6 +271,7 @@ func checkNodeProbeResponse(output []byte, result *nodeProbeResult) {
 		Status     string `json:"status"`
 		ReasonCode string `json:"reason_code"`
 		PeerLeaf   string `json:"peer_leaf_sha256"`
+		ClientLeaf string `json:"client_leaf_sha256"`
 	}
 	validBody := len(response.Body) <= 4096 && json.Unmarshal([]byte(response.Body), &body) == nil
 	if response.HTTPStatus < 200 || response.HTTPStatus >= 300 {
@@ -290,6 +293,14 @@ func checkNodeProbeResponse(output []byte, result *nodeProbeResult) {
 	if peer != result.ExpectedLeaf {
 		result.ReasonCode = "upstream_certificate_mismatch"
 		return
+	}
+	if result.ExpectedClient != "" {
+		client, err := parseFingerprint(body.ClientLeaf)
+		if err != nil || client != result.ExpectedClient {
+			result.ReasonCode = "client_certificate_mismatch"
+			return
+		}
+		result.ClientLeaf = client
 	}
 	result.Status, result.ReasonCode = "ready", "trusted"
 }
