@@ -214,8 +214,8 @@ func saveTrustOwnership(receipt *publicTrustReceipt, path string, location trust
 	return nil
 }
 
-func (m *mkcert) runPublicTrust(stdout io.Writer) error {
-	report, err := m.publicTrust()
+func (m *mkcert) runPublicTrust(action commandAction, stdout io.Writer) error {
+	report, err := m.publicTrust(action)
 	if report.Version == 0 {
 		return err
 	}
@@ -225,8 +225,8 @@ func (m *mkcert) runPublicTrust(stdout io.Writer) error {
 	return errors.Join(err, writePublicTrustReport(stdout, report))
 }
 
-func (m *mkcert) publicTrust() (publicTrustReport, error) {
-	if m.publicUntrust != "" {
+func (m *mkcert) publicTrust(action commandAction) (publicTrustReport, error) {
+	if action == commandUntrustCA {
 		hash, err := parseFingerprint(m.publicUntrust)
 		if err != nil {
 			return publicTrustReport{}, err

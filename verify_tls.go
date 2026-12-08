@@ -132,12 +132,10 @@ func (m *mkcert) verifyTLSServer(report *tlsVerificationResult) error {
 }
 
 func (m *mkcert) loadTLSRoots() (*x509.CertPool, error) {
-	var err error
-	m.CAROOT, m.rotationDirs, err = activeCAROOT()
-	if err != nil {
+	if err := m.selectCA(); err != nil {
 		return nil, err
 	}
-	found, err := m.loadPublicCA(false)
+	found, err := m.loadCommandCA(false)
 	if err != nil {
 		return nil, err
 	}

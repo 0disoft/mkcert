@@ -36,19 +36,19 @@ func TestIssuanceRejectsCAKeyUsageThatDisallowsSigning(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		csr    string
-		ensure bool
+		action commandAction
 		args   []string
 	}{
-		{name: "ordinary", args: []string{"localhost"}},
-		{name: "CSR", csr: csr},
-		{name: "ensure", ensure: true, args: []string{"localhost"}},
+		{name: "ordinary", action: commandIssue, args: []string{"localhost"}},
+		{name: "CSR", action: commandIssue, csr: csr},
+		{name: "ensure", action: commandEnsure, args: []string{"localhost"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &mkcert{ecdsa: true, csrPath: tc.csr, ensureMode: tc.ensure, certFile: filepath.Join(dir, "leaf.pem")}
+			m := &mkcert{ecdsa: true, csrPath: tc.csr, certFile: filepath.Join(dir, "leaf.pem")}
 			if tc.csr == "" {
 				m.keyFile = filepath.Join(dir, "leaf-key.pem")
 			}
-			if err := m.run(tc.args); err == nil || !strings.Contains(err.Error(), "key usage does not allow certificate signing") {
+			if err := m.run(tc.action, tc.args); err == nil || !strings.Contains(err.Error(), "key usage does not allow certificate signing") {
 				t.Fatalf("expected issuer key usage error, got %v", err)
 			}
 			for _, path := range []string{m.certFile, m.keyFile} {
@@ -62,7 +62,7 @@ func TestIssuanceRejectsCAKeyUsageThatDisallowsSigning(t *testing.T) {
 		})
 	}
 	var exported bytes.Buffer
-	if err := (&mkcert{exportMode: true}).runTo(nil, &exported); err != nil || !bytes.Equal(exported.Bytes(), publicPEM) {
+	if err := (&mkcert{}).execute(commandExportCA, nil, &exported); err != nil || !bytes.Equal(exported.Bytes(), publicPEM) {
 		t.Fatalf("public CA export changed: %v", err)
 	}
 }

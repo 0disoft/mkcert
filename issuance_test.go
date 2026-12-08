@@ -31,22 +31,27 @@ func setupIssuance(t *testing.T) (dir, ca string) {
 	return dir, ca
 }
 
+func (m *mkcert) run(action commandAction, args []string) error {
+	return m.execute(action, args, os.Stdout)
+}
+
 func TestReadOnlyAndInvalidRequestsDoNotCreateCA(t *testing.T) {
 	dir, ca := setupIssuance(t)
 	for _, tc := range []struct {
-		name string
-		m    mkcert
-		args []string
-		fail bool
+		name   string
+		action commandAction
+		m      mkcert
+		args   []string
+		fail   bool
 	}{
-		{name: "empty uninstall", m: mkcert{uninstallMode: true}},
-		{name: "invalid host", args: []string{"invalid domain"}, fail: true},
-		{name: "non-ASCII email SAN", args: []string{"caf\u00e9@example.com"}, fail: true},
-		{name: "unreadable CSR with install", m: mkcert{installMode: true, csrPath: filepath.Join(dir, "absent.csr")}, fail: true},
-		{name: "missing output directory", m: mkcert{certFile: filepath.Join(dir, "absent", "cert.pem")}, args: []string{"localhost"}, fail: true},
+		{name: "empty uninstall", action: commandUninstall},
+		{name: "invalid host", action: commandIssue, args: []string{"invalid domain"}, fail: true},
+		{name: "non-ASCII email SAN", action: commandIssue, args: []string{"caf\u00e9@example.com"}, fail: true},
+		{name: "unreadable CSR with install", action: commandIssue, m: mkcert{installMode: true, csrPath: filepath.Join(dir, "absent.csr")}, fail: true},
+		{name: "missing output directory", action: commandIssue, m: mkcert{certFile: filepath.Join(dir, "absent", "cert.pem")}, args: []string{"localhost"}, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.m.run(tc.args)
+			err := tc.m.run(tc.action, tc.args)
 			if (err != nil) != tc.fail {
 				t.Fatalf("error = %v, want failure: %v", err, tc.fail)
 			}
@@ -137,7 +142,7 @@ func TestPEMAndPKCS12Issuance(t *testing.T) {
 	hosts := []string{"localhost", "127.0.0.1"}
 	certPath, keyPath := filepath.Join(dir, "localhost.pem"), filepath.Join(dir, "localhost-key.pem")
 	m := &mkcert{certFile: certPath, keyFile: keyPath, ecdsa: true}
-	if err := m.run(hosts); err != nil {
+	if err := m.run(commandIssue, hosts); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
@@ -148,7 +153,7 @@ func TestPEMAndPKCS12Issuance(t *testing.T) {
 
 	combined := filepath.Join(dir, "combined.pem")
 	m = &mkcert{certFile: combined, keyFile: combined, ecdsa: true}
-	if err := m.run(hosts); err != nil {
+	if err := m.run(commandIssue, hosts); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tls.LoadX509KeyPair(combined, combined); err != nil {
@@ -159,7 +164,7 @@ func TestPEMAndPKCS12Issuance(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = &mkcert{pkcs12: true, p12File: bundle}
-	if err := m.run(hosts); err != nil {
+	if err := m.run(commandIssue, hosts); err != nil {
 		t.Fatal(err)
 	}
 	privateKey, leaf, chain, err := pkcs12.DecodeChain(readTestFile(t, bundle), "changeit")
@@ -193,7 +198,7 @@ func TestInstallAndCSRCommandIssuesValidatedLeaf(t *testing.T) {
 	}
 	requestPath := writeTestCSR(t, dir, req)
 	m := &mkcert{installMode: true, csrPath: requestPath, certFile: filepath.Join(dir, "from-csr.pem")}
-	if err := m.run(nil); err != nil {
+	if err := m.run(commandIssue, nil); err != nil {
 		t.Fatal(err)
 	}
 	leaf := readCertificate(t, m.certFile)
@@ -220,7 +225,7 @@ func TestCSRAndOutputValidationBeforeCAInitialization(t *testing.T) {
 	csr := writeTestCSR(t, dir, request)
 	for _, path := range []string{csr, filepath.Join(ca, rootKeyName), filepath.Join(ca, "ROOTCA-KEY.PEM")} {
 		m := &mkcert{csrPath: csr, certFile: path}
-		if err := m.run(nil); err == nil || !strings.Contains(err.Error(), "would replace") {
+		if err := m.run(commandIssue, nil); err == nil || !strings.Contains(err.Error(), "would replace") {
 			t.Fatalf("error = %v for %q, want a reserved output path error", err, path)
 		}
 	}
@@ -231,7 +236,7 @@ func TestCSRAndOutputValidationBeforeCAInitialization(t *testing.T) {
 	}}
 	csr = writeTestCSR(t, dir, request)
 	m := &mkcert{csrPath: csr, installMode: true}
-	if err := m.run(nil); err == nil || !strings.Contains(err.Error(), "end-entity") {
+	if err := m.run(commandIssue, nil); err == nil || !strings.Contains(err.Error(), "end-entity") {
 		t.Fatalf("error = %v, want an end-entity policy error", err)
 	}
 	if _, err := os.Stat(ca); !errors.Is(err, os.ErrNotExist) {

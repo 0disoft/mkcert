@@ -13,14 +13,14 @@ import (
 func TestPEMCommandRestoresCertWhenWindowsKeyPublicationFails(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		ensure bool
-	}{{"ordinary issuance", false}, {"ensure renewal", true}} {
+		action commandAction
+	}{{"ordinary issuance", commandIssue}, {"ensure renewal", commandEnsure}} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, _ := setupIssuance(t)
 			cert := filepath.Join(dir, "cert.pem")
 			key := filepath.Join(dir, "key.pem")
 			m := &mkcert{ecdsa: true, certFile: cert, keyFile: key}
-			if err := m.run([]string{"localhost"}); err != nil {
+			if err := m.run(commandIssue, []string{"localhost"}); err != nil {
 				t.Fatal(err)
 			}
 			oldCert, oldKey := readTestFile(t, cert), readTestFile(t, key)
@@ -36,8 +36,8 @@ func TestPEMCommandRestoresCertWhenWindowsKeyPublicationFails(t *testing.T) {
 			}
 			defer windows.CloseHandle(handle)
 
-			replacement := &mkcert{ecdsa: true, client: true, ensureMode: tc.ensure, certFile: cert, keyFile: key}
-			err = replacement.run([]string{"localhost"})
+			replacement := &mkcert{ecdsa: true, client: true, certFile: cert, keyFile: key}
+			err = replacement.run(tc.action, []string{"localhost"})
 			if err == nil || !strings.Contains(err.Error(), "after writing 1 of 2 outputs") {
 				t.Fatalf("expected a failure after publishing the certificate: %v", err)
 			}

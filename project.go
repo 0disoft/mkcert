@@ -260,19 +260,19 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 	return projectPair{id: entry.ID, spec: spec, output: out, endpoints: endpoints}, nil
 }
 
-func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {
+func (m *mkcert) runProject(action commandAction, selection trustSelection, stdout io.Writer) error {
 	plan, err := m.preflightProject()
 	if err != nil {
 		return fmt.Errorf("validate project configuration: %w", err)
 	}
 	session := issuanceSession{root: m, selection: selection, project: true}
 	report := projectResult{SchemaVersion: 1, Mode: "apply", Entries: make([]issuanceResult, 0, len(plan.pairs))}
-	readOnly := m.planMode || m.projectCheck
-	if readOnly {
+	readOnly := action != commandProjectApply
+	switch action {
+	case commandProjectPlan:
 		report.Mode = "plan"
-		if m.projectCheck {
-			report.Mode = "check"
-		}
+	case commandProjectCheck:
+		report.Mode = "check"
 	}
 	var failures []error
 	needsIssuance := false
@@ -309,7 +309,7 @@ func (m *mkcert) runProject(selection trustSelection, stdout io.Writer) error {
 	if err := errors.Join(failures...); err != nil {
 		return err
 	}
-	if m.projectCheck && needsIssuance {
+	if action == commandProjectCheck && needsIssuance {
 		return errProjectNeedsIssuance
 	}
 	return nil

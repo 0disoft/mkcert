@@ -31,7 +31,7 @@ func TestConcurrentOrdinaryPEMIssuanceKeepsMatchingPair(t *testing.T) {
 				ready.Done()
 				<-start
 				m := &mkcert{ecdsa: true, certFile: cert, keyFile: key}
-				errs <- m.run([]string{"localhost"})
+				errs <- m.run(commandIssue, []string{"localhost"})
 			})
 		}
 		ready.Wait()

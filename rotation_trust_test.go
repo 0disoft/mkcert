@@ -22,7 +22,7 @@ func TestRotationTrustStatusReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idle, err := cmd.rotateCA()
+	idle, err := cmd.rotateCA(cmd.action)
 	if err != nil || idle.Phase != "idle" || len(idle.LiveTrust) != 2 || idle.LiveTrust[0].State != "not_prepared" {
 		t.Fatalf("unexpected idle status: %+v (%v)", idle, err)
 	}
@@ -65,11 +65,11 @@ func TestRotationTrustStatusReadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	plain, err := (&mkcert{rotateAction: "status"}).rotateCA()
+	plain, err := (&mkcert{}).rotateCA(commandRotationStatus)
 	if err != nil || plain.LiveTrust != nil || plain.Retirement != nil {
 		t.Fatalf("unexpected default status: %+v (%v)", plain, err)
 	}
-	checked, err := cmd.rotateCA()
+	checked, err := cmd.rotateCA(cmd.action)
 	if err == nil || checked.Phase != "prepared" || len(checked.LiveTrust) != 2 {
 		t.Fatalf("unexpected live status: %+v (%v)", checked, err)
 	}

@@ -166,13 +166,11 @@ const rootKeyName = "rootCA-key.pem"
 const caLockName = ".mkcert-ca.lock"
 
 type mkcert struct {
-	installMode, uninstallMode                     bool
+	installMode                                    bool
 	repairMacTrust                                 bool
-	statusMode, diagnoseMode, jsonOutput           bool
-	ensureMode, exportMode                         bool
+	jsonOutput                                     bool
 	planMode                                       bool
 	configFile                                     string
-	projectCheck                                   bool
 	projectEntries                                 []string
 	exportOverlap                                  bool
 	verifyTLSAddress                               string
@@ -183,7 +181,7 @@ type mkcert struct {
 	keyFile, certFile, p12File                     string
 	csrPath                                        string
 	publicTrustFile, publicUntrust, expectedSHA256 string
-	rotateAction, nextCAROOT                       string
+	nextCAROOT                                     string
 	checkRotationTrust                             bool
 	managedTrust                                   bool
 	recoverRotationCA                              bool
@@ -191,89 +189,30 @@ type mkcert struct {
 	CAROOT       string
 	caCert       *x509.Certificate
 	rotationDirs []string
+	issuer       caSelection
 }
 
-func (m *mkcert) run(args []string) error {
-	return m.runTo(args, os.Stdout)
-}
-
-func (m *mkcert) isSigning(args []string) bool {
-	return len(args) > 0 || m.csrPath != ""
-}
-
-func (m *mkcert) hasWork(args []string) bool {
-	return m.isSigning(args) || m.installMode || m.uninstallMode || m.statusMode || m.diagnoseMode || m.exportMode ||
-		m.verifyTLSAddress != "" || m.planMode || m.configFile != "" || m.isCAManagement()
-}
-
-func (m *mkcert) isCAManagement() bool {
-	return m.publicTrustFile != "" || m.publicUntrust != "" || m.rotateAction != ""
-}
-
-func (m *mkcert) validateMacRepair(args []string) error {
-	if !m.installMode || len(args) != 0 || m.csrPath != "" {
-		return fmt.Errorf("-repair-macos-trust requires -install without issuance arguments")
-	}
-	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("-repair-macos-trust is available only on macOS")
-	}
-	return nil
-}
-
-func (m *mkcert) validateIssuance(args []string) error {
-	if m.configFile != "" {
-		return nil // project entries validate their own issuance options
-	}
-	if m.ensureMode && (len(args) == 0 || m.csrPath != "" || m.pkcs12 || m.p12File != "" || m.uninstallMode) {
-		return fmt.Errorf("-ensure requires names and separate certificate and key PEM files")
-	}
-	if m.planMode && (len(args) == 0 || m.csrPath != "" || m.pkcs12 || m.p12File != "") {
-		return fmt.Errorf("-plan requires names and separate certificate and key PEM files")
-	}
-	if m.days != 0 && (!m.isSigning(args) || m.uninstallMode || m.days < 0 || m.days > maxLeafDays) {
-		return fmt.Errorf("-days requires certificate issuance and must be between 1 and %d", maxLeafDays)
-	}
-	return nil
-}
-
-func (m *mkcert) runTo(args []string, stdout io.Writer) error {
-	if m.publicTrustFile != "" || m.publicUntrust != "" {
-		return m.runPublicTrust(stdout)
-	}
-	if m.rotateAction != "" {
-		return m.runRotation(stdout)
-	}
-	if m.repairMacTrust {
-		if err := m.validateMacRepair(args); err != nil {
-			return err
-		}
-	}
-	if err := m.validateIssuance(args); err != nil {
-		return err
-	}
-	if !m.hasWork(args) {
-		writeUsage(os.Stderr)
-		return nil
-	}
-	signing := m.isSigning(args)
-	if m.verifyProject {
+func (m *mkcert) execute(action commandAction, args []string, stdout io.Writer) error {
+	switch action {
+	case commandTrustCA, commandUntrustCA:
+		return m.runPublicTrust(action, stdout)
+	case commandRotationPrepare, commandRotationStatus, commandRotationActivate,
+		commandRotationRollback, commandRotationRetire, commandRotationMigrate:
+		return m.runRotation(action, stdout)
+	case commandVerifyProject:
 		return m.runProjectTLSVerification(stdout)
-	}
-	if m.verifyTLSAddress != "" {
+	case commandVerifyTLS:
 		return m.runTLSVerification(stdout)
 	}
-	var err error
-	m.CAROOT, m.rotationDirs, err = activeCAROOT()
-	if err != nil {
+	if err := m.selectCA(); err != nil {
 		return err
 	}
-	if m.exportMode {
+	switch action {
+	case commandExportCA:
 		return m.exportCA(stdout)
-	}
-	if (m.planMode || m.projectCheck) && m.configFile != "" {
-		return m.runProject(nil, stdout)
-	}
-	if m.planMode {
+	case commandProjectPlan, commandProjectCheck:
+		return m.runProject(action, nil, stdout)
+	case commandPlan:
 		tpl, hosts, err := m.leafTemplate(args)
 		if err != nil {
 			return err
@@ -288,14 +227,14 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if m.configFile != "" {
-		return m.runProject(selection, stdout)
-	}
-	if m.repairMacTrust {
+	switch action {
+	case commandProjectApply:
+		return m.runProject(action, selection, stdout)
+	case commandRepairTrust:
 		if !selection["system"] {
 			return fmt.Errorf("-repair-macos-trust requires the system trust store")
 		}
-		found, err := m.loadPublicCA(false)
+		found, err := m.loadCommandCA(false)
 		if err != nil {
 			return err
 		}
@@ -303,16 +242,12 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 			return fmt.Errorf("no local CA certificate found in CAROOT; run mkcert -install first")
 		}
 		return m.reportTrust(trustSelection{"system": true}, installTrust)
-	}
-	if m.statusMode {
+	case commandStatus:
 		return m.status(stdout, selection, m.jsonOutput)
-	}
-	if m.diagnoseMode {
+	case commandDiagnose:
 		return m.diagnose(stdout, selection, m.jsonOutput)
-	}
-
-	if m.uninstallMode {
-		found, err := m.loadPublicCA(false)
+	case commandUninstall:
+		found, err := m.loadCommandCA(false)
 		if err != nil {
 			return err
 		}
@@ -321,37 +256,39 @@ func (m *mkcert) runTo(args []string, stdout io.Writer) error {
 		}
 		log.Print("No local CA certificate found; no trust stores changed.")
 		return nil
+	case commandInstall:
+		if _, err := m.loadCommandCA(true); err != nil {
+			return err
+		}
+		return m.prepareTrust(selection)
+	case commandEnsure, commandIssue:
+		return m.executeIssuance(action, args, selection, stdout)
+	default:
+		return fmt.Errorf("invalid command action %d", action)
 	}
+}
 
+func (m *mkcert) executeIssuance(action commandAction, args []string, selection trustSelection, stdout io.Writer) error {
 	var tpl *x509.Certificate
 	var hosts []string
-	var out certificateOutput
-	if signing {
-		var err error
-		if m.csrPath != "" {
-			tpl, hosts, err = readCSR(m.csrPath)
-		} else {
-			tpl, hosts, err = m.leafTemplate(args)
-		}
-		if err != nil {
-			return err
-		}
-		out, err = m.planCertificateOutput(hosts)
-		if err != nil {
-			return err
-		}
+	var err error
+	if m.csrPath != "" {
+		tpl, hosts, err = readCSR(m.csrPath)
+	} else {
+		tpl, hosts, err = m.leafTemplate(args)
 	}
-	if m.ensureMode {
+	if err != nil {
+		return err
+	}
+	out, err := m.planCertificateOutput(hosts)
+	if err != nil {
+		return err
+	}
+	if action == commandEnsure {
 		if out.format != formatPEMPair {
 			return fmt.Errorf("-ensure requires separate certificate and key PEM files")
 		}
 		return m.ensureCertificate(tpl, out, selection, stdout)
-	}
-	if !signing {
-		if _, err := m.loadPublicCA(true); err != nil {
-			return err
-		}
-		return m.prepareTrust(selection)
 	}
 	signer, err := m.loadSigningCA(true)
 	if err != nil {

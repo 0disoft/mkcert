@@ -16,7 +16,7 @@ func TestMissingWindowsLocalAppDataDoesNotUseWorkingDirectory(t *testing.T) {
 	if path := getCAROOT(); path != "" {
 		t.Fatalf("unexpected default CA path: %q", path)
 	}
-	if err := (&mkcert{ecdsa: true}).run([]string{"localhost"}); err == nil || !strings.Contains(err.Error(), "set CAROOT") {
+	if err := (&mkcert{ecdsa: true}).run(commandIssue, []string{"localhost"}); err == nil || !strings.Contains(err.Error(), "set CAROOT") {
 		t.Fatalf("expected error for unavailable default CA location, got %v", err)
 	}
 	if _, err := os.Stat("mkcert"); !errors.Is(err, os.ErrNotExist) {

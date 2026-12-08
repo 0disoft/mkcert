@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
-	"os"
 )
 
 type caExportEntry struct {
@@ -33,7 +31,7 @@ func (m *mkcert) exportCA(stdout io.Writer) error {
 		report.CertFile = paths[0]
 	}
 
-	found, err := m.loadPublicCA(false)
+	found, err := m.loadCommandCA(false)
 	if err != nil {
 		return err
 	}
@@ -79,28 +77,17 @@ func (m *mkcert) exportCA(stdout io.Writer) error {
 }
 
 func (m *mkcert) overlapCA() (*x509.Certificate, string, error) {
-	state, err := loadRotation(getCAROOT())
-	if errors.Is(err, os.ErrNotExist) {
+	if len(m.issuer.rotations) == 0 {
 		return nil, "idle", nil
 	}
-	if err != nil {
-		return nil, "", err
-	}
+	state := m.issuer.rotations[len(m.issuer.rotations)-1]
 	if state.Phase != "prepared" && state.Phase != "active" {
 		return nil, state.Phase, nil
 	}
 
-	activeDir, activeSHA := state.activeGeneration()
 	otherDir, otherSHA := state.NextDir, state.NextSHA
 	if state.usesNext() {
 		otherDir, otherSHA = state.OldDir, state.OldSHA256
-	}
-	resolved, err := resolvedPath(m.CAROOT)
-	if err != nil {
-		return nil, state.Phase, err
-	}
-	if !samePath(resolved, activeDir) || fingerprint(m.caCert.Raw) != activeSHA {
-		return nil, state.Phase, fmt.Errorf("active CA does not match this rotation; use the original CAROOT for the rotation you are exporting")
 	}
 	if err := checkPublicRoot(m.caCert, true); err != nil {
 		return nil, state.Phase, fmt.Errorf("active CA: %w", err)

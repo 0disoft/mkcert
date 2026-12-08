@@ -85,42 +85,6 @@ func loadRotation(dir string) (rotationState, error) {
 	return state, state.validateGenerations()
 }
 
-func activeCAROOT() (string, []string, error) {
-	dir := getCAROOT()
-	if dir == "" {
-		return "", nil, fmt.Errorf("failed to find the default CA location, set CAROOT")
-	}
-	seen := make(map[string]bool)
-	var rotationDirs []string
-	for {
-		state, err := loadRotation(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			return dir, rotationDirs, nil
-		}
-		if err != nil {
-			return "", nil, err
-		}
-		if state.Version == 2 {
-			activeDir, sha := state.activeGeneration()
-			_, err := rotationCA(activeDir, sha, false, false)
-			return activeDir, append(rotationDirs, state.generationDirs()...), err
-		}
-		if seen[state.OldDir] {
-			return "", nil, fmt.Errorf("cycle in CA rotation starting at %q", getCAROOT())
-		}
-		seen[state.OldDir] = true
-		rotationDirs = append(rotationDirs, state.OldDir, state.NextDir)
-		if !state.usesNext() {
-			_, err := rotationCA(state.OldDir, state.OldSHA256, false, false)
-			return dir, rotationDirs, err
-		}
-		if _, err := rotationCA(state.NextDir, state.NextSHA, false, false); err != nil {
-			return "", nil, err
-		}
-		dir = state.NextDir
-	}
-}
-
 func rotationCA(dir, expected string, signing, current bool) (*x509.Certificate, error) {
 	m := &mkcert{CAROOT: dir}
 	var found bool
@@ -148,8 +112,8 @@ func rotationCA(dir, expected string, signing, current bool) (*x509.Certificate,
 	return m.caCert, nil
 }
 
-func (m *mkcert) runRotation(stdout io.Writer) error {
-	report, actionErr := m.rotateCA()
+func (m *mkcert) runRotation(action commandAction, stdout io.Writer) error {
+	report, actionErr := m.rotateCA(action)
 	if report.Version == 0 {
 		return actionErr
 	}
@@ -176,7 +140,7 @@ func (m *mkcert) runRotation(stdout io.Writer) error {
 	return errors.Join(actionErr, err)
 }
 
-func (m *mkcert) rotateCA() (rotationReport, error) {
+func (m *mkcert) rotateCA(action commandAction) (rotationReport, error) {
 	base := getCAROOT()
 	if base == "" {
 		return rotationReport{}, fmt.Errorf("set CAROOT to the current CA directory")
@@ -188,10 +152,10 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 	if err := verifyRotationBase(base); err != nil {
 		return rotationReport{}, err
 	}
-	if m.rotateAction == "retire" && m.configFile != "" {
+	if action == commandRotationRetire && m.configFile != "" {
 		return m.retireVerifiedRotation(base)
 	}
-	if m.rotateAction != "status" {
+	if action != commandRotationStatus {
 		if baseInfo, err := os.Stat(base); err != nil || !baseInfo.IsDir() {
 			return rotationReport{}, fmt.Errorf("CAROOT %q must be an existing CA directory", base)
 		}
@@ -203,15 +167,15 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 	}
 	state, err := loadRotation(base)
 	if errors.Is(err, os.ErrNotExist) {
-		switch m.rotateAction {
-		case "status":
+		switch action {
+		case commandRotationStatus:
 			report := rotationReport{rotationState: rotationState{Version: 1, OldDir: base, Phase: "idle"}, ActiveDir: base}
 			if m.checkRotationTrust {
 				report.LiveTrust = []rotationTrustReport{{Role: "old", State: "not_prepared", Stores: []publicTrustResult{}},
 					{Role: "next", State: "not_prepared", Stores: []publicTrustResult{}}}
 			}
 			return report, nil
-		case "prepare":
+		case commandRotationPrepare:
 			state, err = m.startRotation(base, rotationState{})
 		default:
 			return rotationReport{}, fmt.Errorf("no rotation in %q; run -rotate-ca prepare first", base)
@@ -220,25 +184,25 @@ func (m *mkcert) rotateCA() (rotationReport, error) {
 	if err != nil {
 		return rotationReport{}, err
 	}
-	if m.rotateAction == "prepare" && state.Version == 2 && state.Phase == "retired" {
+	if action == commandRotationPrepare && state.Version == 2 && state.Phase == "retired" {
 		state, err = m.startRotation(base, state)
 		if err != nil {
 			return rotationReport{}, err
 		}
 	}
 	report := newRotationReport(state)
-	switch m.rotateAction {
-	case "status":
+	switch action {
+	case commandRotationStatus:
 		err = report.inspectStatus(m.checkRotationTrust)
-	case "prepare":
+	case commandRotationPrepare:
 		err = m.prepareRotation(&report)
-	case "activate":
+	case commandRotationActivate:
 		err = switchRotation(&report.rotationState, true)
-	case "rollback":
+	case commandRotationRollback:
 		err = switchRotation(&report.rotationState, false)
-	case "retire":
+	case commandRotationRetire:
 		err = m.retireRotation(&report)
-	case "migrate":
+	case commandRotationMigrate:
 		var migrated rotationState
 		migrated, err = migrateRotation(base, state)
 		if err == nil {

@@ -245,9 +245,15 @@ func trustFailures(results []trustResult) error {
 }
 
 func (m *mkcert) reportTrust(selection trustSelection, action trustAction) error {
-	results := m.trustResults(selection, action)
-	writeTrustResults(log.Writer(), results)
-	return trustFailures(results)
+	apply := func() error {
+		results := m.trustResults(selection, action)
+		writeTrustResults(log.Writer(), results)
+		return trustFailures(results)
+	}
+	if m.issuer.baseDir != "" && m.caCert != nil && len(selection) > 0 {
+		return m.issuer.withCurrentIssuer(m.caCert, apply)
+	}
+	return apply()
 }
 
 func (m *mkcert) warnIfUntrusted(selection trustSelection) {
@@ -279,7 +285,7 @@ type statusReport struct {
 }
 
 func (m *mkcert) inspectStatus(selection trustSelection) (statusReport, error) {
-	found, err := m.loadPublicCA(false)
+	found, err := m.loadCommandCA(false)
 	report := statusReport{
 		SchemaVersion: 1,
 		CA:            caStatus{Path: filepath.Join(m.CAROOT, rootName), Present: found},

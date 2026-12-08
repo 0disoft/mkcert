@@ -84,6 +84,56 @@ func TestCommandFlagCompatibility(t *testing.T) {
 	}
 }
 
+func TestValidatedCommandAction(t *testing.T) {
+	for _, tc := range []struct {
+		action commandAction
+		args   []string
+	}{
+		{commandUsage, []string{"-ecdsa"}},
+		{commandHelp, []string{"-help", "-version"}},
+		{commandVersion, []string{"-version", "-CAROOT"}},
+		{commandCAROOT, []string{"-CAROOT"}},
+		{commandTrustCA, []string{"-trust-ca", "root.pem", "-sha256", "abc", "-plan"}},
+		{commandUntrustCA, []string{"-untrust-ca", "abc", "-plan"}},
+		{commandRotationPrepare, []string{"-rotate-ca", "prepare", "-next-caroot", "next"}},
+		{commandRotationStatus, []string{"-rotate-ca", "status", "-check-trust"}},
+		{commandRotationActivate, []string{"-rotate-ca", "activate"}},
+		{commandRotationRollback, []string{"-rotate-ca", "rollback"}},
+		{commandRotationRetire, []string{"-rotate-ca", "retire", "-sha256", "abc", "-config", "mkcert.json"}},
+		{commandRotationMigrate, []string{"-rotate-ca", "migrate"}},
+		{commandVerifyTLS, []string{"-verify-tls", "localhost:443", "-config", "mkcert.json", "-entry", "app"}},
+		{commandVerifyProject, []string{"-verify-project", "-config", "mkcert.json"}},
+		{commandExportCA, []string{"-export-ca", "-overlap"}},
+		{commandPlan, []string{"-plan", "localhost"}},
+		{commandProjectApply, []string{"-config", "mkcert.json"}},
+		{commandProjectPlan, []string{"-config", "mkcert.json", "-plan"}},
+		{commandProjectCheck, []string{"-config", "mkcert.json", "-check"}},
+		{commandStatus, []string{"-status", "-json"}},
+		{commandDiagnose, []string{"-diagnose", "-json"}},
+		{commandUninstall, []string{"-uninstall", "localhost"}},
+		{commandInstall, []string{"-install"}},
+		{commandIssue, []string{"-install", "localhost"}},
+		{commandIssue, []string{"-install", "-csr", "leaf.csr"}},
+		{commandEnsure, []string{"-install", "-ensure", "localhost"}},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			command, err := parseCommand(tc.args, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if command.action != tc.action {
+				t.Fatalf("validated action = %d, want %d", command.action, tc.action)
+			}
+		})
+	}
+	if runtime.GOOS == "darwin" {
+		command, err := parseCommand([]string{"-install", "-repair-macos-trust"}, io.Discard)
+		if err != nil || command.action != commandRepairTrust {
+			t.Fatalf("macOS repair did not resolve to its trust action: %v", err)
+		}
+	}
+}
+
 func TestDiagnosisDoesNotCreateCAAndKeepsStatusSchema(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ca")
 	t.Setenv("CAROOT", dir)

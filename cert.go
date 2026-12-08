@@ -192,7 +192,7 @@ func (m *mkcert) loadPublicCA(create bool) (bool, error) {
 }
 
 func (m *mkcert) loadSigningCA(create bool) (crypto.Signer, error) {
-	found, err := m.loadPublicCA(create)
+	found, err := m.loadCommandCA(create)
 	if err != nil || !found {
 		return nil, err
 	}

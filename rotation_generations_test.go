@@ -49,9 +49,9 @@ func TestMigrateLegacyRotationChain(t *testing.T) {
 	if !bytes.Equal(readTestFile(t, childFile), childBefore) {
 		t.Fatal("migration rewrote a completed legacy generation")
 	}
-	active, dirs, err := activeCAROOT()
-	if err != nil || !samePath(active, inProgress.NextDir) || len(dirs) != 3 {
-		t.Fatalf("unexpected active generation: %q %v (%v)", active, dirs, err)
+	selected, err := resolveActiveCA(initial.OldDir)
+	if err != nil || !samePath(selected.dir, inProgress.NextDir) || len(selected.protectedDirs) != 3 {
+		t.Fatalf("unexpected active generation: %q %v (%v)", selected.dir, selected.protectedDirs, err)
 	}
 	raw, err := runProjectCLI("-export-ca", "-overlap", "-json")
 	var bundle caExportReport

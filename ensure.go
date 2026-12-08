@@ -83,7 +83,7 @@ type issuanceSession struct {
 
 func (s *issuanceSession) publicCA(create bool) (*x509.Certificate, error) {
 	if !s.publicChecked || (create && s.ca == nil && s.publicErr == nil) {
-		found, err := s.root.loadPublicCA(create)
+		found, err := s.root.loadCommandCA(create)
 		s.publicChecked, s.publicErr = true, err
 		if found {
 			s.ca = s.root.caCert
@@ -136,9 +136,8 @@ func (s *issuanceSession) ensurePair(spec issuanceSpec, out certificateOutput) (
 		if _, err := s.root.inspectPairPaths(out, true); err != nil {
 			return pairDecision{}, err
 		}
-	} else {
-		// Preserve the single-command behavior of loading the current CA again
-		// after waiting for the output locks.
+	} else if s.root.issuer.certificate == nil {
+		// An unrotated CA may have been initialized while waiting for the lock.
 		s.ca, s.publicChecked = nil, false
 	}
 	// Another process might have issued while we waited for the locks.

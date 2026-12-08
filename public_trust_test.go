@@ -154,13 +154,13 @@ func TestRotationRejectsReplacementCAForActivePointer(t *testing.T) {
 	if err := state.save(); err != nil {
 		t.Fatal(err)
 	}
-	if dir, _, err := activeCAROOT(); err != nil || !samePath(dir, nextDir) {
-		t.Fatalf("active CAROOT = %q, %v", dir, err)
+	if selected, err := resolveActiveCA(oldDir); err != nil || !samePath(selected.dir, nextDir) {
+		t.Fatalf("active CAROOT = %q, %v", selected.dir, err)
 	}
 	if err := os.WriteFile(nextFile, readTestFile(t, oldFile), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := activeCAROOT(); err == nil || !strings.Contains(err.Error(), "CA fingerprint changed") {
+	if _, err := resolveActiveCA(oldDir); err == nil || !strings.Contains(err.Error(), "CA fingerprint changed") {
 		t.Fatalf("unexpected active CA verification: %v", err)
 	}
 }

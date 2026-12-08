@@ -110,7 +110,7 @@ func (closedStatusWriter) Write([]byte) (int, error) {
 func TestTextStatusReportsWriteFailure(t *testing.T) {
 	t.Setenv("CAROOT", filepath.Join(t.TempDir(), "ca"))
 	t.Setenv("TRUST_STORES", "none")
-	if err := (&mkcert{statusMode: true}).runTo(nil, closedStatusWriter{}); !errors.Is(err, io.ErrClosedPipe) {
+	if err := (&mkcert{}).execute(commandStatus, nil, closedStatusWriter{}); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("expected a status write error, got %v", err)
 	}
 }
@@ -127,7 +127,7 @@ func TestParseTrustStoresAndRejectTypoBeforeCreatingCA(t *testing.T) {
 	caroot := filepath.Join(t.TempDir(), "ca")
 	t.Setenv("CAROOT", caroot)
 	t.Setenv("TRUST_STORES", "system, nssTypo")
-	if err := (&mkcert{installMode: true}).run(nil); err == nil {
+	if err := (&mkcert{installMode: true}).run(commandInstall, nil); err == nil {
 		t.Fatal("accepted incorrect trust store name")
 	}
 	if _, err := os.Stat(caroot); !errors.Is(err, os.ErrNotExist) {

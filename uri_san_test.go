@@ -23,7 +23,7 @@ func TestURISANPasswordsAreRejectedWithoutEcho(t *testing.T) {
 	}
 	check := func(t *testing.T, m *mkcert, args []string, want string) {
 		t.Helper()
-		err := m.run(args)
+		err := m.run(commandIssue, args)
 		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), password) {
 			t.Fatal("expected a URI SAN error without the supplied password")
 		}

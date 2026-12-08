@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestDaysIsSharedByPEMAndCSR(t *testing.T) {
 
 	normalCert := filepath.Join(dir, "normal.pem")
 	normal := &mkcert{days: 1, ecdsa: true, certFile: normalCert, keyFile: filepath.Join(dir, "normal-key.pem")}
-	if err := normal.run([]string{"localhost"}); err != nil {
+	if err := normal.run(commandIssue, []string{"localhost"}); err != nil {
 		t.Fatal(err)
 	}
 	leaf := readCertificate(t, normalCert)
@@ -96,7 +97,7 @@ func TestDaysIsSharedByPEMAndCSR(t *testing.T) {
 	}
 	csr := writeTestCSR(t, dir, &x509.CertificateRequest{DNSNames: []string{"localhost"}})
 	csrCert := filepath.Join(dir, "from-csr.pem")
-	if err := (&mkcert{certFile: csrCert, csrPath: csr, days: 3}).run(nil); err != nil {
+	if err := (&mkcert{certFile: csrCert, csrPath: csr, days: 3}).run(commandIssue, nil); err != nil {
 		t.Fatal(err)
 	}
 	leaf = readCertificate(t, csrCert)
@@ -112,8 +113,8 @@ func TestEnsureReusesAndRenewsPEMPairs(t *testing.T) {
 	ensure := func(want string, days int, client bool, names ...string) {
 		t.Helper()
 		var jsonOutput bytes.Buffer
-		m := &mkcert{ensureMode: true, jsonOutput: true, days: days, client: client, ecdsa: true, certFile: certFile, keyFile: keyFile}
-		if err := m.runTo(names, &jsonOutput); err != nil {
+		m := &mkcert{jsonOutput: true, days: days, client: client, ecdsa: true, certFile: certFile, keyFile: keyFile}
+		if err := m.execute(commandEnsure, names, &jsonOutput); err != nil {
 			t.Fatal(err)
 		}
 		var report ensureReport
@@ -175,8 +176,8 @@ func TestEnsureRenewsAfterKeyAlgorithmChange(t *testing.T) {
 	ensure := func(ecdsaKey bool, action string, algorithm x509.PublicKeyAlgorithm) *x509.Certificate {
 		t.Helper()
 		var output bytes.Buffer
-		m := &mkcert{ensureMode: true, jsonOutput: true, ecdsa: ecdsaKey, days: 5, certFile: certFile, keyFile: keyFile}
-		if err := m.runTo([]string{"localhost"}, &output); err != nil {
+		m := &mkcert{jsonOutput: true, ecdsa: ecdsaKey, days: 5, certFile: certFile, keyFile: keyFile}
+		if err := m.execute(commandEnsure, []string{"localhost"}, &output); err != nil {
 			t.Fatal(err)
 		}
 		var report ensureReport
@@ -269,8 +270,8 @@ func TestConcurrentEnsureAgreesOnFirstPair(t *testing.T) {
 	for i := 0; i < requests; i++ {
 		workers.Go(func() {
 			var output bytes.Buffer
-			m := &mkcert{ensureMode: true, jsonOutput: true, ecdsa: true, certFile: cert, keyFile: key}
-			if err := m.runTo([]string{"localhost"}, &output); err != nil {
+			m := &mkcert{jsonOutput: true, ecdsa: true, certFile: cert, keyFile: key}
+			if err := m.execute(commandEnsure, []string{"localhost"}, &output); err != nil {
 				results <- err.Error()
 				return
 			}
@@ -299,8 +300,8 @@ func TestConcurrentEnsureAgreesOnFirstPair(t *testing.T) {
 func TestExportCAPublicOnly(t *testing.T) {
 	dir, root := setupIssuance(t)
 	var stdout bytes.Buffer
-	m := &mkcert{exportMode: true}
-	if err := m.runTo(nil, &stdout); err == nil || stdout.Len() != 0 {
+	m := &mkcert{}
+	if err := m.execute(commandExportCA, nil, &stdout); err == nil || stdout.Len() != 0 {
 		t.Fatalf("empty CAROOT export = %q, %v", stdout.String(), err)
 	}
 	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
@@ -317,16 +318,16 @@ func TestExportCAPublicOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TRUST_STORES", "irrelevant-to-export")
-	if err := m.runTo(nil, &stdout); err != nil || !bytes.Equal(stdout.Bytes(), public) {
+	if err := m.execute(commandExportCA, nil, &stdout); err != nil || !bytes.Equal(stdout.Bytes(), public) {
 		t.Fatalf("public-only export: %q, %v", stdout.String(), err)
 	}
 	stdout.Reset()
 	dest := filepath.Join(dir, "ca-for-tests.pem")
-	if err := (&mkcert{exportMode: true, certFile: dest}).runTo(nil, &stdout); err != nil || stdout.Len() != 0 ||
+	if err := (&mkcert{certFile: dest}).execute(commandExportCA, nil, &stdout); err != nil || stdout.Len() != 0 ||
 		!bytes.Equal(readTestFile(t, dest), public) {
 		t.Fatalf("export to file: stdout=%q, %v", stdout.String(), err)
 	}
-	if err := (&mkcert{exportMode: true, certFile: keyPath}).runTo(nil, &stdout); err == nil {
+	if err := (&mkcert{certFile: keyPath}).execute(commandExportCA, nil, &stdout); err == nil {
 		t.Fatal("export did not protect the reserved root key path")
 	}
 }
@@ -334,12 +335,13 @@ func TestExportCAPublicOnly(t *testing.T) {
 func TestEnsureRejectsUnsupportedOutputsBeforeCA(t *testing.T) {
 	dir, root := setupIssuance(t)
 	combined := filepath.Join(dir, "combined.pem")
-	for i, m := range []*mkcert{
-		{ensureMode: true, pkcs12: true},
-		{ensureMode: true, certFile: combined, keyFile: combined},
-		{ensureMode: true, days: maxLeafDays + 1},
+	for i, options := range [][]string{
+		{"-pkcs12"},
+		{"-cert-file", combined, "-key-file", combined},
+		{"-days", strconv.Itoa(maxLeafDays + 1)},
 	} {
-		if err := m.run([]string{"localhost"}); err == nil {
+		args := append([]string{"-ensure"}, options...)
+		if _, err := runProjectCLI(append(args, "localhost")...); err == nil {
 			t.Fatalf("invalid request %d succeeded", i)
 		}
 	}

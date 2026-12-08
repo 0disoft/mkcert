@@ -4,15 +4,53 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"time"
 )
 
+type commandAction uint8
+
+const (
+	commandUsage commandAction = iota
+	commandHelp
+	commandVersion
+	commandCAROOT
+	commandTrustCA
+	commandUntrustCA
+	commandRotationPrepare
+	commandRotationStatus
+	commandRotationActivate
+	commandRotationRollback
+	commandRotationRetire
+	commandRotationMigrate
+	commandVerifyTLS
+	commandVerifyProject
+	commandExportCA
+	commandPlan
+	commandProjectApply
+	commandProjectPlan
+	commandProjectCheck
+	commandStatus
+	commandDiagnose
+	commandRepairTrust
+	commandUninstall
+	commandInstall
+	commandEnsure
+	commandIssue
+)
+
 type cliCommand struct {
 	mkcert
-	args                  []string
-	help, version, caroot bool
+	args   []string
+	action commandAction
+
+	help, version, caroot     bool
+	statusMode, diagnoseMode  bool
+	exportMode, projectCheck  bool
+	ensureMode, uninstallMode bool
+	rotation                  string
 }
 
 func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
@@ -52,7 +90,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.StringVar(&command.publicTrustFile, "trust-ca", "", "")
 	flags.StringVar(&command.publicUntrust, "untrust-ca", "", "")
 	flags.StringVar(&command.expectedSHA256, "sha256", "", "")
-	flags.StringVar(&command.rotateAction, "rotate-ca", "", "")
+	flags.StringVar(&command.rotation, "rotate-ca", "", "")
 	flags.BoolVar(&command.checkRotationTrust, "check-trust", false, "")
 	flags.StringVar(&command.nextCAROOT, "next-caroot", "", "")
 	flags.IntVar(&command.days, "days", 0, "")
@@ -67,12 +105,15 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
 	if supplied["verify-project"] {
+		c.action = commandVerifyProject
 		return c.validateProjectVerification(supplied)
 	}
 	if supplied["verify-tls"] || (supplied["timeout"] && !supplied["rotate-ca"]) {
+		c.action = commandVerifyTLS
 		return c.validateTLSVerification(supplied)
 	}
 	if c.exportMode || supplied["overlap"] {
+		c.action = commandExportCA
 		return c.validateCAExport(supplied)
 	}
 	if supplied["trust-ca"] || supplied["untrust-ca"] || supplied["rotate-ca"] || supplied["sha256"] || supplied["next-caroot"] || supplied["check-trust"] {
@@ -85,24 +126,26 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 		return fmt.Errorf("-json requires -status or -ensure")
 	}
 	for _, mode := range []struct {
-		selected  bool
-		name      string
-		companion string
+		selected bool
+		name     string
+		action   commandAction
 	}{
-		{c.statusMode, "status", "json"},
-		{c.diagnoseMode, "diagnose", "json"},
+		{c.statusMode, "status", commandStatus},
+		{c.diagnoseMode, "diagnose", commandDiagnose},
 	} {
 		if !mode.selected {
 			continue
 		}
 		for name := range supplied {
-			if name != mode.name && name != mode.companion {
-				return fmt.Errorf("-%s can only be combined with -%s", mode.name, mode.companion)
+			if name != mode.name && name != "json" {
+				return fmt.Errorf("-%s can only be combined with -json", mode.name)
 			}
 		}
 		if len(c.args) > 0 {
 			return fmt.Errorf("-%s does not take positional arguments", mode.name)
 		}
+		c.action = mode.action
+		return nil
 	}
 	if supplied["days"] && (c.days < 1 || c.days > maxLeafDays) {
 		return fmt.Errorf("-days must be between 1 and %d", maxLeafDays)
@@ -124,6 +167,14 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 		if len(c.args) != 0 {
 			return fmt.Errorf("-config does not take positional arguments")
 		}
+		switch {
+		case c.planMode:
+			c.action = commandProjectPlan
+		case c.projectCheck:
+			c.action = commandProjectCheck
+		default:
+			c.action = commandProjectApply
+		}
 		return nil
 	}
 	if c.planMode {
@@ -134,7 +185,8 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 				return fmt.Errorf("-plan only accepts separate PEM certificate options")
 			}
 		}
-		return c.validateIssuance(c.args)
+		c.action = commandPlan
+		return c.validateIssuance()
 	}
 	if c.repairMacTrust {
 		for name := range supplied {
@@ -142,18 +194,31 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 				return fmt.Errorf("-repair-macos-trust can only be combined with -install")
 			}
 		}
-		return c.validateMacRepair(c.args)
+		if !c.installMode || len(c.args) != 0 || c.csrPath != "" {
+			return fmt.Errorf("-repair-macos-trust requires -install without issuance arguments")
+		}
+		if runtime.GOOS != "darwin" {
+			return fmt.Errorf("-repair-macos-trust is available only on macOS")
+		}
+		c.action = commandRepairTrust
+		return nil
 	}
 	if c.ensureMode && (c.caroot || c.help || c.version) {
 		return fmt.Errorf("-ensure is a certificate issuance option")
 	}
-	if c.help || c.version {
+	if c.help {
+		c.action = commandHelp
+		return nil
+	}
+	if c.version {
+		c.action = commandVersion
 		return nil
 	}
 	if c.caroot {
 		if c.installMode || c.uninstallMode {
 			return fmt.Errorf("you can't set -[un]install and -CAROOT at the same time")
 		}
+		c.action = commandCAROOT
 		return nil
 	}
 	if c.installMode && c.uninstallMode {
@@ -167,7 +232,30 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 			return fmt.Errorf("can't specify extra arguments when using -csr")
 		}
 	}
-	return c.validateIssuance(c.args)
+	switch {
+	case c.uninstallMode:
+		c.action = commandUninstall
+	case c.ensureMode:
+		c.action = commandEnsure
+	case len(c.args) > 0 || c.csrPath != "":
+		c.action = commandIssue
+	case c.installMode:
+		c.action = commandInstall
+	}
+	return c.validateIssuance()
+}
+
+func (c *cliCommand) validateIssuance() error {
+	if c.ensureMode && (len(c.args) == 0 || c.csrPath != "" || c.pkcs12 || c.p12File != "" || c.uninstallMode) {
+		return fmt.Errorf("-ensure requires names and separate certificate and key PEM files")
+	}
+	if c.planMode && (len(c.args) == 0 || c.csrPath != "" || c.pkcs12 || c.p12File != "") {
+		return fmt.Errorf("-plan requires names and separate certificate and key PEM files")
+	}
+	if c.days != 0 && (len(c.args) == 0 && c.csrPath == "" || c.uninstallMode || c.days < 0 || c.days > maxLeafDays) {
+		return fmt.Errorf("-days requires certificate issuance and must be between 1 and %d", maxLeafDays)
+	}
+	return nil
 }
 
 func (c *cliCommand) validateTLSVerification(supplied map[string]bool) error {
@@ -238,7 +326,7 @@ func (c *cliCommand) validateCAExport(supplied map[string]bool) error {
 }
 
 func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
-	if supplied["check-trust"] && c.rotateAction != "status" {
+	if supplied["check-trust"] && c.rotation != "status" {
 		return fmt.Errorf("-check-trust requires -rotate-ca status")
 	}
 	if len(c.args) != 0 {
@@ -247,15 +335,19 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 	var allowed []string
 	switch {
 	case supplied["trust-ca"] && c.publicTrustFile != "" && c.expectedSHA256 != "":
+		c.action = commandTrustCA
 		allowed = []string{"trust-ca", "sha256", "plan", "json"}
 	case supplied["untrust-ca"] && c.publicUntrust != "":
+		c.action = commandUntrustCA
 		allowed = []string{"untrust-ca", "plan", "json"}
 	case supplied["rotate-ca"]:
 		allowed = []string{"rotate-ca", "json"}
-		switch c.rotateAction {
+		switch c.rotation {
 		case "prepare":
+			c.action = commandRotationPrepare
 			allowed = append(allowed, "next-caroot", "ecdsa")
 		case "retire":
+			c.action = commandRotationRetire
 			if c.expectedSHA256 == "" {
 				return fmt.Errorf("-rotate-ca retire requires the old CA's -sha256 fingerprint")
 			}
@@ -272,8 +364,14 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 				}
 			}
 		case "status":
+			c.action = commandRotationStatus
 			allowed = append(allowed, "check-trust")
-		case "activate", "rollback", "migrate":
+		case "activate":
+			c.action = commandRotationActivate
+		case "rollback":
+			c.action = commandRotationRollback
+		case "migrate":
+			c.action = commandRotationMigrate
 		default:
 			return fmt.Errorf("-rotate-ca requires prepare, status, activate, rollback, retire, or migrate")
 		}
@@ -289,11 +387,11 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 }
 
 func (c *cliCommand) run(stdout, stderr io.Writer) error {
-	switch {
-	case c.help:
+	switch c.action {
+	case commandHelp:
 		_, err := fmt.Fprint(stdout, shortUsage, advancedUsage)
 		return err
-	case c.version:
+	case commandVersion:
 		version := Version
 		if version == "" {
 			version = "(unknown)"
@@ -303,18 +401,18 @@ func (c *cliCommand) run(stdout, stderr io.Writer) error {
 		}
 		_, err := fmt.Fprintln(stdout, version)
 		return err
-	case c.caroot:
-		caroot, _, err := activeCAROOT()
+	case commandCAROOT:
+		issuer, err := resolveActiveCA(getCAROOT())
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(stdout, caroot)
+		_, err = fmt.Fprintln(stdout, issuer.dir)
 		return err
-	case !c.hasWork(c.args):
+	case commandUsage:
 		writeUsage(stderr)
 		return nil
 	default:
-		return c.runTo(c.args, stdout)
+		return c.execute(c.action, c.args, stdout)
 	}
 }
 

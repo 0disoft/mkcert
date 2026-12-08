@@ -31,7 +31,7 @@ func TestInvalidCSRSignaturePreventsIssuance(t *testing.T) {
 		t.Fatal(err)
 	}
 	certFile := filepath.Join(dir, "leaf.pem")
-	err = (&mkcert{installMode: true, csrPath: csrPath, certFile: certFile, ecdsa: true}).run(nil)
+	err = (&mkcert{installMode: true, csrPath: csrPath, certFile: certFile, ecdsa: true}).run(commandIssue, nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid CSR signature") {
 		t.Fatalf("expected signature rejection, got %v", err)
 	}
@@ -57,7 +57,7 @@ func TestCSRInputSizeLimitPrecedesIssuance(t *testing.T) {
 		t.Fatal(err)
 	}
 	certFile := filepath.Join(dir, "leaf.pem")
-	err := (&mkcert{installMode: true, csrPath: csr, certFile: certFile}).run(nil)
+	err := (&mkcert{installMode: true, csrPath: csr, certFile: certFile}).run(commandIssue, nil)
 	if err == nil || !strings.Contains(err.Error(), "PEM input exceeds") {
 		t.Fatalf("oversize CSR did not fail at the input boundary: %v", err)
 	}
