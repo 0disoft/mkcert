@@ -1,0 +1,24 @@
+{
+  "schema_version": 5,
+  "compose_file": "compose.yaml",
+  "entries": [
+    {
+      "id": "api",
+      "names": ["localhost", "api"],
+      "ecdsa": true,
+      "cert_file": "certs/api.pem",
+      "key_file": "certs/api-key.pem",
+      "compose_service": "api",
+      "endpoints": [{"address": "127.0.0.1:8443", "server_name": "localhost"}]
+    }
+  ],
+  "node_probes": [
+    {
+      "id": "frontend-to-api",
+      "service": "frontend",
+      "port": 3000,
+      "path": "/certificates/ready",
+      "entry": "api"
+    }
+  ]
+}

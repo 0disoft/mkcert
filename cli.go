@@ -27,6 +27,7 @@ const (
 	commandRotationMigrate
 	commandVerifyTLS
 	commandVerifyProject
+	commandCheckProjectReady
 	commandExportCA
 	commandPlan
 	commandProjectApply
@@ -90,6 +91,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.exportOverlap, "overlap", false, "")
 	flags.StringVar(&command.verifyTLSAddress, "verify-tls", "", "")
 	flags.BoolVar(&command.verifyProject, "verify-project", false, "")
+	flags.BoolVar(&command.checkProjectReady, "check-project-ready", false, "")
 	flags.BoolVar(&command.verifyMTLS, "mtls", false, "")
 	flags.BoolVar(&command.verifyWait, "wait", false, "")
 	flags.StringVar(&command.verifyCABundle, "ca-bundle", "", "")
@@ -111,6 +113,10 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
+	if supplied["check-project-ready"] {
+		c.action = commandCheckProjectReady
+		return c.validateProjectReadiness(supplied)
+	}
 	if supplied["deploy-project"] {
 		c.action = commandProjectDeploy
 		if !slices.Contains([]string{"plan", "apply", "recover"}, c.deployMode) {
@@ -284,6 +290,28 @@ func (c *cliCommand) validate(supplied map[string]bool) error {
 		c.action = commandInstall
 	}
 	return c.validateIssuance()
+}
+
+func (c *cliCommand) validateProjectReadiness(supplied map[string]bool) error {
+	if !c.checkProjectReady || c.configFile == "" || c.verifyTLSTimeout <= 0 || len(c.args) != 0 {
+		return fmt.Errorf("-check-project-ready requires -config FILE and a positive -timeout, with no positional arguments")
+	}
+	for name := range supplied {
+		switch name {
+		case "check-project-ready", "config", "timeout", "json", "mtls", "ca-bundle", "sha256":
+		default:
+			return fmt.Errorf("-check-project-ready does not accept -%s", name)
+		}
+	}
+	if supplied["ca-bundle"] || supplied["sha256"] {
+		if c.verifyCABundle == "" || c.expectedSHA256 == "" {
+			return fmt.Errorf("-ca-bundle and -sha256 are required together")
+		}
+		if _, err := parseFingerprint(c.expectedSHA256); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *cliCommand) validateIssuance() error {

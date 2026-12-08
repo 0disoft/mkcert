@@ -18,6 +18,7 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Check the certificates running HTTPS services actually present | [`-verify-tls`](#verifying-a-running-https-service) and [`-verify-project`](#verifying-project-endpoints) |
 | Check project TLS in Docker, WSL, or CI using public certificates | [`-verify-project -ca-bundle -sha256`](#verifying-in-a-separate-environment) |
 | Replace certificates in running Docker Compose services and recover on failure | [`-deploy-project`](#replacing-certificates-in-docker-compose) |
+| Require host TLS and a running Node app's HTTPS trust checks in CI | [`-check-project-ready`](#checking-node-runtime-trust-in-ci) |
 | Check mTLS health and wait for services to reload certificates | [`-verify-project -mtls` and `-wait`](#checking-mtls-and-service-readiness) |
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
@@ -683,7 +684,10 @@ HTTP status. A redirect is a health check failure.
 
 `-wait` retries refused connections and a different server leaf when its
 hostname and chain already verify against the selected CA. All endpoints
-share one `-timeout` and a four-connection limit. The report includes the
+share one `-timeout` and a four-connection limit. First attempts take
+priority over retries. While other endpoints are queued, slow attempts
+receive a share of the remaining time and can retry within the overall
+deadline. The report includes the
 attempt count and final result for each endpoint that was attempted. Hostname,
 chain, configuration, and HTTP status failures are reported immediately.
 
@@ -804,6 +808,51 @@ kept under the base `CAROOT` while recovery is pending. Keep that directory
 private. Recovery checks the saved digests, preserves files changed outside
 the deployment, and only restarts the recorded Compose services. Successful
 deployment or recovery removes the journal and temporary copies.
+
+### Checking Node runtime trust in CI
+
+The [Compose example](examples/compose-node-readiness) uses
+[project schema v5](schema/mkcert-project-v5.schema.json). The Node app uses
+the same HTTPS request for its application route and its readiness route.
+The readiness route reports the SHA-256 fingerprint of the API certificate
+seen by the app. The CLI retrieves that report over loopback inside the
+running Compose container and compares it with the referenced project leaf.
+It also independently verifies the TLS endpoints declared in the project.
+
+Run these commands from the example directory with ports 8443 and 8080 free:
+
+```sh
+mkdir -p certs
+mkcert -config project.json
+cp "$(mkcert -CAROOT)/rootCA.pem" certs/rootCA.pem
+docker compose up -d --wait
+mkcert -check-project-ready -config project.json -timeout 10s -json
+```
+
+Copy only the public CA certificate into the example. Node reads
+`NODE_EXTRA_CA_CERTS` at process start. A restart of the Node app is needed
+after changing that file. On Windows PowerShell, use
+`Copy-Item (Join-Path (mkcert -CAROOT) rootCA.pem) certs/rootCA.pem` for the
+copy step.
+
+For an existing app, declare each probe's `id`, Compose `service`,
+loopback HTTP `port` and `path`, and the upstream certificate `entry`.
+The route must return HTTP 2xx and JSON with `status: "ready"` and
+`peer_leaf_sha256` from the app's authenticated upstream TLS connection.
+For failures, return a non-2xx response with `status: "failed"` and a
+`reason_code` such as `ca_untrusted` or `hostname_mismatch`.
+`-check-project-ready` exits nonzero if any required check fails.
+Its JSON distinguishes host TLS failures from Node runtime failures.
+Use `-ca-bundle FILE -sha256 FINGERPRINT` for host verification with an
+independently pinned public CA. The command leaves the Node app's trust
+configuration untouched. `-timeout` applies separately to the TLS checks
+and the Compose probe batch.
+
+For example, a CI step can capture the report and retain the exit status:
+
+```sh
+mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.json
+```
 
 ### Exporting public CA bundles
 

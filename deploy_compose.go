@@ -56,18 +56,27 @@ func (c projectCompose) command(ctx context.Context, args ...string) ([]byte, er
 	return c.run(ctx, dir, append(flags, args...)...)
 }
 
-func prepareProjectCompose(ctx context.Context, plan projectPlan, run composeCommand) (projectCompose, error) {
-	compose := projectCompose{file: plan.composeFile, run: run}
+func resolveProjectCompose(ctx context.Context, file string, run composeCommand) (projectCompose, composeConfiguration, error) {
+	compose := projectCompose{file: file, run: run}
+	var config composeConfiguration
 	data, err := compose.command(ctx, "config", "--format", "json")
 	if err != nil {
-		return compose, fmt.Errorf("read resolved Docker Compose configuration: %w", err)
+		return compose, config, fmt.Errorf("read resolved Docker Compose configuration: %w", err)
 	}
-	var config composeConfiguration
 	if err := json.Unmarshal(data, &config); err != nil {
-		return compose, fmt.Errorf("parse Docker Compose configuration: %w", err)
+		return compose, config, fmt.Errorf("parse Docker Compose configuration: %w", err)
 	}
 	if !composeServiceName.MatchString(config.Name) {
-		return compose, fmt.Errorf("Docker Compose did not report a valid project name")
+		return compose, config, fmt.Errorf("Docker Compose did not report a valid project name")
+	}
+	compose.name, compose.revision = config.Name, fingerprint(data)
+	return compose, config, nil
+}
+
+func prepareProjectCompose(ctx context.Context, plan projectPlan, run composeCommand) (projectCompose, error) {
+	compose, config, err := resolveProjectCompose(ctx, plan.composeFile, run)
+	if err != nil {
+		return compose, err
 	}
 	for _, pair := range plan.pairs {
 		service, exists := config.Services[pair.composeService]
@@ -78,7 +87,6 @@ func prepareProjectCompose(ctx context.Context, plan projectPlan, run composeCom
 			return compose, fmt.Errorf("Compose service %q must bind-mount a directory containing both PEM files for entry %q", pair.composeService, pair.id)
 		}
 	}
-	compose.name, compose.revision = config.Name, fingerprint(data)
 	return compose, nil
 }
 

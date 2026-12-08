@@ -246,17 +246,25 @@ func (m *mkcert) verifyProjectTLSPlanContext(ctx context.Context, plan projectPl
 func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending []pendingProjectTLSCheck, results []tlsVerificationResult, wait bool) {
 	const retryInterval = 100 * time.Millisecond
 	for len(pending) != 0 {
-		// Finish the round before retrying so a refused endpoint cannot keep
-		// another configured endpoint from getting its first attempt.
 		var retry []bool
 		if wait {
 			retry = make([]bool, len(pending))
 		}
 		count := min(projectTLSWorkers, len(pending))
+		var attemptLimit time.Duration
+		if deadline, ok := ctx.Deadline(); wait && ok && len(pending) > count {
+			// Reserve time for queued endpoints. Keep the share large
+			// enough for a healthy handshake on a busy machine when the
+			// overall deadline allows it.
+			waves := (len(pending)-1)/count + 1
+			remaining := time.Until(deadline)
+			attemptLimit = min(remaining/2, max(300*time.Millisecond, remaining/time.Duration(waves+1)))
+		}
+		jobs := make(chan int)
 		var workers sync.WaitGroup
-		for worker := range count {
+		for range count {
 			workers.Go(func() {
-				for i := worker; i < len(pending); i += count {
+				for i := range jobs {
 					check := pending[i]
 					result := &results[check.resultIndex]
 					if wait && ctx.Err() == nil {
@@ -267,16 +275,28 @@ func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending [
 					}
 					result.ReasonCode, result.Detail, result.ServerSHA256 = "", "", ""
 					result.NotBefore, result.NotAfter, result.HTTPStatus = nil, nil, 0
-					if err := verifyTLSEndpoint(ctx, check.endpoint, roots, check.client, result); err != nil {
+					attemptCtx, cancel := ctx, func() {}
+					// The last wave has no queued work to protect.
+					if attemptLimit > 0 && i+count < len(pending) {
+						attemptCtx, cancel = context.WithTimeout(ctx, attemptLimit)
+					}
+					err := verifyTLSEndpoint(attemptCtx, check.endpoint, roots, check.client, result)
+					attemptExpired := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+					cancel()
+					if err != nil {
 						result.Detail = err.Error()
 						if wait {
-							retry[i] = result.ReasonCode == "certificate_mismatch" ||
+							retry[i] = (attemptExpired && result.ReasonCode == "timeout") || result.ReasonCode == "certificate_mismatch" ||
 								(result.ReasonCode == "connection_failed" && errors.Is(err, connectionRefused))
 						}
 					}
 				}
 			})
 		}
+		for i := range pending {
+			jobs <- i
+		}
+		close(jobs)
 		workers.Wait()
 		if !wait || ctx.Err() != nil {
 			return

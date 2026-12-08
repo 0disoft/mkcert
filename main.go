@@ -103,9 +103,13 @@ const advancedUsage = `Advanced options:
 	    CA. Add -mtls to use configured client credentials and health paths.
 
 	-deploy-project plan|apply|recover -config FILE [-timeout DURATION] [-json]
-	    Preview, apply, or recover a version 4 Docker Compose certificate
+	    Preview, apply, or recover a version 4 or later Docker Compose certificate
 	    deployment. Restart changed services and verify the served leaf
 	    certificates. On failure, restore the prior PEM pairs and verify them.
+
+	-check-project-ready -config FILE [-timeout DURATION] [-json]
+	    Require project TLS and the Node runtime probes in a version 5
+	    Compose project to pass. Supports -mtls and -ca-bundle with -sha256.
 	    Add -wait to wait for refused connections or stale server certificates.
 	    The shared timeout is 5s by default.
 
@@ -187,6 +191,7 @@ type mkcert struct {
 	exportOverlap                                  bool
 	verifyTLSAddress                               string
 	verifyProject                                  bool
+	checkProjectReady                              bool
 	verifyMTLS, verifyWait                         bool
 	verifyCABundle                                 string
 	verifyTLSTimeout                               time.Duration
@@ -215,6 +220,8 @@ func (m *mkcert) execute(action commandAction, args []string, stdout io.Writer) 
 		return m.runRotation(action, stdout)
 	case commandVerifyProject:
 		return m.runProjectTLSVerification(stdout)
+	case commandCheckProjectReady:
+		return m.runProjectReadiness(stdout, runDockerCompose)
 	case commandVerifyTLS:
 		return m.runTLSVerification(stdout)
 	}

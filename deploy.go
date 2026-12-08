@@ -144,8 +144,8 @@ func (m *mkcert) deployProject(ctx context.Context, run composeCommand, report *
 }
 
 func composeDeploymentPlan(plan projectPlan) (projectPlan, error) {
-	if plan.version != 4 || plan.composeFile == "" {
-		return plan, fmt.Errorf("-deploy-project requires schema_version 4 and compose_file")
+	if plan.version < 4 || plan.composeFile == "" {
+		return plan, fmt.Errorf("-deploy-project requires schema_version 4 or later and compose_file")
 	}
 	info, err := inspectOutput(plan.composeFile)
 	if err != nil {

@@ -21,6 +21,7 @@ type projectConfig struct {
 	SchemaVersion int            `json:"schema_version"`
 	Entries       []projectEntry `json:"entries"`
 	ComposeFile   *string        `json:"compose_file,omitempty"`
+	NodeProbes    []nodeProbe    `json:"node_probes,omitempty"`
 }
 
 type projectEntry struct {
@@ -72,6 +73,7 @@ type projectPlan struct {
 	dir         string
 	clients     map[string]certificateOutput
 	composeFile string
+	nodeProbes  []nodeProbe
 }
 
 type projectPathPolicy struct {
@@ -105,8 +107,8 @@ func readProject(path string) (projectConfig, error) {
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
 		return config, fmt.Errorf("expected one JSON object")
 	}
-	if config.SchemaVersion < 1 || config.SchemaVersion > 4 {
-		return config, fmt.Errorf("unsupported schema_version %d, expected 1, 2, 3, or 4", config.SchemaVersion)
+	if config.SchemaVersion < 1 || config.SchemaVersion > 5 {
+		return config, fmt.Errorf("unsupported schema_version %d, expected 1 through 5", config.SchemaVersion)
 	}
 	if len(config.Entries) == 0 {
 		return config, fmt.Errorf("entries must include at least one certificate")
@@ -136,6 +138,9 @@ func readProject(path string) (projectConfig, error) {
 				return config, fmt.Errorf("entry %q: compose_service requires project schema_version 4", entry.ID)
 			}
 		}
+	}
+	if config.SchemaVersion < 5 && config.NodeProbes != nil {
+		return config, fmt.Errorf("node_probes requires project schema_version 5")
 	}
 	return config, nil
 }
@@ -323,7 +328,11 @@ func buildProjectPlan(config projectConfig, path string, info os.FileInfo, entri
 			}
 		}
 	}
-	return projectPlan{version: config.SchemaVersion, pairs: pairs, dir: dir, clients: clients, composeFile: composeFile}, nil
+	probes, err := prepareNodeProbes(config.NodeProbes, config.Entries, composeFile)
+	if err != nil {
+		return projectPlan{}, err
+	}
+	return projectPlan{version: config.SchemaVersion, pairs: pairs, dir: dir, clients: clients, composeFile: composeFile, nodeProbes: probes}, nil
 }
 
 func inspectProjectFile(validator *outputPathValidator, dir, path string) (string, os.FileInfo, error) {

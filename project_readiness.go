@@ -1,0 +1,282 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type nodeProbe struct {
+	ID      string `json:"id"`
+	Service string `json:"service"`
+	Port    int    `json:"port"`
+	Path    string `json:"path"`
+	Entry   string `json:"entry"`
+}
+
+func prepareNodeProbes(configured []nodeProbe, entries []projectEntry, composeFile string) ([]nodeProbe, error) {
+	if configured == nil {
+		return nil, nil
+	}
+	if len(configured) == 0 || composeFile == "" {
+		return nil, fmt.Errorf("node_probes requires compose_file and at least one probe")
+	}
+	endpoints := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		endpoints[entry.ID] = len(entry.Endpoints) != 0
+	}
+	ids := make(map[string]bool, len(configured))
+	probes := make([]nodeProbe, 0, len(configured))
+	for _, probe := range configured {
+		if probe.ID == "" || strings.TrimSpace(probe.ID) != probe.ID || ids[probe.ID] {
+			return nil, fmt.Errorf("node probe id %q must be nonempty and unique without surrounding whitespace", probe.ID)
+		}
+		ids[probe.ID] = true
+		if !composeServiceName.MatchString(probe.Service) || probe.Port < 1 || probe.Port > 65535 {
+			return nil, fmt.Errorf("node probe %q requires a valid Compose service and port", probe.ID)
+		}
+		path, err := projectHealthPath(probe.Path)
+		if err != nil {
+			return nil, fmt.Errorf("node probe %q: %w", probe.ID, err)
+		}
+		if !endpoints[probe.Entry] {
+			return nil, fmt.Errorf("node probe %q must reference an entry with TLS endpoints", probe.ID)
+		}
+		probe.Path = path
+		probes = append(probes, probe)
+	}
+	return probes, nil
+}
+
+type projectReadinessReport struct {
+	SchemaVersion int               `json:"schema_version"`
+	Status        string            `json:"status"`
+	TLS           *projectTLSReport `json:"tls,omitempty"`
+	Node          []nodeProbeResult `json:"node_probes"`
+	Error         string            `json:"error,omitempty"`
+}
+
+type nodeProbeResult struct {
+	nodeProbe
+	Status       string `json:"status"`
+	ReasonCode   string `json:"reason_code"`
+	HTTPStatus   int    `json:"http_status,omitempty"`
+	ExpectedLeaf string `json:"expected_leaf_sha256,omitempty"`
+	PeerLeaf     string `json:"peer_leaf_sha256,omitempty"`
+}
+
+func (m *mkcert) runProjectReadiness(stdout io.Writer, run composeCommand) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	report := projectReadinessReport{SchemaVersion: 1, Status: "failed", Node: []nodeProbeResult{}}
+	err := m.checkProjectReadiness(ctx, run, &report)
+	if err != nil {
+		report.Error = err.Error()
+	}
+	if m.jsonOutput {
+		return errors.Join(err, writeIssuanceJSON(stdout, report))
+	}
+	if _, writeErr := fmt.Fprintf(stdout, "Project readiness [%s]\n", report.Status); writeErr != nil {
+		return errors.Join(err, writeErr)
+	}
+	if report.TLS != nil {
+		if writeErr := writeProjectTLSReport(stdout, *report.TLS); writeErr != nil {
+			return errors.Join(err, writeErr)
+		}
+	}
+	for _, result := range report.Node {
+		if _, writeErr := fmt.Fprintf(stdout, "  Node probe %q (%s → %s): %s [%s]\n",
+			result.ID, result.Service, result.Entry, result.Status, result.ReasonCode); writeErr != nil {
+			return errors.Join(err, writeErr)
+		}
+	}
+	return err
+}
+
+func (m *mkcert) checkProjectReadiness(ctx context.Context, run composeCommand, report *projectReadinessReport) error {
+	roots, sha, err := m.projectTLSRoots()
+	if err != nil {
+		return fmt.Errorf("resolve project verification CA: %w", err)
+	}
+	plan, policy, err := m.prepareProjectTLSVerification(m.verifyCABundle != "")
+	if err != nil {
+		return err
+	}
+	if plan.version < 5 || len(plan.nodeProbes) == 0 {
+		return fmt.Errorf("-check-project-ready requires schema_version 5 and node_probes")
+	}
+	report.TLS = &projectTLSReport{SchemaVersion: 1, Status: "failed", ExpectedCA: sha, Results: []tlsVerificationResult{}}
+	verifier := *m
+	verifier.verifyWait = true
+	tlsErr := verifier.verifyProjectTLSPlanContext(ctx, plan, policy, roots, nil, report.TLS)
+	if tlsErr != nil {
+		report.TLS.Detail = tlsErr.Error()
+	}
+	pins := make(map[string]string, len(plan.pairs))
+	for _, result := range report.TLS.Results {
+		pins[result.ProjectID] = result.ProjectSHA256
+	}
+	runtimeCtx, cancel := context.WithTimeout(ctx, m.verifyTLSTimeout)
+	defer cancel()
+	nodeErr := checkNodeProbes(runtimeCtx, plan, pins, run, report)
+	if err := errors.Join(tlsErr, nodeErr); err != nil {
+		return err
+	}
+	report.Status = "ready"
+	return nil
+}
+
+func checkNodeProbes(ctx context.Context, plan projectPlan, pins map[string]string, run composeCommand, report *projectReadinessReport) error {
+	compose, config, composeErr := resolveProjectCompose(ctx, plan.composeFile, run)
+	for _, probe := range plan.nodeProbes {
+		report.Node = append(report.Node, nodeProbeResult{
+			nodeProbe: probe, Status: "failed", ExpectedLeaf: pins[probe.Entry],
+		})
+	}
+	if composeErr != nil {
+		for i := range report.Node {
+			report.Node[i].ReasonCode = "compose_unavailable"
+		}
+		return composeErr
+	}
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(4, len(report.Node)) {
+		workers.Go(func() {
+			for i := range jobs {
+				result := &report.Node[i]
+				switch {
+				case result.ExpectedLeaf == "":
+					result.ReasonCode = "upstream_certificate_unavailable"
+				case ctx.Err() != nil:
+					result.ReasonCode = "probe_timeout"
+				default:
+					if _, ok := config.Services[result.Service]; !ok {
+						result.ReasonCode = "unknown_compose_service"
+						continue
+					}
+					compose.checkNodeProbe(ctx, result)
+				}
+			}
+		})
+	}
+	for i := range report.Node {
+		jobs <- i
+	}
+	close(jobs)
+	workers.Wait()
+	failures := 0
+	for _, result := range report.Node {
+		if result.Status != "ready" {
+			failures++
+		}
+	}
+	if failures > 0 {
+		return fmt.Errorf("%d of %d Node runtime probes failed", failures, len(report.Node))
+	}
+	return nil
+}
+
+// This helper only retrieves the app's loopback readiness response. The
+// already-running app is responsible for its own outbound HTTPS request.
+const nodeReadinessRequest = `
+const http = require("node:http");
+const [port, path, milliseconds] = process.argv.slice(1);
+const signal = AbortSignal.timeout(Number(milliseconds));
+let reported = false;
+const print = result => {
+  if (reported) return;
+  reported = true;
+  process.stdout.write(JSON.stringify(result) + "\n");
+};
+const failed = () => print({error: signal.aborted ? "probe_timeout" : "probe_unreachable"});
+const req = http.get({hostname: "127.0.0.1", port, path, signal, headers: {accept: "application/json"}}, res => {
+  let size = 0;
+  const body = [];
+  res.on("data", chunk => {
+    size += chunk.length;
+    if (size > 4096) {
+      print({error: "probe_response_invalid"});
+      res.destroy();
+      return;
+    }
+    body.push(chunk);
+  });
+  res.on("error", failed);
+  res.on("end", () => print({http_status: res.statusCode, body: Buffer.concat(body).toString("utf8")}));
+});
+req.on("error", failed);
+`
+
+func (c projectCompose) checkNodeProbe(ctx context.Context, result *nodeProbeResult) {
+	deadline, _ := ctx.Deadline()
+	milliseconds := max(1, min(60000, time.Until(deadline).Milliseconds()))
+	output, err := c.command(ctx, "exec", "-T", "--interactive=false", "--env", "NODE_OPTIONS=",
+		result.Service, "node", "--eval", nodeReadinessRequest, "--",
+		strconv.Itoa(result.Port), result.Path, strconv.FormatInt(milliseconds, 10))
+	if err != nil {
+		result.ReasonCode = "compose_exec_failed"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			result.ReasonCode = "probe_timeout"
+		}
+		return
+	}
+	checkNodeProbeResponse(output, result)
+}
+
+func checkNodeProbeResponse(output []byte, result *nodeProbeResult) {
+	var response struct {
+		HTTPStatus int    `json:"http_status"`
+		Body       string `json:"body"`
+		Error      string `json:"error"`
+	}
+	if len(output) > 32<<10 || json.Unmarshal(output, &response) != nil {
+		result.ReasonCode = "probe_response_invalid"
+		return
+	}
+	switch response.Error {
+	case "probe_timeout", "probe_unreachable", "probe_response_invalid":
+		result.ReasonCode = response.Error
+		return
+	case "":
+	default:
+		result.ReasonCode = "probe_response_invalid"
+		return
+	}
+	result.HTTPStatus = response.HTTPStatus
+	var body struct {
+		Status     string `json:"status"`
+		ReasonCode string `json:"reason_code"`
+		PeerLeaf   string `json:"peer_leaf_sha256"`
+	}
+	validBody := len(response.Body) <= 4096 && json.Unmarshal([]byte(response.Body), &body) == nil
+	if response.HTTPStatus < 200 || response.HTTPStatus >= 300 {
+		result.ReasonCode = "probe_http_error"
+		if validBody && body.Status == "failed" {
+			switch body.ReasonCode {
+			case "ca_untrusted", "hostname_mismatch", "upstream_unreachable", "upstream_http_error", "upstream_tls_failed":
+				result.ReasonCode = body.ReasonCode
+			}
+		}
+		return
+	}
+	peer, err := parseFingerprint(body.PeerLeaf)
+	if !validBody || body.Status != "ready" || err != nil {
+		result.ReasonCode = "probe_response_invalid"
+		return
+	}
+	result.PeerLeaf = peer
+	if peer != result.ExpectedLeaf {
+		result.ReasonCode = "upstream_certificate_mismatch"
+		return
+	}
+	result.Status, result.ReasonCode = "ready", "trusted"
+}
