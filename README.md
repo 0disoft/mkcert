@@ -5,6 +5,19 @@ mkcert is a simple tool for making locally-trusted development certificates. It 
 This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 [FiloSottile/mkcert](https://github.com/FiloSottile/mkcert).
 
+## What this fork adds
+
+| Task | Fork commands |
+| --- | --- |
+| Inspect a local CA's registration and trust status | [`-status` and `-diagnose`](#diagnosing-trust), with JSON output for scripts |
+| Preview changes and reuse valid certificates | [`-plan`](#previewing-certificate-changes), [`-ensure` and `-days`](#short-lived-certificates-and-reuse) |
+| Share a certificate configuration across a project | [`-config`, `-check`, and `-entry`](#managing-a-projects-certificates) |
+| Trust a public CA on another machine and track its registration | [`-trust-ca` and `-untrust-ca`](#trusting-a-public-ca-on-another-computer) |
+| Replace a local CA with a period of overlapping trust | [`-rotate-ca`](#rotating-a-local-ca) and [`-export-ca -overlap`](#exporting-public-ca-bundles) |
+| Check the certificate a running HTTPS service actually presents | [`-verify-tls`](#verifying-a-running-https-service) |
+
+For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
+
 ```
 $ mkcert -install
 Created a new local CA 💥
@@ -34,97 +47,56 @@ mkcert automatically creates and installs a local CA in the system root store, a
 
 > **Warning**: the `rootCA-key.pem` file that mkcert automatically generates gives complete power to intercept secure requests from your machine. Do not share it.
 
-For builds from this fork, use its [GitHub releases](https://github.com/0disoft/mkcert/releases)
-and verify the downloaded binary against `SHA256SUMS`, or build from source
-with **Go 1.26.0 or newer**:
+### Download the 0disoft fork
+
+Download your binary and `SHA256SUMS` from the [latest 0disoft release](https://github.com/0disoft/mkcert/releases/latest).
+
+| System | Release asset suffix |
+| --- | --- |
+| macOS | `darwin-arm64` (Apple Silicon), `darwin-amd64` (Intel) |
+| Linux | `linux-amd64` (x86-64), `linux-arm64` (64-bit ARM), `linux-arm` (32-bit ARM) |
+| Windows | `windows-amd64.exe` (x64), `windows-arm64.exe` (ARM64) |
+
+On Linux or macOS, use `sha256sum` or `shasum -a 256` on the downloaded
+file. On Windows, use PowerShell's `Get-FileHash -Algorithm SHA256`.
+Compare the result with the matching filename in `SHA256SUMS`. On Linux
+and macOS, add execute permission with `chmod +x` after verifying the file.
+Run the binary by its explicit path with `-version` before placing it on
+your `PATH`. For example, `./mkcert-v0.14.0-linux-amd64 -version` reports
+`v0.14.0`.
+
+### Build a tagged release from source
+
+Source builds require **Go 1.26.0 or newer** as specified in [go.mod](go.mod).
+Use the same fork tag for the checkout and the binary version.
 
 ```sh
-git clone https://github.com/0disoft/mkcert
+git clone --branch v0.14.0 --single-branch https://github.com/0disoft/mkcert
 cd mkcert
-go build .
+go build -mod=readonly -ldflags "-X main.Version=v0.14.0" .
 ```
 
-The package-manager commands and `dl.filippo.io` downloads below install
-upstream mkcert.
+### Install optional browser trust tools
 
-For a fork release, select the asset matching your operating system and
-architecture. On Linux or macOS, use `sha256sum` or `shasum -a 256`;
-on Windows use PowerShell's `Get-FileHash -Algorithm SHA256`. Compare the
-result with the asset's entry in `SHA256SUMS`, then run the downloaded
-binary by its explicit path with `-version`. It should report the release
-tag, for example `v1.11.0`. On Linux and macOS, make it executable with
-`chmod +x` if needed.
+For NSS browser trust stores, install `nss` on macOS with `brew install nss`
+or `sudo port install nss`. On Linux, the package providing `certutil` is
+`libnss3-tools` on Debian and Ubuntu, `nss-tools` on Fedora and RHEL,
+`nss` on Arch, or `mozilla-nss-tools` on openSUSE.
 
-### macOS
+### Upstream packages
 
-On macOS, use [Homebrew](https://brew.sh/)
+Homebrew, MacPorts, Arch, Chocolatey, Scoop, and `dl.filippo.io` distribute
+FiloSottile's upstream mkcert.
+For those channels, see the [upstream installation guide](https://github.com/FiloSottile/mkcert#installation).
 
-```
-brew install mkcert
-brew install nss # if you use Firefox
-```
+## Fork release history
 
-or [MacPorts](https://www.macports.org/).
-
-```
-sudo port selfupdate
-sudo port install mkcert
-sudo port install nss # if you use Firefox
-```
-
-### Linux
-
-On Linux, first install `certutil`.
-
-```
-sudo apt install libnss3-tools
-    -or-
-sudo yum install nss-tools
-    -or-
-sudo pacman -S nss
-    -or-
-sudo zypper install mozilla-nss-tools
-```
-
-Then you can install using [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux)
-
-```
-brew install mkcert
-```
-
-or use [the pre-built binaries](https://github.com/FiloSottile/mkcert/releases).
-
-```
-curl -JLO "https://dl.filippo.io/mkcert/latest?for=linux/amd64"
-chmod +x mkcert-v*-linux-amd64
-sudo cp mkcert-v*-linux-amd64 /usr/local/bin/mkcert
-```
-
-For Arch Linux users, [`mkcert`](https://archlinux.org/packages/extra/x86_64/mkcert/) is available on the official Arch Linux repository.
-
-```
-sudo pacman -Syu mkcert
-```
-
-### Windows
-
-On Windows, use [Chocolatey](https://chocolatey.org)
-
-```
-choco install mkcert
-```
-
-or use Scoop
-
-```
-scoop bucket add extras
-scoop install mkcert
-```
-
-Upstream [pre-built binaries](https://github.com/FiloSottile/mkcert/releases)
-are also available.
-
-If you're running into permission problems try running `mkcert` as an Administrator.
+[v0.14.0](https://github.com/0disoft/mkcert/releases/tag/v0.14.0) is the first
+packaged release of this fork. Its binaries include the work recorded under
+the earlier development milestones `v1.9.0`–`v1.11.0` and `v0.12.0`–`v0.13.0`.
+Use the [fork's GitHub Releases](https://github.com/0disoft/mkcert/releases)
+to identify published fork versions. The repository also inherits upstream
+tags, including upstream's `v1.4.4`.
 
 ## Supported root stores
 
@@ -573,10 +545,13 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
-To verify the release build locally, run
-`bash scripts/build-release.sh v0.14.0 /tmp/mkcert-release` on Linux using
-Go 1.27.4 and a fresh output directory. The script checks the build host's
-binary version and the SHA-256 manifest for all seven binaries.
+To reproduce the release build locally, run
+`bash scripts/build-release.sh v0.14.0 /tmp/mkcert-release` on Linux using a
+fresh output directory and the Go version pinned in the [release workflow](.github/workflows/release.yml)
+(currently Go 1.27.4). The minimum for a source build is Go 1.26.0, and the
+[test workflow](.github/workflows/test.yml) tests both versions. The script
+checks the build host's binary version and the SHA-256 manifest for all
+seven binaries.
 
 The **Prepare release** workflow can be run manually to build the assets
 and validate the same binaries on hosted Linux, macOS, and Windows runners.
