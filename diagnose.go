@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,7 +52,7 @@ type diagnosisReport struct {
 
 func inspectionFailure(err error) diagnosisCode {
 	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, exec.ErrWaitDelay):
+	case trustCommandTimedOut(err):
 		return diagnosisTimeout
 	case errors.Is(err, fs.ErrPermission):
 		return diagnosisPermission

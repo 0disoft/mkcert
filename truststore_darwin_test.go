@@ -1,10 +1,55 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"howett.net/plist"
 )
+
+func TestReadAdminTrustSettings(t *testing.T) {
+	const export = `cat > "$4" <<'PLIST'
+<plist version="1.0"><dict>
+<key>trustVersion</key><integer>1</integer>
+<key>trustList</key><dict><key>hash</key><dict/></dict>
+</dict></plist>
+PLIST
+`
+	for _, tc := range []struct {
+		name, script string
+		timeout      time.Duration
+		policy       macPolicy
+		reason       diagnosisCode
+	}{
+		{"export", export, 5 * time.Second, macPolicyDefault, ""},
+		{"no settings", "echo 'No Trust Settings were found' >&2; exit 1", 5 * time.Second, macPolicyAbsent, ""},
+		{"permission denied", "echo 'Permission denied' >&2; exit 1", 5 * time.Second, macPolicyAbsent, diagnosisPermission},
+		{"timeout", "echo 'No Trust Settings were found' >&2; exec sleep 60", 250 * time.Millisecond, macPolicyAbsent, diagnosisTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := filepath.Join(t.TempDir(), "security")
+			if err := os.WriteFile(tool, []byte("#!/bin/sh\nset -eu\n"+tc.script+"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			exports := t.TempDir()
+			t.Setenv("TMPDIR", exports)
+			settings, err := readAdminTrustSettings(tool, tc.timeout)
+			if tc.reason == "" {
+				if err != nil || settings.policy("hash") != tc.policy {
+					t.Fatalf("policy = %v, error = %v, want policy %v", settings.policy("hash"), err, tc.policy)
+				}
+			} else if err == nil || inspectionFailure(err) != tc.reason {
+				t.Fatalf("error = %v, want reason %s", err, tc.reason)
+			}
+			entries, err := os.ReadDir(exports)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("temporary exports were not cleaned up: %v, %v", entries, err)
+			}
+		})
+	}
+}
 
 func TestMacTrustPolicyClassification(t *testing.T) {
 	for _, tc := range []struct {

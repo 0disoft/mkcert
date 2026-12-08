@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"howett.net/plist"
 )
@@ -96,7 +97,7 @@ func (m *mkcert) platformTarget() trustTarget {
 	// macOS indexes admin trust records by the certificate's SHA-1 digest.
 	hash := fmt.Sprintf("%X", sha1.Sum(m.caCert.Raw))
 	policy := func() (macPolicy, error) {
-		settings, err := readAdminTrustSettings()
+		settings, err := readAdminTrustSettings("/usr/bin/security", trustInspectTimeout)
 		return settings.policy(hash), err
 	}
 	target.inspect = func() (trustState, error) {
@@ -179,7 +180,7 @@ func macCATrust(der []byte, registered bool) (trustState, error) {
 		}
 		detail := strings.TrimSpace(string(out))
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 &&
+		if !trustCommandTimedOut(err) && errors.As(err, &exit) && exit.ExitCode() == 1 &&
 			(strings.Contains(detail, "Cert Verify Result:") || strings.Contains(detail, "kSecTrustResultDeny")) {
 			state.detail = detail
 			return nil
@@ -193,7 +194,7 @@ type adminTrustSettings struct {
 	entries map[string]interface{}
 }
 
-func readAdminTrustSettings() (adminTrustSettings, error) {
+func readAdminTrustSettings(security string, timeout time.Duration) (adminTrustSettings, error) {
 	var settings adminTrustSettings
 	// security writes trust exports to a filesystem path. A private directory
 	// also works when the caller's stdout is a noninteractive runner pipe.
@@ -203,18 +204,16 @@ func readAdminTrustSettings() (adminTrustSettings, error) {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "trust.plist")
-	_, err = exec.Command("/usr/bin/security", "-q", "trust-settings-export", "-d", path).Output()
+	out, err := runTrustCommand(timeout, nil, security, "-q", "trust-settings-export", "-d", path)
 	if err != nil {
 		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			if strings.Contains(string(exit.Stderr), "No Trust Settings were found") {
-				return settings, nil
-			}
-			return settings, commandError("security trust-settings-export", exit.Stderr, err)
+		if !trustCommandTimedOut(err) && errors.As(err, &exit) && exit.ExitCode() >= 0 &&
+			strings.Contains(string(out), "No Trust Settings were found") {
+			return settings, nil
 		}
-		return settings, err
+		return settings, commandError("security trust-settings-export", out, err)
 	}
-	out, err := os.ReadFile(path)
+	out, err = os.ReadFile(path)
 	if err != nil {
 		return settings, fmt.Errorf("read exported macOS trust settings: %w", err)
 	}

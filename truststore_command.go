@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os/exec"
@@ -48,6 +49,10 @@ func runTrustCommand(timeout time.Duration, input []byte, path string, args ...s
 		err = fmt.Errorf("%w: %w", ctx.Err(), err)
 	}
 	return out, err
+}
+
+func trustCommandTimedOut(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrWaitDelay)
 }
 
 func binaryExists(name string) bool {
