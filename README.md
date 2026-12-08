@@ -21,7 +21,7 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Require host TLS and a running Node app's HTTPS trust checks in CI | [`-check-project-ready`](#checking-node-runtime-trust-in-ci) |
 | Check mTLS readiness and confirm clients without a certificate are rejected | [`-mtls -require-client-cert`](#checking-mtls-and-service-readiness) |
 | Check Compose rollout and app trust before removing the previous CA | [`-rotate-ca retire -require-project-ready`](#guarding-compose-ca-retirement) |
-| Manage a project with versioned PEM deployments and resumable CA retirement | [`mkcert managed`](#managed-projects-v2) |
+| Manage projects with versioned PEM deployments and resumable CA retirement | [`mkcert managed`](#managed-projects-v2) |
 
 ## Managed projects (v2)
 
@@ -34,43 +34,57 @@ and keep the host state directory private.
 
 Use the [version 6 schema](schema/mkcert-project-v6.schema.json) for managed
 projects. `certificates` contains issuance settings, `targets` maps existing
-Compose services to certificates, and `checks` lists required TLS and Node
-readiness checks. Each Compose target needs a TLS check with its `target`
-ID. A Compose TLS check uses a loopback host address and can
-specify a separate server name. A project without Compose targets can also
-use a generation managed by mkcert. Get its artifact ID from
-`authority.deployment.artifact` in the JSON report and find its PEM pairs in
-`STATE/authorities/CA/deployments/ARTIFACT/certificates/ID/`.
+Compose services to certificates, and `checks` declares TLS, Node readiness and
+external TLS checks. A Compose target needs a TLS check that names it as
+`target`, or a client probe that names it as `client_target` in an mTLS check.
+A Compose TLS check uses a loopback host address and accepts a separate
+server name.
 
-For the Compose and Node demo, copy the [example directory](examples/compose-node-readiness)
-and use `project-v6.json`. In that copy, point the Nginx certificate and key
-settings at the managed mount. Export the current public CA to
-`certs/rootCA.pem` and start the frontend with
-`docker compose up -d --no-deps frontend` before the first managed apply.
+### Try the managed Compose demo
 
-The following Bash examples use an explicit state location. Choose a private
-directory and use the same location in each call.
+Copy the [example directory](examples/compose-node-readiness) and open the
+copy in Bash with ports 8443 and 8080 free. In its `nginx.conf`, set
+`ssl_certificate` to `/run/mkcert/tls.crt` and `ssl_certificate_key` to
+`/run/mkcert/tls.key`. Choose a fresh, private state directory for the demo.
+If you installed the Homebrew or Scoop package, use `mkcert-0disoft` in the
+`mk()` function below.
 
 ```bash
-state="$HOME/.local/share/mkcert-managed"
+state="$HOME/.local/share/mkcert-managed-demo"
 mk() { mkcert managed "$1" --state "$state" --ca dev "${@:2}"; }
 mk init
-mk trust --stores system
-mk register --config project.json
+mkdir -p certs
+mk export-ca --out certs/rootCA.pem
+docker compose up -d --no-deps frontend
+mk register --config project-v6.json
 mk plan
-mk apply --plan PLAN_ID
 ```
 
-Use the emitted `plan_id` in subsequent commands. After a failed application,
-use `mk resume --plan PLAN_ID` to resume the saved operation or
-`mk rollback --plan PLAN_ID` to restore the preceding deployment. A plan
-records the CA revision, manifest digest and Compose configuration. If any
-of these change before applying the plan, inspect the change and plan again.
+Copy the emitted `plan_id` and use it in place of `PLAN_ID` below. Apply starts
+the API with its managed certificate. The frontend readiness check then
+uses the public CA exported above. To install the CA in the host system
+store for browser access, run `mk trust --stores system`.
+
+```bash
+mk apply --plan PLAN_ID
+curl --cacert certs/rootCA.pem https://localhost:8443/
+curl --fail http://127.0.0.1:8080/certificates/ready
+```
+
+After a failed application, use `mk resume --plan PLAN_ID` to continue the
+saved operation or `mk rollback --plan PLAN_ID` to restore the preceding
+deployment. A plan records the CA revision, manifest digest and Compose
+configuration. If any of these change before applying the plan, inspect the
+change and plan again.
 Use `mk status --plan PLAN_ID` for the last persisted phase and verification.
 The managed CLI returns a JSON envelope with `schema_version: 2`.
-If a non-Compose consumer has live checks, the first apply stages the bundle
-and reports the artifact even if the consumer still serves its previous
-certificate. Point the consumer at the staged PEM pair and resume that plan.
+For a project without Compose targets, the active artifact ID is in
+`authority.deployment.artifact` for one project or
+`authority.projects[PROJECT_ID].deployment.artifact` for a shared CA.
+Its PEM pairs are under `STATE/authorities/CA/deployments/ARTIFACT/certificates/ID/`.
+When a live check blocks the first apply because the consumer still serves
+the previous leaf, use `plan.staged_deployment.artifact` to locate the new
+pair. Point the consumer at that pair and resume the plan.
 
 ### Deploying changed Compose services
 
@@ -127,21 +141,33 @@ rollback for live state. An old backup predates any later trust changes.
 mk prepare-ca
 mk trust --generation next --stores system
 mk export-ca --overlap --out dev-roots.pem
+```
+
+Register the next CA in the same stores used for the current CA. Reload the
+public overlap bundle in consumers before deploying certificates from the
+next CA. In the Compose demo, copy `dev-roots.pem` to a temporary file in
+`certs/`, rename it to `rootCA.pem`, and run
+`docker compose up -d --no-deps --force-recreate frontend`.
+
+```bash
 mk activate-ca
 mk plan
 mk apply --plan DEPLOY_PLAN_ID
 mk plan --operation retire
+```
+
+Retirement checks the currently deployed leaf fingerprints and every
+declared runtime check. For projects with external checks, submit the
+[signed evidence](#requiring-tls-evidence-from-another-environment) before applying
+the retirement plan. The registered configuration cannot change during the
+rotation. Removal covers registrations whose ownership has been recorded.
+
+```bash
 mk apply --plan RETIRE_PLAN_ID
 ```
 
-Distribute and reload the public overlap bundle in declared consumers before
-deploying certificates from the next CA. For the Node example, update the
-bundle referenced by `NODE_EXTRA_CA_CERTS` and recreate the frontend so it
-loads the updated roots at startup. Retirement checks the currently deployed
-leaf fingerprints and every declared runtime check. The registered
-configuration cannot change during the rotation. Removal covers only
-registrations whose ownership has been recorded. Use the saved retirement
-plan to resume a partial removal or compensate for recorded changes.
+Use the saved retirement plan to resume a partial removal or restore recorded
+trust changes.
 
 ### Requiring TLS evidence from another environment
 
@@ -165,14 +191,24 @@ mkcert managed verifier-keygen --out verifier.key
 ```
 
 After applying the deployment from the new CA and planning retirement, issue
-a challenge in the managed environment. Deliver it through a trusted channel
-to the verifier. The verifier connects from its own network and verifies the
-server's name, CA chain and exact deployed leaf before signing. The verifier
-uses the public root in the challenge and its own private signing key.
+a challenge in the managed environment. Use the registered `project_id` for
+`--project`. Transfer `challenge.json` to the verifier through a trusted
+channel.
 
 ```bash
-mk challenge --plan RETIRE_PLAN_ID --project web --check ci-tls --out challenge.json
+mk challenge --plan RETIRE_PLAN_ID --project PROJECT_ID --check ci-tls --out challenge.json
+```
+
+On the verifier, run the live TLS check. It verifies the server name, CA
+chain and exact deployed leaf before signing with its own verifier key.
+
+```bash
 mkcert managed attest --challenge challenge.json --key verifier.key --out proof.json
+```
+
+Return `proof.json` to the managed environment, submit it and apply the plan.
+
+```bash
 mk submit --plan RETIRE_PLAN_ID --proof proof.json
 mk apply --plan RETIRE_PLAN_ID
 ```
@@ -196,8 +232,8 @@ During a CA rotation, deploy each project with the next CA before planning
 retirement. The saved retirement plan covers every registered project.
 Adding a registration before applying the plan requires planning again.
 A failed project check keeps retirement pending and reports the affected
-project. You can roll back an individual project's latest unchanged
-deployment without undoing another project's deployment. After retirement,
+project. You can roll back an individual project's latest deployment while
+it is still active and the CA generation is unchanged. After retirement,
 the saved retirement plan covers compensation for the CA trust changes.
 
 ### Rolling out mTLS with Compose
@@ -271,7 +307,9 @@ The certificate is at "./example.com+5.pem" and the key at "./example.com+5-key.
 
 Using certificates from real certificate authorities (CAs) for development can be dangerous or impossible (for hosts like `example.test`, `localhost` or `127.0.0.1`), but self-signed certificates cause trust errors. Managing your own CA is the best solution, but usually involves arcane commands, specialized knowledge and manual steps.
 
-mkcert automatically creates and installs a local CA in the system root store, and generates locally-trusted certificates. mkcert does not automatically configure servers to use the certificates, though, that's up to you.
+`mkcert -install` creates a local CA if needed and registers it with the
+selected trust stores. `mkcert NAME...` issues a certificate for the named
+hosts. Configure your server to use the generated certificate and key.
 
 ## Installation
 
@@ -327,8 +365,8 @@ file. On Windows, use PowerShell's `Get-FileHash -Algorithm SHA256`.
 Compare the result with the matching filename in `SHA256SUMS`. On Linux
 and macOS, add execute permission with `chmod +x` after verifying the file.
 Run the binary by its explicit path with `-version` before placing it on
-your `PATH`. For example, `./mkcert-v0.14.0-linux-amd64 -version` reports
-`v0.14.0`.
+your `PATH`. For example, `./mkcert-v2.2.1-linux-amd64 -version` reports
+`v2.2.1`.
 
 ### Build a tagged release from source
 
@@ -336,9 +374,10 @@ Source builds require **Go 1.26.0 or newer** as specified in [go.mod](go.mod).
 Use the same fork tag for the checkout and the binary version.
 
 ```sh
-git clone --branch v0.14.0 --single-branch https://github.com/0disoft/mkcert
+tag=v2.2.1
+git clone --branch "$tag" --single-branch https://github.com/0disoft/mkcert
 cd mkcert
-go build -mod=readonly -ldflags "-X main.Version=v0.14.0" .
+go build -mod=readonly -ldflags "-X main.Version=$tag" .
 ```
 
 ### Install optional browser trust tools
@@ -359,6 +398,7 @@ For those channels, see the [upstream installation guide](https://github.com/Fil
 [v0.14.0](https://github.com/0disoft/mkcert/releases/tag/v0.14.0) is the first
 packaged release of this fork. Its binaries include the work recorded under
 the earlier development milestones `v1.9.0`–`v1.11.0` and `v0.12.0`–`v0.13.0`.
+`mkcert managed` first shipped in [v2.2.1](https://github.com/0disoft/mkcert/releases/tag/v2.2.1).
 Use the [fork's GitHub Releases](https://github.com/0disoft/mkcert/releases)
 to identify published fork versions. The repository also inherits upstream
 tags, including upstream's `v1.4.4`.
@@ -469,7 +509,7 @@ reports whether each certificate pair can be reused or needs issuance.
 Repeat `-entry` to select specific entries. Diagnosis is read-only and
 leaves the CA signing key unused.
 
-Add `-live` to check the TLS endpoints declared by a schema version 2 or 3
+Add `-live` to check the TLS endpoints declared by a schema version 2–5
 project. Use `-verify-project -mtls` for endpoints that request configured
 client credentials. The selection must include at least one endpoint. Entries without
 endpoints still get a PEM check. Live checks share a network deadline of
@@ -499,8 +539,8 @@ when a script needs to reject pending issuance or a TLS failure.
 	    Generate a certificate with an ECDSA key.
 
 	-pkcs12
-	    Generate a ".p12" PKCS #12 file, also know as a ".pfx" file,
-	    containing certificate and key for legacy applications.
+	    Generate a ".p12" PKCS #12 file, also known as a ".pfx" file,
+	    containing the certificate and key with the legacy password "changeit".
 
 	-csr CSR
 	    Generate a certificate based on the supplied CSR. Conflicts with
@@ -523,7 +563,7 @@ when a script needs to reject pending issuance or a TLS failure.
 	    Inspect local trust and report reasons and suggested next steps.
 	-diagnose -config FILE [-entry ID]... [-live [-timeout DURATION]] [-json]
 	    Inspect trust and project PEM files together. Add -live to check the
-	    running TLS endpoints declared by a version 2 or 3 project.
+	    running TLS endpoints declared by a version 2–5 project.
 
 	-export-ca [-overlap] [-cert-file FILE] [-json]
 	    Export the active public CA and optionally the other root during overlap.
@@ -534,7 +574,7 @@ when a script needs to reject pending issuance or a TLS failure.
 	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
 	                [-ca-bundle FILE -sha256 FINGERPRINT] [-mtls] [-wait]
 	    Verify project TLS endpoints against the active CA or a pinned public CA.
-	    Add -mtls for version 3 client credentials and health paths.
+	    Add -mtls for endpoints with client credentials and health paths.
 	    Add -wait to wait for refused connections or stale server certificates.
 ```
 
@@ -550,7 +590,7 @@ to 1 MiB before PEM decoding.
 #### Example
 
 ```
-mkcert -key-file key.pem -cert-file cert.pem example.com *.example.com
+mkcert -key-file key.pem -cert-file cert.pem example.com '*.example.com'
 ```
 
 ### Short-lived certificates and reuse
@@ -695,9 +735,15 @@ mkcert filippo@example.com
 To trust the certificates on a mobile test device, export the public CA with
 `mkcert -export-ca -cert-file rootCA.pem` and transfer that file to the device.
 
-On iOS, you can either use AirDrop, email the CA to yourself, or serve it from an HTTP server. After opening it, you need to [install the profile in Settings > Profile Downloaded](https://github.com/FiloSottile/mkcert/issues/233#issuecomment-690110809) and then [enable full trust in it](https://support.apple.com/en-nz/HT204477).
+On iOS and iPadOS, install the certificate profile from Settings, then enable
+full trust for that root in Certificate Trust Settings.
+[Install a profile](https://support.apple.com/en-us/102400) ·
+[Enable certificate trust](https://support.apple.com/en-ca/102390)
 
-For Android, you will have to install the CA and then enable user roots in the development build of your app. See [this StackOverflow answer](https://stackoverflow.com/a/22040887/749014).
+On Android, use a debug-only trust anchor in your app's Network Security
+Configuration. The app can trust the exported public CA as a bundled
+resource or use a CA that you installed in the device's user store.
+[Android Network Security Configuration](https://developer.android.com/privacy-and-security/security-config#TrustingDebugCa)
 
 ### Trusting a public CA on another computer
 
@@ -898,8 +944,11 @@ slot. The default is `5s`. Repeat `-entry` to restrict the check to specific
 IDs. Entries without endpoints are skipped unless explicitly selected, in
 which case mkcert reports an error. The selection must include at least one
 endpoint.
-The command reads public certificates without accessing the signing key or
-writing certificates, installing trust, or sending HTTP requests.
+Verification uses the public CA without its signing key or changes to trust
+stores. By default, mkcert also checks that each local leaf matches its PEM
+private key. Use a pinned public CA bundle to verify with public leaf files
+alone. With `-mtls`, verification uses the configured client key and sends
+an HTTPS health request.
 
 `-json` returns a report with `schema_version` 1 and a `results` array in
 entry order, then in endpoint order within each entry. Each result identifies
@@ -1093,8 +1142,8 @@ mkcert -check-project-ready -config project.json -timeout 10s -json
 ```
 
 Copy only the public CA certificate into the example. Node reads
-`NODE_EXTRA_CA_CERTS` at process start. A restart of the Node app is needed
-after changing that file. On Windows PowerShell, use
+`NODE_EXTRA_CA_CERTS` at process start. Recreate the frontend container after
+replacing the bind-mounted CA file. On Windows PowerShell, use
 `Copy-Item (Join-Path (mkcert -CAROOT) rootCA.pem) certs/rootCA.pem` for the
 copy step.
 
@@ -1188,16 +1237,17 @@ Remember that mkcert is meant for development purposes, not production, so it sh
 
 Run `go vet -mod=readonly ./...` and `go test -mod=readonly ./...`.
 Use `go test -race -mod=readonly ./...` on Linux and macOS.
-To reproduce the release build locally, run
-`bash scripts/build-release.sh v0.14.0 /tmp/mkcert-release` on Linux using a
-fresh output directory and the Go version pinned in the [release workflow](.github/workflows/release.yml)
+To reproduce the release build locally, check out the release tag and run
+`bash scripts/build-release.sh v2.2.1 /tmp/mkcert-release` on Linux. Use the
+same tag as the script's version argument, a fresh output directory, and
+the Go version pinned in the [release workflow](.github/workflows/release.yml)
 (currently Go 1.27.4). The minimum for a source build is Go 1.26.0, and the
 [test workflow](.github/workflows/test.yml) tests both versions. The script
 checks the build host's binary version and the SHA-256 manifest for all
 seven binaries.
 
-The **Prepare release** workflow can be run manually to build the assets
-and validate the same binaries on hosted Linux, macOS, and Windows runners.
+Run **Prepare release** manually to build and validate the selected ref on
+hosted Linux, macOS and Windows runners. A manual run uploads CI artifacts.
 It checks the artifact hash, diagnostic schema, issuance plans, project
 certificate reuse, public CA previews, bundle metadata and live TLS
 verification.
@@ -1212,9 +1262,9 @@ exercise Windows system-store writes, run the smoke test
 on an interactive disposable Windows machine with
 `MKCERT_TEST_DISPOSABLE_TRUST=1` and review the Windows approval dialog.
 
-Pushing a version tag runs the same verification and prepares a GitHub
-**draft** release after the checks succeed. Review the draft and its assets
-before publishing it.
+Pushing a version tag runs the same verification and creates or refreshes
+a GitHub **draft** release after the checks succeed. Review the draft and
+its assets, then publish it from GitHub Releases.
 
 For stable versions, **Prepare release** checks both a fresh Homebrew
 installation and an upgrade from the published formula on Intel and
