@@ -131,16 +131,18 @@ func (c projectCompose) restart(ctx context.Context, services []string) error {
 	return nil
 }
 
-func (c projectCompose) requireRunning(ctx context.Context, services []string) error {
+type composeContainerStatus struct {
+	Service string
+	State   string
+	Health  string
+}
+
+func (c projectCompose) containerStatuses(ctx context.Context, services []string) ([]composeContainerStatus, error) {
 	data, err := c.command(ctx, append([]string{"ps", "--all", "--format", "json"}, services...)...)
 	if err != nil {
-		return fmt.Errorf("read running Compose services: %w", err)
+		return nil, fmt.Errorf("read running Compose services: %w", err)
 	}
-	type container struct {
-		Service string
-		State   string
-	}
-	running := make(map[string]bool, len(services))
+	var statuses []composeContainerStatus
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	for {
 		var row json.RawMessage
@@ -148,24 +150,34 @@ func (c projectCompose) requireRunning(ctx context.Context, services []string) e
 			if err == io.EOF {
 				break
 			}
-			return fmt.Errorf("parse Compose service state: %w", err)
+			return nil, fmt.Errorf("parse Compose service state: %w", err)
 		}
-		var containers []container
+		var containers []composeContainerStatus
 		if row[0] == '[' {
 			err = json.Unmarshal(row, &containers)
 		} else {
-			containers = make([]container, 1)
+			containers = make([]composeContainerStatus, 1)
 			err = json.Unmarshal(row, &containers[0])
 		}
 		if err != nil {
-			return fmt.Errorf("parse Compose service state: %w", err)
+			return nil, fmt.Errorf("parse Compose service state: %w", err)
 		}
-		for _, container := range containers {
-			if container.State != "running" {
-				return fmt.Errorf("Compose service %q has a container that is %s; start it before deployment", container.Service, container.State)
-			}
-			running[container.Service] = true
+		statuses = append(statuses, containers...)
+	}
+	return statuses, nil
+}
+
+func (c projectCompose) requireRunning(ctx context.Context, services []string) error {
+	containers, err := c.containerStatuses(ctx, services)
+	if err != nil {
+		return err
+	}
+	running := make(map[string]bool, len(services))
+	for _, container := range containers {
+		if container.State != "running" {
+			return fmt.Errorf("Compose service %q has a container that is %s; start it before deployment", container.Service, container.State)
 		}
+		running[container.Service] = true
 	}
 	for _, service := range services {
 		if !running[service] {

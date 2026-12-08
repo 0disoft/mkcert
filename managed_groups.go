@@ -178,7 +178,7 @@ func (s managedStore) deploymentManifest(d managedDeployment) (managedProject, e
 	return project, nil
 }
 
-func (s managedStore) planComposeGroups(p *managedPlan, project managedProject, cfg composeConfiguration) error {
+func (s managedStore) planComposeGroups(ctx context.Context, compose projectCompose, p *managedPlan, project managedProject, cfg composeConfiguration) error {
 	d, previous := p.Deployment, p.rollbackDeployment()
 	if p.Parallel == 0 || previous == nil || (!previous.Converged && !p.OverlapReady) || previous.ComposeFile != d.ComposeFile ||
 		previous.ComposeName != d.ComposeName || previous.ComposeDigest != d.ComposeDigest {
@@ -197,23 +197,51 @@ func (s managedStore) planComposeGroups(p *managedPlan, project managedProject, 
 	if !ok {
 		return nil
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, p.Timeout)
+	defer cancel()
+	containers, err := compose.containerStatuses(probeCtx, d.Services)
+	if err != nil {
+		return err
+	}
+	ready := make(map[string]bool, len(d.Services))
+	for _, container := range containers {
+		wasReady, seen := ready[container.Service]
+		ready[container.Service] = (!seen || wasReady) && container.State == "running" &&
+			(container.Health == "" || container.Health == "healthy")
+	}
+	updated := !p.Grouped
+	groups := make(map[string]int, len(p.Groups))
+	for i, group := range p.Groups {
+		groups[group.Services[0]] = i
+	}
 	for _, services := range components {
+		needsRecovery := slices.ContainsFunc(services, func(service string) bool { return !ready[service] })
+		if i, exists := groups[services[0]]; exists {
+			group := &p.Groups[i]
+			if needsRecovery && group.Phase == "verified" {
+				group.Phase = "pending"
+				updated = true
+			}
+			continue
+		}
 		targets := project.forDeploymentGroup(services).Targets
-		if slices.ContainsFunc(targets, func(t managedTarget) bool {
+		if needsRecovery || slices.ContainsFunc(targets, func(t managedTarget) bool {
 			return d.certificateArtifact(t.Certificate) != previous.certificateArtifact(t.Certificate)
 		}) {
 			p.Groups = append(p.Groups, managedDeployGroup{ID: fmt.Sprintf("group-%d", len(p.Groups)+1), Services: services, Phase: "pending"})
+			updated = true
 		}
 	}
 	p.Grouped = true
-	return s.savePlan(p)
+	if updated {
+		return s.savePlan(p)
+	}
+	return nil
 }
 
 func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCompose, cfg composeConfiguration, p *managedPlan, project managedProject, ca *x509.Certificate, report *managedReport) error {
-	if !p.Grouped {
-		if err := s.planComposeGroups(p, project, cfg); err != nil {
-			return err
-		}
+	if err := s.planComposeGroups(ctx, compose, p, project, cfg); err != nil {
+		return err
 	}
 	d := *p.Deployment
 	if !p.Grouped {

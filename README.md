@@ -79,7 +79,9 @@ certificate with the same application trust bundle. Projects with a verified
 v2.2 deployment and unchanged Compose settings and target bindings only
 converge the affected groups. Services that share credentials or have declared
 Compose, mTLS, or Node check dependencies stay together. A no-change apply
-runs the registered readiness checks without running `docker compose up`.
+to a running, healthy deployment runs the registered readiness checks
+without running `docker compose up`. A stopped, missing, or unhealthy managed
+container triggers convergence for its group.
 First deployments, including existing v2.1 deployments being applied for
 the first time under v2.2, establish a baseline using a full rollout.
 

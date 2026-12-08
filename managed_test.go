@@ -168,6 +168,9 @@ func TestManagedComposeResumeAndGuardedRetirement(t *testing.T) {
 		if slices.Contains(args, "config") {
 			return json.Marshal(map[string]any{"name": "managed-test", "services": services})
 		}
+		if slices.Contains(args, "ps") {
+			return []byte(`[{"Service":"web","State":"running"}]`), nil
+		}
 		if slices.Contains(args, "up") {
 			calls++
 			volume := services["web"].Volumes[0]

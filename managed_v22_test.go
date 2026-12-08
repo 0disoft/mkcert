@@ -70,6 +70,7 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 		project.Checks = append(project.Checks, managedCheck{ID: id + "-tls", Kind: "tls", Target: id, Certificate: id, ServerName: &host, Address: service.address})
 	}
 	mode := "initial"
+	gammaState := "running"
 	alphaStarted, betaStarted := make(chan struct{}), make(chan struct{})
 	run := func(ctx context.Context, _ string, args ...string) ([]byte, error) {
 		override := struct {
@@ -85,11 +86,21 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 		if slices.Contains(args, "config") {
 			return json.Marshal(map[string]any{"name": "group-test", "services": override.Services})
 		}
+		if slices.Contains(args, "ps") {
+			return json.Marshal([]composeContainerStatus{
+				{Service: "alpha", State: "running"},
+				{Service: "beta", State: "running", Health: "healthy"},
+				{Service: "gamma", State: gammaState},
+			})
+		}
 		at := slices.Index(args, "--wait")
 		if at < 0 {
 			return nil, fmt.Errorf("unexpected Compose command %v", args)
 		}
 		for _, id := range args[at+1:] {
+			if id == "gamma" {
+				gammaState = "running"
+			}
 			volume := override.Services[id].Volumes[0]
 			output := certificateOutput{file: filepath.Join(volume.Source, "tls.crt"), keyFile: filepath.Join(volume.Source, "tls.key")}
 			if err := services[id].publish(output); err != nil {
@@ -134,6 +145,14 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 		noOp.State.Deployment.certificateArtifact("alpha") != baseline.Artifact {
 		t.Fatalf("identical deployment changed a mounted generation: %+v", noOp.Plan.Groups)
 	}
+	gammaState = "exited"
+	recoverPlan := ok("plan", "--timeout", "5s")
+	recovered := ok("apply", "--plan", recoverPlan.PlanID)
+	if len(recovered.Plan.Groups) != 1 || !slices.Equal(recovered.Plan.Groups[0].Services, []string{"gamma"}) ||
+		gammaState != "running" || services["gamma"].updates.Load() != 2 ||
+		services["alpha"].updates.Load() != 1 || services["beta"].updates.Load() != 1 {
+		t.Fatalf("stopped service recovery did not stay inside its group: %+v", recovered.Plan.Groups)
+	}
 
 	project.Certificates[0].Names = append(project.Certificates[0].Names, "alpha.localhost")
 	project.Certificates[1].Names = append(project.Certificates[1].Names, "beta.localhost")
@@ -142,19 +161,19 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 	mode = "interrupt-beta"
 	failed, err := call("apply", "--plan", change.PlanID)
 	if err == nil || len(failed.Plan.Groups) != 2 || failed.Plan.Groups[0].Phase != "verified" ||
-		failed.Plan.Groups[1].Phase != "failed" || services["gamma"].updates.Load() != 1 {
+		failed.Plan.Groups[1].Phase != "failed" || services["gamma"].updates.Load() != 2 {
 		t.Fatalf("failure did not preserve the independent update: %+v, %v", failed.Plan.Groups, err)
 	}
 	mode = "recover"
 	restored := ok("rollback", "--plan", change.PlanID, "--group", failed.Plan.Groups[1].ID)
 	if restored.Plan.Groups[1].Phase != "restored" || restored.State.Pending != change.PlanID ||
 		fingerprint(services["beta"].pair.Load().Certificate[0]) != baseline.Leaves["beta"] ||
-		services["alpha"].updates.Load() != 2 || services["gamma"].updates.Load() != 1 {
+		services["alpha"].updates.Load() != 2 || services["gamma"].updates.Load() != 2 {
 		t.Fatalf("group rollback changed another group: %+v", restored.Plan.Groups)
 	}
 	deployed := ok("resume", "--plan", change.PlanID)
 	if deployed.State.Pending != "" || deployed.Plan.Groups[1].Phase != "verified" ||
-		services["alpha"].updates.Load() != 2 || services["beta"].updates.Load() != 4 || services["gamma"].updates.Load() != 1 ||
+		services["alpha"].updates.Load() != 2 || services["beta"].updates.Load() != 4 || services["gamma"].updates.Load() != 2 ||
 		deployed.State.Deployment.certificateArtifact("gamma") != baseline.Artifact {
 		t.Fatalf("resume did not operate only on the restored group: %+v", deployed.Plan.Groups)
 	}
