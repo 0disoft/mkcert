@@ -1,5 +1,7 @@
 # mkcert
 
+**English** | [한국어](README.ko.md) | [Español](README.es.md) | [中文](README.zh.md) | [Français](README.fr.md) | [हिन्दी](README.hi.md)
+
 A simple tool for making locally-trusted development certificates with zero configuration.
 
 This is the [0disoft fork](https://github.com/0disoft/mkcert) of [FiloSottile/mkcert](https://github.com/FiloSottile/mkcert) ([commit comparison](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master)).
