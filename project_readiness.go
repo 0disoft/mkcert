@@ -120,10 +120,7 @@ func (m *mkcert) checkProjectReadiness(ctx context.Context, run composeCommand, 
 	if tlsErr != nil {
 		report.TLS.Detail = tlsErr.Error()
 	}
-	pins := make(map[string]string, len(plan.pairs))
-	for _, result := range report.TLS.Results {
-		pins[result.ProjectID] = result.ProjectSHA256
-	}
+	pins := projectVerificationPins(report.TLS)
 	runtimeCtx, cancel := context.WithTimeout(ctx, m.verifyTLSTimeout)
 	defer cancel()
 	nodeErr := checkNodeProbes(runtimeCtx, plan, pins, run, report)
@@ -136,23 +133,39 @@ func (m *mkcert) checkProjectReadiness(ctx context.Context, run composeCommand, 
 
 func checkNodeProbes(ctx context.Context, plan projectPlan, pins map[string]string, run composeCommand, report *projectReadinessReport) error {
 	compose, config, composeErr := resolveProjectCompose(ctx, plan.composeFile, run)
-	for _, probe := range plan.nodeProbes {
-		report.Node = append(report.Node, nodeProbeResult{
-			nodeProbe: probe, Status: "failed", ExpectedLeaf: pins[probe.Entry],
-		})
-	}
+	report.Node = newNodeProbeResults(plan.nodeProbes, pins)
 	if composeErr != nil {
 		for i := range report.Node {
 			report.Node[i].ReasonCode = "compose_unavailable"
 		}
 		return composeErr
 	}
+	return verifyNodeProbeResults(ctx, compose, config, report.Node)
+}
+
+func projectVerificationPins(report *projectTLSReport) map[string]string {
+	pins := make(map[string]string)
+	for _, result := range report.Results {
+		pins[result.ProjectID] = result.ProjectSHA256
+	}
+	return pins
+}
+
+func newNodeProbeResults(probes []nodeProbe, pins map[string]string) []nodeProbeResult {
+	results := make([]nodeProbeResult, 0, len(probes))
+	for _, probe := range probes {
+		results = append(results, nodeProbeResult{nodeProbe: probe, Status: "failed", ExpectedLeaf: pins[probe.Entry]})
+	}
+	return results
+}
+
+func verifyNodeProbeResults(ctx context.Context, compose projectCompose, config composeConfiguration, results []nodeProbeResult) error {
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for range min(4, len(report.Node)) {
+	for range min(4, len(results)) {
 		workers.Go(func() {
 			for i := range jobs {
-				result := &report.Node[i]
+				result := &results[i]
 				switch {
 				case result.ExpectedLeaf == "":
 					result.ReasonCode = "upstream_certificate_unavailable"
@@ -168,19 +181,19 @@ func checkNodeProbes(ctx context.Context, plan projectPlan, pins map[string]stri
 			}
 		})
 	}
-	for i := range report.Node {
+	for i := range results {
 		jobs <- i
 	}
 	close(jobs)
 	workers.Wait()
 	failures := 0
-	for _, result := range report.Node {
+	for _, result := range results {
 		if result.Status != "ready" {
 			failures++
 		}
 	}
 	if failures > 0 {
-		return fmt.Errorf("%d of %d Node runtime probes failed", failures, len(report.Node))
+		return fmt.Errorf("%d of %d Node runtime probes failed", failures, len(results))
 	}
 	return nil
 }

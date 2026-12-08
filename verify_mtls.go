@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -90,5 +92,95 @@ func verifyTLSHealth(ctx context.Context, client *tls.Conn, endpoint tlsEndpoint
 			return response.StatusCode, nil
 		}
 		return response.StatusCode, fmt.Errorf("health endpoint returned HTTP %d", response.StatusCode)
+	}
+}
+
+type noClientCertificateResult struct {
+	Status     string `json:"status"`
+	ReasonCode string `json:"reason_code"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+}
+
+func verifyWithoutClientCertificate(ctx context.Context, endpoint tlsEndpoint, roots *x509.CertPool, leaf, path string, version uint16) (noClientCertificateResult, error) {
+	result := noClientCertificateResult{Status: "unconfirmed", ReasonCode: "client_certificate_rejection_unconfirmed"}
+	dialer := net.Dialer{}
+	conn, err := dialer.DialContext(ctx, "tcp", endpoint.address)
+	if err != nil {
+		return result, fmt.Errorf("dial without a client certificate: %w", err)
+	}
+	defer conn.Close()
+	var peerVerified, requested bool
+	client := tls.Client(conn, &tls.Config{
+		RootCAs: roots, ServerName: endpoint.name, MinVersion: version, MaxVersion: version, NextProtos: []string{"http/1.1"},
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if fingerprint(state.PeerCertificates[0].Raw) != leaf {
+				return fmt.Errorf("unauthenticated check reached a different server certificate")
+			}
+			peerVerified = true
+			return nil
+		},
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			requested = true
+			return &tls.Certificate{}, nil
+		},
+	})
+	err = client.HandshakeContext(ctx)
+	handshakeFailed := err != nil
+	if err == nil && version == tls.VersionTLS13 {
+		err = readTLS13ClientCertificateAlert(ctx, client)
+	}
+	if err == nil {
+		result.HTTPStatus, err = verifyTLSHealth(ctx, client, endpoint, path)
+	}
+	if peerVerified && requested && isClientCertificateAlert(err, handshakeFailed && version == tls.VersionTLS12) {
+		return noClientCertificateResult{Status: "rejected", ReasonCode: "client_certificate_required"}, nil
+	}
+	if result.HTTPStatus != 0 {
+		result.Status, result.ReasonCode = "accepted", "client_certificate_optional"
+		return result, fmt.Errorf("server accepted TLS without a client certificate (HTTP %d)", result.HTTPStatus)
+	}
+	return result, fmt.Errorf("could not confirm peer TLS rejection without a client certificate: %w", err)
+}
+
+func readTLS13ClientCertificateAlert(ctx context.Context, client *tls.Conn) error {
+	// The server can still be processing the final TLS 1.3 client flight.
+	// Read its alert before sending HTTP data that could race with its TCP close.
+	const alertWait = 100 * time.Millisecond
+	deadline := time.Now().Add(alertWait)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	if err := client.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	var data [1]byte
+	if n, err := client.Read(data[:]); n != 0 {
+		return fmt.Errorf("server sent application data before the health request")
+	} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return client.SetReadDeadline(time.Time{})
+}
+
+func isClientCertificateAlert(err error, tls12Handshake bool) bool {
+	// For stream TLS, Go wraps the peer alert in a remote net.OpError
+	// rather than exposing a tls.AlertError.
+	var op *net.OpError
+	if !errors.As(err, &op) || op.Op != "remote error" || op.Err == nil {
+		return false
+	}
+	switch op.Err.Error() {
+	case "tls: certificate required", "tls: bad certificate":
+		return true
+	case "tls: handshake failure":
+		// TLS 1.2 permits this alert in response to an empty client
+		// certificate. Require it during that handshake, after the
+		// authenticated peer requested a client certificate.
+		return tls12Handshake
+	default:
+		return false
 	}
 }

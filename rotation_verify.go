@@ -12,6 +12,10 @@ import (
 )
 
 func (m *mkcert) retireVerifiedRotation(base string) (rotationReport, error) {
+	return m.retireVerifiedRotationWithCompose(base, runDockerCompose)
+}
+
+func (m *mkcert) retireVerifiedRotationWithCompose(base string, run composeCommand) (rotationReport, error) {
 	snapshot, err := loadRotation(base)
 	if errors.Is(err, os.ErrNotExist) {
 		return rotationReport{}, fmt.Errorf("no rotation in %q; run -rotate-ca prepare first", base)
@@ -30,6 +34,9 @@ func (m *mkcert) retireVerifiedRotation(base string) (rotationReport, error) {
 	if snapshot.Version != 2 {
 		return report, fmt.Errorf("run -rotate-ca migrate before using service verification for retirement")
 	}
+	if m.requireProjectReady {
+		return m.retireReadyRotation(base, snapshot, report, run)
+	}
 
 	verification := &projectTLSReport{SchemaVersion: 1, Status: "failed", Results: []tlsVerificationResult{}}
 	report.ServiceVerification = verification
@@ -38,7 +45,10 @@ func (m *mkcert) retireVerifiedRotation(base string) (rotationReport, error) {
 		verification.Detail = err.Error()
 		return report, err
 	}
+	return m.finishVerifiedRetirement(base, snapshot, report, scope, nil)
+}
 
+func (m *mkcert) finishVerifiedRetirement(base string, snapshot rotationState, report rotationReport, scope string, recheck func() error) (rotationReport, error) {
 	unlock, err := lockCAState(filepath.Join(base, rotationLockName))
 	if err != nil {
 		return report, err
@@ -48,10 +58,15 @@ func (m *mkcert) retireVerifiedRotation(base string) (rotationReport, error) {
 	if err != nil {
 		return report, err
 	}
-	report = newRotationReport(current)
-	report.ServiceVerification = verification
+	report.rotationState = current
+	report.ActiveDir, _ = current.activeGeneration()
 	if !reflect.DeepEqual(current, snapshot) {
 		return report, fmt.Errorf("CA rotation changed during service verification; rerun retirement")
+	}
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			return report, err
+		}
 	}
 	// retireRotation checks both CA fingerprints and next-CA store trust
 	// under the same lock before retireOldTrust starts changing trust.
@@ -80,6 +95,9 @@ func (m *mkcert) verifyRetirementServices(state rotationState, report *projectTL
 	scope, err := projectRetirementScope(plan)
 	if err != nil {
 		return "", err
+	}
+	if m.requireClientCert {
+		scope = fingerprint([]byte("require-client-cert:" + scope))
 	}
 	if state.RetirementScope != "" && state.RetirementScope != scope {
 		report.ReasonCode = "verification_scope_changed"

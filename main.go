@@ -98,9 +98,12 @@ const advancedUsage = `Advanced options:
 	    certificate with a project output. The default network timeout is 5s.
 
 	-verify-project -config FILE [-entry ID]... [-timeout DURATION] [-json]
-	                [-ca-bundle FILE -sha256 FINGERPRINT] [-mtls] [-wait]
+	                [-ca-bundle FILE -sha256 FINGERPRINT] [-mtls [-require-client-cert]] [-wait]
 	    Verify project TLS endpoints against the active CA or a pinned public
 	    CA. Add -mtls to use configured client credentials and health paths.
+	    Add -require-client-cert to also require a TLS rejection without credentials.
+	    Add -wait to wait for refused connections or stale server certificates.
+	    The shared timeout is 5s by default.
 
 	-deploy-project plan|apply|recover -config FILE [-timeout DURATION] [-json]
 	    Preview, apply, or recover a version 4 or later Docker Compose certificate
@@ -110,8 +113,7 @@ const advancedUsage = `Advanced options:
 	-check-project-ready -config FILE [-timeout DURATION] [-json]
 	    Require project TLS and the Node runtime probes in a version 5
 	    Compose project to pass. Supports -mtls and -ca-bundle with -sha256.
-	    Add -wait to wait for refused connections or stale server certificates.
-	    The shared timeout is 5s by default.
+	    With -mtls, -require-client-cert also checks unauthenticated rejection.
 
 	[-plan] -trust-ca FILE -sha256 FINGERPRINT [-json]
 	    Verify and register a public CA, recording the entries added.
@@ -122,8 +124,10 @@ const advancedUsage = `Advanced options:
 	-rotate-ca ACTION [-next-caroot DIR] [-sha256 FINGERPRINT] [-json]
 	-rotate-ca status [-check-trust] [-json]
 	-rotate-ca migrate [-json]
-	-rotate-ca retire -sha256 FINGERPRINT [-config FILE [-entry ID]... [-timeout DURATION] [-mtls]] [-json]
+	-rotate-ca retire -sha256 FINGERPRINT [-config FILE [-entry ID]... [-timeout DURATION] [-mtls [-require-client-cert]]] [-json]
+	-rotate-ca retire -sha256 FINGERPRINT -config FILE -require-project-ready [-timeout DURATION] [-mtls] [-json]
 	    Prepare, inspect, activate, roll back, or retire a local CA rotation.
+	    Require the Compose rollout and live project checks with -require-project-ready.
 
 	-CAROOT
 	    Print the CA certificate and key storage location.
@@ -193,6 +197,7 @@ type mkcert struct {
 	verifyProject                                  bool
 	checkProjectReady                              bool
 	verifyMTLS, verifyWait                         bool
+	requireClientCert, requireProjectReady         bool
 	verifyCABundle                                 string
 	verifyTLSTimeout                               time.Duration
 	days                                           int

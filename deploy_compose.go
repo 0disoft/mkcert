@@ -78,16 +78,20 @@ func prepareProjectCompose(ctx context.Context, plan projectPlan, run composeCom
 	if err != nil {
 		return compose, err
 	}
+	return compose, validateComposeBindings(plan, config)
+}
+
+func validateComposeBindings(plan projectPlan, config composeConfiguration) error {
 	for _, pair := range plan.pairs {
 		service, exists := config.Services[pair.composeService]
 		if !exists {
-			return compose, fmt.Errorf("entry %q references unknown Compose service %q", pair.id, pair.composeService)
+			return fmt.Errorf("entry %q references unknown Compose service %q", pair.id, pair.composeService)
 		}
 		if !composeMountsPair(service.Volumes, pair.output) {
-			return compose, fmt.Errorf("Compose service %q must bind-mount a directory containing both PEM files for entry %q", pair.composeService, pair.id)
+			return fmt.Errorf("Compose service %q must bind-mount a directory containing both PEM files for entry %q", pair.composeService, pair.id)
 		}
 	}
-	return compose, nil
+	return nil
 }
 
 func composeMountsPair(volumes []composeBind, pair certificateOutput) bool {

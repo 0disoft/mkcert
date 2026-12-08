@@ -93,6 +93,8 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.verifyProject, "verify-project", false, "")
 	flags.BoolVar(&command.checkProjectReady, "check-project-ready", false, "")
 	flags.BoolVar(&command.verifyMTLS, "mtls", false, "")
+	flags.BoolVar(&command.requireClientCert, "require-client-cert", false, "")
+	flags.BoolVar(&command.requireProjectReady, "require-project-ready", false, "")
 	flags.BoolVar(&command.verifyWait, "wait", false, "")
 	flags.StringVar(&command.verifyCABundle, "ca-bundle", "", "")
 	flags.DurationVar(&command.verifyTLSTimeout, "timeout", 5*time.Second, "")
@@ -113,6 +115,17 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
+	if supplied["require-project-ready"] && c.rotation != "retire" {
+		return fmt.Errorf("-require-project-ready requires -rotate-ca retire with -config FILE")
+	}
+	if supplied["require-client-cert"] {
+		if !c.requireClientCert || !c.verifyMTLS {
+			return fmt.Errorf("-require-client-cert requires -mtls")
+		}
+		if !c.verifyProject && !c.checkProjectReady && c.rotation != "retire" {
+			return fmt.Errorf("-require-client-cert requires project TLS verification")
+		}
+	}
 	if supplied["check-project-ready"] {
 		c.action = commandCheckProjectReady
 		return c.validateProjectReadiness(supplied)
@@ -298,7 +311,7 @@ func (c *cliCommand) validateProjectReadiness(supplied map[string]bool) error {
 	}
 	for name := range supplied {
 		switch name {
-		case "check-project-ready", "config", "timeout", "json", "mtls", "ca-bundle", "sha256":
+		case "check-project-ready", "config", "timeout", "json", "mtls", "require-client-cert", "ca-bundle", "sha256":
 		default:
 			return fmt.Errorf("-check-project-ready does not accept -%s", name)
 		}
@@ -392,7 +405,7 @@ func (c *cliCommand) validateProjectVerification(supplied map[string]bool) error
 	}
 	for name := range supplied {
 		switch name {
-		case "verify-project", "config", "entry", "timeout", "json", "ca-bundle", "sha256", "mtls", "wait":
+		case "verify-project", "config", "entry", "timeout", "json", "ca-bundle", "sha256", "mtls", "require-client-cert", "wait":
 		default:
 			return fmt.Errorf("-%s cannot be combined with -verify-project", name)
 		}
@@ -448,7 +461,10 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 			if c.expectedSHA256 == "" {
 				return fmt.Errorf("-rotate-ca retire requires the old CA's -sha256 fingerprint")
 			}
-			allowed = append(allowed, "sha256", "config", "entry", "timeout", "mtls")
+			allowed = append(allowed, "sha256", "config", "entry", "timeout", "mtls", "require-client-cert", "require-project-ready")
+			if supplied["require-project-ready"] && (!c.requireProjectReady || c.configFile == "" || supplied["entry"]) {
+				return fmt.Errorf("-require-project-ready requires -config FILE and checks the whole project without -entry")
+			}
 			if c.configFile == "" && (supplied["config"] || supplied["entry"] || supplied["timeout"] || supplied["mtls"]) {
 				return fmt.Errorf("retirement TLS verification requires -config FILE")
 			}

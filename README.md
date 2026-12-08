@@ -19,7 +19,8 @@ This is the [0disoft fork](https://github.com/0disoft/mkcert) of
 | Check project TLS in Docker, WSL, or CI using public certificates | [`-verify-project -ca-bundle -sha256`](#verifying-in-a-separate-environment) |
 | Replace certificates in running Docker Compose services and recover on failure | [`-deploy-project`](#replacing-certificates-in-docker-compose) |
 | Require host TLS and a running Node app's HTTPS trust checks in CI | [`-check-project-ready`](#checking-node-runtime-trust-in-ci) |
-| Check mTLS health and wait for services to reload certificates | [`-verify-project -mtls` and `-wait`](#checking-mtls-and-service-readiness) |
+| Check mTLS readiness and confirm clients without a certificate are rejected | [`-mtls -require-client-cert`](#checking-mtls-and-service-readiness) |
+| Check Compose rollout and app trust before removing the previous CA | [`-rotate-ca retire -require-project-ready`](#guarding-compose-ca-retirement) |
 
 For the full commit history, see the [comparison with upstream](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master).
 
@@ -579,6 +580,36 @@ for each checked store under `retirement`, including across retries.
 `preserved_unconfirmed` or `recheck_required`. Use `-check-trust` to
 check the current trust state after a removal or an external change.
 
+### Guarding Compose CA retirement
+
+For a [Compose project with Node trust probes](#checking-node-runtime-trust-in-ci),
+`-require-project-ready` checks the rollout before removing the previous CA.
+From the running example project, prepare the next CA and record the previous
+fingerprint first. Export the overlap bundle while the rotation is prepared,
+then recreate the Node service so it reads both CA certificates at startup.
+
+```sh
+mkcert -export-ca -overlap -cert-file certs/rootCA.pem
+docker compose up -d --no-deps --force-recreate --wait frontend
+mkcert -rotate-ca activate
+mkcert -deploy-project apply -config project.json -timeout 15s
+mkcert -rotate-ca retire -sha256 "$old_fingerprint" -config project.json \
+  -require-project-ready -timeout 15s -json
+```
+
+During an active rotation, apply accepts a previous-CA certificate for the
+deployment baseline and requires the next CA for the completed deployment.
+A successful apply records the rotation generation, Compose configuration,
+and verified leaf fingerprints locally. Apply also refreshes this receipt
+without a restart when all deployed certificates are already current.
+
+Guarded retirement checks the receipt, every declared TLS endpoint, and every
+Node trust probe against the next CA. A failed check leaves trust removal
+pending. Add `-mtls` if the project declares mTLS endpoints. In that case,
+the guard also checks that TLS rejects a client without a certificate.
+After retirement, export the active CA bundle and recreate the Node service
+to drop the previous CA from its trust.
+
 ### Verifying a running HTTPS service
 
 Run this after reissuing certificates and reloading the server, before
@@ -681,6 +712,14 @@ client certificate. The server must request the certificate and return a
 `2xx` response to a GET on the configured path over the same HTTP/1.1 TLS
 connection. The report includes the client entry, health path, and available
 HTTP status. A redirect is a health check failure.
+
+Add `-require-client-cert` to also connect without a client certificate.
+The check uses the same server name, exact leaf, and TLS version. It requires
+a client-certificate request and a corresponding TLS rejection. An HTTP
+response, including `403`, shows the TLS connection was accepted. A disconnect
+or timeout leaves the result unconfirmed. JSON reports the outcome under
+`without_client_certificate` for each checked mTLS endpoint. This option also
+works with `-check-project-ready` and project-based CA retirement.
 
 `-wait` retries refused connections and a different server leaf when its
 hostname and chain already verify against the selected CA. All endpoints
@@ -792,8 +831,8 @@ before publishing replacement pairs. It restarts only services affected by a
 replacement and verifies the new leaf fingerprints at their declared
 endpoints. An unchanged plan checks the endpoints without restarting them. This workflow covers
 already-running HTTPS services with working previous certificates. Use the
-ordinary issuance and verification commands for initial setup, mTLS endpoints,
-or CA changes.
+ordinary issuance and verification commands for initial setup and mTLS
+endpoints. For CA changes, follow [guarded CA retirement](#guarding-compose-ca-retirement).
 
 On failure, apply tries to restore and verify the previous certificates. If
 an interruption or Docker failure leaves recovery pending, use the same

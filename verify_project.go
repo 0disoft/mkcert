@@ -60,6 +60,7 @@ type projectTLSReport struct {
 	Status        string                  `json:"status"`
 	ReasonCode    string                  `json:"reason_code"`
 	ExpectedCA    string                  `json:"expected_ca_fingerprint_sha256,omitempty"`
+	AlternateCA   string                  `json:"alternate_ca_fingerprint_sha256,omitempty"`
 	Results       []tlsVerificationResult `json:"results"`
 	Detail        string                  `json:"detail,omitempty"`
 }
@@ -98,6 +99,12 @@ func writeProjectTLSReport(stdout io.Writer, report projectTLSReport) error {
 		}
 		if result.ClientEntry != "" {
 			if _, err := fmt.Fprintf(stdout, "    Client entry %q, health path %q\n", result.ClientEntry, result.HealthPath); err != nil {
+				return err
+			}
+		}
+		if result.WithoutClientCertificate != nil {
+			if _, err := fmt.Fprintf(stdout, "    Without client certificate: %s [%s]\n",
+				result.WithoutClientCertificate.Status, result.WithoutClientCertificate.ReasonCode); err != nil {
 				return err
 			}
 		}
@@ -182,6 +189,10 @@ func (m *mkcert) verifyProjectTLSPlan(plan projectPlan, policy projectPathPolicy
 }
 
 func (m *mkcert) verifyProjectTLSPlanContext(ctx context.Context, plan projectPlan, policy projectPathPolicy, roots *x509.CertPool, expectedLeaves map[string]string, report *projectTLSReport) error {
+	if m.requireClientCert && !plan.hasMTLSEndpoints() {
+		report.ReasonCode = "invalid_mtls_policy"
+		return fmt.Errorf("-require-client-cert requires at least one mTLS endpoint in the verification scope")
+	}
 	var pending []pendingProjectTLSCheck
 	validator := policy.validator()
 	type clientResult struct {
@@ -202,6 +213,7 @@ func (m *mkcert) verifyProjectTLSPlanContext(ctx context.Context, plan projectPl
 				Endpoint: endpoint.label, ServerName: endpoint.name, Status: "failed",
 				ProjectID: pair.id, ProjectCert: certPath, ProjectSHA256: sha,
 				ClientEntry: endpoint.clientEntry, HealthPath: endpoint.healthPath,
+				requireClientCertificate: m.requireClientCert && endpoint.clientEntry != "",
 			}
 			check := pendingProjectTLSCheck{endpoint: endpoint.tlsEndpoint, resultIndex: len(report.Results)}
 			switch {
@@ -275,6 +287,7 @@ func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending [
 					}
 					result.ReasonCode, result.Detail, result.ServerSHA256 = "", "", ""
 					result.NotBefore, result.NotAfter, result.HTTPStatus = nil, nil, 0
+					result.WithoutClientCertificate = nil
 					attemptCtx, cancel := ctx, func() {}
 					// The last wave has no queued work to protect.
 					if attemptLimit > 0 && i+count < len(pending) {
@@ -319,4 +332,15 @@ func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending [
 		case <-timer.C:
 		}
 	}
+}
+
+func (plan projectPlan) hasMTLSEndpoints() bool {
+	for _, pair := range plan.pairs {
+		for _, endpoint := range pair.endpoints {
+			if endpoint.clientEntry != "" {
+				return true
+			}
+		}
+	}
+	return false
 }

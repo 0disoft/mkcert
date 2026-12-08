@@ -62,22 +62,24 @@ type tlsVerificationReport struct {
 }
 
 type tlsVerificationResult struct {
-	Endpoint      string     `json:"endpoint"`
-	ServerName    string     `json:"server_name,omitempty"`
-	Status        string     `json:"status"`
-	ReasonCode    string     `json:"reason_code"`
-	ExpectedCA    string     `json:"expected_ca_fingerprint_sha256,omitempty"`
-	ServerSHA256  string     `json:"server_fingerprint_sha256,omitempty"`
-	NotBefore     *time.Time `json:"not_before,omitempty"`
-	NotAfter      *time.Time `json:"not_after,omitempty"`
-	ProjectID     string     `json:"project_id,omitempty"`
-	ProjectCert   string     `json:"project_cert_file,omitempty"`
-	ProjectSHA256 string     `json:"project_fingerprint_sha256,omitempty"`
-	ClientEntry   string     `json:"client_entry,omitempty"`
-	HealthPath    string     `json:"health_path,omitempty"`
-	HTTPStatus    int        `json:"http_status,omitempty"`
-	Attempts      int        `json:"attempts,omitempty"`
-	Detail        string     `json:"detail,omitempty"`
+	Endpoint                 string                     `json:"endpoint"`
+	ServerName               string                     `json:"server_name,omitempty"`
+	Status                   string                     `json:"status"`
+	ReasonCode               string                     `json:"reason_code"`
+	ExpectedCA               string                     `json:"expected_ca_fingerprint_sha256,omitempty"`
+	ServerSHA256             string                     `json:"server_fingerprint_sha256,omitempty"`
+	NotBefore                *time.Time                 `json:"not_before,omitempty"`
+	NotAfter                 *time.Time                 `json:"not_after,omitempty"`
+	ProjectID                string                     `json:"project_id,omitempty"`
+	ProjectCert              string                     `json:"project_cert_file,omitempty"`
+	ProjectSHA256            string                     `json:"project_fingerprint_sha256,omitempty"`
+	ClientEntry              string                     `json:"client_entry,omitempty"`
+	HealthPath               string                     `json:"health_path,omitempty"`
+	HTTPStatus               int                        `json:"http_status,omitempty"`
+	Attempts                 int                        `json:"attempts,omitempty"`
+	Detail                   string                     `json:"detail,omitempty"`
+	WithoutClientCertificate *noClientCertificateResult `json:"without_client_certificate,omitempty"`
+	requireClientCertificate bool
 }
 
 func (r *tlsVerificationResult) setPeer(cert *x509.Certificate) {
@@ -212,6 +214,14 @@ func verifyTLSEndpoint(ctx context.Context, endpoint tlsEndpoint, roots *x509.Ce
 		if err != nil {
 			report.ReasonCode = tlsErrorReason(err, "health_check_failed")
 			return err
+		}
+		if report.requireClientCertificate {
+			result, err := verifyWithoutClientCertificate(ctx, endpoint, roots, report.ServerSHA256, report.HealthPath, client.ConnectionState().Version)
+			report.WithoutClientCertificate = &result
+			if err != nil {
+				report.ReasonCode = tlsErrorReason(err, result.ReasonCode)
+				return err
+			}
 		}
 	}
 	report.Status, report.ReasonCode = "verified", "ready"

@@ -24,14 +24,15 @@ type deploymentEntry struct {
 }
 
 type deploymentReport struct {
-	SchemaVersion int               `json:"schema_version"`
-	Mode          string            `json:"mode"`
-	Status        string            `json:"status"`
-	Entries       []deploymentEntry `json:"entries"`
-	Services      []string          `json:"services"`
-	Verification  *projectTLSReport `json:"verification,omitempty"`
-	Rollback      *projectTLSReport `json:"rollback,omitempty"`
-	Error         string            `json:"error,omitempty"`
+	SchemaVersion   int               `json:"schema_version"`
+	Mode            string            `json:"mode"`
+	Status          string            `json:"status"`
+	Entries         []deploymentEntry `json:"entries"`
+	Services        []string          `json:"services"`
+	Verification    *projectTLSReport `json:"verification,omitempty"`
+	Rollback        *projectTLSReport `json:"rollback,omitempty"`
+	ReceiptRecorded bool              `json:"rotation_receipt_recorded,omitempty"`
+	Error           string            `json:"error,omitempty"`
 }
 
 type deploymentReplacement struct {
@@ -63,6 +64,9 @@ func (m *mkcert) runProjectDeployment(stdout io.Writer, run composeCommand) erro
 	}
 	if writeErr == nil && len(report.Services) != 0 {
 		_, writeErr = fmt.Fprintf(stdout, "Compose services: %s\n", strings.Join(report.Services, ", "))
+	}
+	if writeErr == nil && report.ReceiptRecorded {
+		_, writeErr = fmt.Fprintln(stdout, "Recorded verified deployment for the active CA rotation.")
 	}
 	for _, result := range []*projectTLSReport{report.Verification, report.Rollback} {
 		if result != nil && writeErr == nil {
@@ -201,12 +205,22 @@ func (m *mkcert) applyDeployment(ctx context.Context, plan projectPlan, policy p
 	if err != nil {
 		return err
 	}
+	rotation := m.activeDeploymentRotation()
 	if len(changed) == 0 {
 		report.Verification, err = m.verifyDeployment(ctx, plan, policy, session.ca, nil, false)
 		if err != nil {
 			return fmt.Errorf("verify unchanged Compose endpoints: %w", err)
 		}
 		report.Status = "unchanged"
+		if rotation != nil {
+			compose, err := prepareProjectCompose(ctx, plan, run)
+			if err != nil {
+				return err
+			}
+			return m.issuer.withCurrentIssuer(session.ca, func() error {
+				return report.recordDeploymentReceipt(state, plan, compose, *rotation)
+			})
+		}
 		return nil
 	}
 	for _, entry := range report.Entries {
@@ -225,7 +239,14 @@ func (m *mkcert) applyDeployment(ctx context.Context, plan projectPlan, policy p
 	if err := compose.requireRunning(ctx, report.Services); err != nil {
 		return err
 	}
-	if baseline, err := m.verifyDeployment(ctx, affected, policy, session.ca, nil, false); err != nil {
+	var previous *x509.Certificate
+	if rotation != nil {
+		previous, err = rotationCA(rotation.OldDir, rotation.OldSHA256, false, true)
+		if err != nil {
+			return fmt.Errorf("load previous CA for Compose migration: %w", err)
+		}
+	}
+	if baseline, err := m.verifyDeployment(ctx, affected, policy, session.ca, nil, false, previous); err != nil {
 		report.Verification = baseline
 		return fmt.Errorf("verify currently served certificates before deployment: %w", err)
 	}
@@ -234,6 +255,9 @@ func (m *mkcert) applyDeployment(ctx context.Context, plan projectPlan, policy p
 		return err
 	}
 	journal := deploymentJournal{Version: 1, Scope: scope, ComposeRevision: compose.revision, CA: session.ca.Raw}
+	if previous != nil {
+		journal.PreviousCA = previous.Raw
+	}
 	backups := make(map[string]deploymentBackup, len(changed))
 	var staged []deploymentReplacement
 	signer, err := m.loadCAKey()
@@ -292,6 +316,9 @@ func (m *mkcert) applyDeployment(ctx context.Context, plan projectPlan, policy p
 			return err
 		}
 		report.Status = "applied"
+		if rotation != nil {
+			return report.recordDeploymentReceipt(state, plan, compose, *rotation)
+		}
 		return nil
 	})
 }
@@ -336,12 +363,16 @@ func addDeploymentLeafPin(pins map[string]string, id string, data []byte) error 
 	return nil
 }
 
-func (m *mkcert) verifyDeployment(ctx context.Context, plan projectPlan, policy projectPathPolicy, ca *x509.Certificate, pins map[string]string, wait bool) (*projectTLSReport, error) {
+func (m *mkcert) verifyDeployment(ctx context.Context, plan projectPlan, policy projectPathPolicy, ca *x509.Certificate, pins map[string]string, wait bool, overlap ...*x509.Certificate) (*projectTLSReport, error) {
 	report := &projectTLSReport{SchemaVersion: 1, Status: "failed", ExpectedCA: fingerprint(ca.Raw), Results: []tlsVerificationResult{}}
 	verifier := *m
 	verifier.verifyWait = wait
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
+	if len(overlap) != 0 && overlap[0] != nil {
+		roots.AddCert(overlap[0])
+		report.AlternateCA = fingerprint(overlap[0].Raw)
+	}
 	return report, verifier.verifyProjectTLSPlanContext(ctx, plan, policy, roots, pins, report)
 }
 

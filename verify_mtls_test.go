@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,46 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+func TestProjectMTLSRequiresAuthenticatedPeerRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, reason string
+		version              uint16
+		auth                 tls.ClientAuthType
+		disconnect           bool
+	}{
+		{"required TLS 1.2", "rejected", "ready", tls.VersionTLS12, tls.RequireAndVerifyClientCert, false},
+		{"required TLS 1.3", "rejected", "ready", tls.VersionTLS13, tls.RequireAndVerifyClientCert, false},
+		{"application denies optional TLS", "accepted", "client_certificate_optional", tls.VersionTLS13, tls.VerifyClientCertIfGiven, false},
+		{"connection drops", "unconfirmed", "client_certificate_rejection_unconfirmed", tls.VersionTLS13, tls.RequireAndVerifyClientCert, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeMTLSFixture(t)
+			var listener net.Listener
+			listening := make(chan struct{})
+			server := f.serve(t, &tls.Config{MinVersion: tc.version, MaxVersion: tc.version, ClientAuth: tc.auth},
+				func(w http.ResponseWriter, r *http.Request) {
+					if tc.disconnect {
+						<-listening
+						_ = listener.Close()
+					}
+					if len(r.TLS.PeerCertificates) == 0 {
+						w.WriteHeader(http.StatusForbidden)
+					} else {
+						w.WriteHeader(http.StatusNoContent)
+					}
+				})
+			listener = server.Listener
+			close(listening)
+			f.pointTo(t, server, "/ready")
+			result := verifyMTLSResult(t, f.configPath, tc.reason, "-mtls", "-require-client-cert")
+			if result.WithoutClientCertificate == nil || result.WithoutClientCertificate.Status != tc.status ||
+				result.HTTPStatus != http.StatusNoContent {
+				t.Fatalf("unexpected strict mTLS result: %+v", result)
+			}
+		})
+	}
+}
 
 type mtlsFixture struct {
 	dir, ca, configPath string

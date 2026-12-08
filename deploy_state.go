@@ -22,6 +22,7 @@ type deploymentJournal struct {
 	Scope           string             `json:"scope_sha256"`
 	ComposeRevision string             `json:"compose_sha256"`
 	CA              []byte             `json:"public_ca_der"`
+	PreviousCA      []byte             `json:"previous_public_ca_der,omitempty"`
 	Changes         []deploymentChange `json:"changes"`
 	Complete        bool               `json:"complete"`
 }
@@ -203,6 +204,13 @@ func (m *mkcert) restoreDeployment(ctx context.Context, plan projectPlan, policy
 	if err != nil {
 		return nil, fmt.Errorf("read original public CA from deployment journal: %w", err)
 	}
+	var previous *x509.Certificate
+	if len(journal.PreviousCA) != 0 {
+		previous, err = x509.ParseCertificate(journal.PreviousCA)
+		if err != nil {
+			return nil, fmt.Errorf("read overlap CA from deployment journal: %w", err)
+		}
+	}
 	var backups map[string]deploymentBackup
 	if err := readCAState(state.backupPath(), &backups); err != nil {
 		return nil, fmt.Errorf("read previous PEM pairs: %w", err)
@@ -252,7 +260,7 @@ func (m *mkcert) restoreDeployment(ctx context.Context, plan projectPlan, policy
 	if err := compose.restart(ctx, services); err != nil {
 		return nil, err
 	}
-	report, err := m.verifyDeployment(ctx, affected, policy, ca, pins, true)
+	report, err := m.verifyDeployment(ctx, affected, policy, ca, pins, true, previous)
 	if err != nil {
 		return report, err
 	}

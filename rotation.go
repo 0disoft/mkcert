@@ -42,11 +42,13 @@ type rotationOwner struct {
 
 type rotationReport struct {
 	rotationState
-	ActiveDir           string                `json:"active_caroot"`
-	Trust               *publicTrustReport    `json:"trust,omitempty"`
-	LiveTrust           []rotationTrustReport `json:"live_trust,omitempty"`
-	Retirement          *rotationRetirement   `json:"retirement,omitempty"`
-	ServiceVerification *projectTLSReport     `json:"service_verification,omitempty"`
+	ActiveDir                 string                `json:"active_caroot"`
+	Trust                     *publicTrustReport    `json:"trust,omitempty"`
+	LiveTrust                 []rotationTrustReport `json:"live_trust,omitempty"`
+	Retirement                *rotationRetirement   `json:"retirement,omitempty"`
+	ServiceVerification       *projectTLSReport     `json:"service_verification,omitempty"`
+	NodeVerification          []nodeProbeResult     `json:"node_verification,omitempty"`
+	DeploymentReceiptVerified bool                  `json:"deployment_receipt_verified,omitempty"`
 }
 
 func (r rotationState) usesNext() bool {
@@ -136,6 +138,13 @@ func (m *mkcert) runRotation(action commandAction, stdout io.Writer) error {
 	}
 	if err == nil && report.ServiceVerification != nil {
 		err = writeProjectTLSReport(stdout, *report.ServiceVerification)
+	}
+	for _, result := range report.NodeVerification {
+		if err != nil {
+			break
+		}
+		_, err = fmt.Fprintf(stdout, "Node probe %q (%s → %s): %s [%s]\n",
+			result.ID, result.Service, result.Entry, result.Status, result.ReasonCode)
 	}
 	return errors.Join(actionErr, err)
 }
