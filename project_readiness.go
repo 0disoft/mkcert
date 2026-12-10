@@ -22,6 +22,14 @@ type nodeProbe struct {
 	Entry   string `json:"entry"`
 }
 
+type nodeProbeConfigError struct {
+	id, field string
+	err       error
+}
+
+func (e *nodeProbeConfigError) Error() string { return e.err.Error() }
+func (e *nodeProbeConfigError) Unwrap() error { return e.err }
+
 func prepareNodeProbes(configured []nodeProbe, entries []projectEntry, composeFile string) ([]nodeProbe, error) {
 	if configured == nil {
 		return nil, nil
@@ -37,18 +45,25 @@ func prepareNodeProbes(configured []nodeProbe, entries []projectEntry, composeFi
 	probes := make([]nodeProbe, 0, len(configured))
 	for _, probe := range configured {
 		if probe.ID == "" || strings.TrimSpace(probe.ID) != probe.ID || ids[probe.ID] {
-			return nil, fmt.Errorf("node probe id %q must be nonempty and unique without surrounding whitespace", probe.ID)
+			return nil, &nodeProbeConfigError{id: probe.ID, field: "id", err: fmt.Errorf("node probe id %q must be nonempty and unique without surrounding whitespace", probe.ID)}
 		}
 		ids[probe.ID] = true
-		if !composeServiceName.MatchString(probe.Service) || probe.Port < 1 || probe.Port > 65535 {
-			return nil, fmt.Errorf("node probe %q requires a valid Compose service and port", probe.ID)
+		var invalidField string
+		switch {
+		case !composeServiceName.MatchString(probe.Service):
+			invalidField = "service"
+		case probe.Port < 1 || probe.Port > 65535:
+			invalidField = "port"
+		}
+		if invalidField != "" {
+			return nil, &nodeProbeConfigError{id: probe.ID, field: invalidField, err: fmt.Errorf("node probe %q requires a valid Compose service and port", probe.ID)}
 		}
 		path, err := projectHealthPath(probe.Path)
 		if err != nil {
-			return nil, fmt.Errorf("node probe %q: %w", probe.ID, err)
+			return nil, &nodeProbeConfigError{id: probe.ID, field: "path", err: fmt.Errorf("node probe %q: %w", probe.ID, err)}
 		}
 		if !endpoints[probe.Entry] {
-			return nil, fmt.Errorf("node probe %q must reference an entry with TLS endpoints", probe.ID)
+			return nil, &nodeProbeConfigError{id: probe.ID, field: "entry", err: fmt.Errorf("node probe %q must reference an entry with TLS endpoints", probe.ID)}
 		}
 		probe.Path = path
 		probes = append(probes, probe)

@@ -244,6 +244,15 @@ mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.
 
 `mkcert managed`는 각 배포 세대를 명시적 상태 디렉터리 (`--state`, `--ca`, `--project`)에 저장하고 Compose 컨테이너의 `/run/mkcert` (`tls.crt`, `tls.key`, `ca.pem`)에 읽기 전용으로 마운트합니다. [project schema v6](schema/mkcert-project-v6.schema.json)을 사용합니다.
 
+### 등록 전 검증하기
+
+```sh
+mkcert managed validate --config project-v6.json
+mkcert managed validate --config project-v6.json --ca dev --compose
+```
+
+CA나 상태 디렉터리를 만들기 전에 실행하는 읽기 전용 검사입니다. 기본값은 매니페스트의 `ca_id`이며, `--ca`를 지정하면 이 값과 일치해야 합니다. `--compose`를 추가하면 실제 Compose 설정을 읽어 참조한 서비스가 존재하는지 확인합니다. 결과 JSON은 `validation.compose_status`를 포함합니다. 검증 실패 시 0이 아닌 코드로 종료하며 `reason_code`, `validation.field`, 식별 가능한 경우 `validation.resource_id`를 반환합니다. 실제 TLS 연결과 앱 준비 상태는 배포 과정에서 검사합니다.
+
 ### Compose 데모 실행하기
 
 `8443`과 `8080` 포트가 비어 있는 상태에서 [examples/compose-node-readiness](examples/compose-node-readiness)를 복사하세요 (nginx 경로를 `/run/mkcert/tls.crt` 및 `/run/mkcert/tls.key`로 설정하고, Homebrew/Scoop 설치 시 `mkcert` 대신 `mkcert-0disoft`를 사용하세요):
@@ -325,4 +334,5 @@ go test -race -mod=readonly ./...
 ```
 
 - 릴리스 아티팩트는 Go 1.27.4를 사용해 `bash scripts/build-release.sh <tag> /tmp/mkcert-release`로 빌드합니다 ([release.yml](.github/workflows/release.yml)).
+- Linux 릴리스 검증은 빌드한 바이너리로 Compose 데모를 배포합니다. 두 번째 배포에서 프런트엔드를 중지해 검증 실패를 유도한 뒤, 프런트엔드를 복구하고 `resume`이 준비된 인증서를 그대로 검증하는지 확인합니다.
 - 버전 태그를 푸시하면 Linux, macOS, Windows에서 **Prepare release**가 실행되어 GitHub 드래프트 릴리스가 생성되며, 이를 게시하면 [packages.yml](.github/workflows/packages.yml)이 실행되어 체크섬을 검증하고 Homebrew 포뮬러와 Scoop 매니페스트를 업데이트합니다.

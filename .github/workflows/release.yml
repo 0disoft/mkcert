@@ -79,6 +79,14 @@ jobs:
           MKCERT_TEST_DISPOSABLE_TRUST: ${{ runner.os == 'macOS' && '1' || '0' }}
           MKCERT_TEST_JAVA_TRUST: ${{ runner.os == 'Windows' && '1' || '0' }}
         run: go test -mod=readonly -count=1 -v -run '^TestReleaseArtifact$' ./tests
+      - name: Verify managed deployment and resume with Docker Compose
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        env:
+          MKCERT_RELEASE_DIR: ${{ runner.temp }}/mkcert-release
+          MKCERT_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+          MKCERT_TEST_MANAGED_COMPOSE: '1'
+        run: go test -mod=readonly -count=1 -v -run '^TestManagedComposeRelease$' ./tests
       - name: Verify Linux trust rollback in a private namespace
         if: runner.os == 'Linux'
         run: sudo -- bash tests/linux_trust_rollback.sh "$RUNNER_TEMP/mkcert-release/mkcert-$RELEASE_VERSION-${{ matrix.asset }}"

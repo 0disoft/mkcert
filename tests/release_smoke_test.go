@@ -22,17 +22,10 @@ import (
 	"time"
 )
 
-// Set MKCERT_RELEASE_DIR and MKCERT_RELEASE_VERSION to exercise a release asset.
-// MKCERT_TEST_DISPOSABLE_TRUST=1 enables OS store tests in disposable runners.
-// MKCERT_TEST_JAVA_TRUST=1 uses the disposable keystore under JAVA_HOME.
-func TestReleaseArtifact(t *testing.T) {
-	dir := os.Getenv("MKCERT_RELEASE_DIR")
-	if dir == "" {
-		t.Skip("set MKCERT_RELEASE_DIR to test a built release")
-	}
-	version := os.Getenv("MKCERT_RELEASE_VERSION")
-	if version == "" {
-		t.Fatal("set MKCERT_RELEASE_VERSION")
+func releaseAsset(t *testing.T, dir, version string) string {
+	t.Helper()
+	if dir == "" || version == "" {
+		t.Fatal("set MKCERT_RELEASE_DIR and MKCERT_RELEASE_VERSION")
 	}
 	name := "mkcert-" + version + "-" + runtime.GOOS + "-" + runtime.GOARCH
 	if runtime.GOOS == "windows" {
@@ -62,7 +55,19 @@ func TestReleaseArtifact(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return asset
+}
 
+// Set MKCERT_RELEASE_DIR and MKCERT_RELEASE_VERSION to exercise a release asset.
+// MKCERT_TEST_DISPOSABLE_TRUST=1 enables OS store tests in disposable runners.
+// MKCERT_TEST_JAVA_TRUST=1 uses the disposable keystore under JAVA_HOME.
+func TestReleaseArtifact(t *testing.T) {
+	dir := os.Getenv("MKCERT_RELEASE_DIR")
+	if dir == "" {
+		t.Skip("set MKCERT_RELEASE_DIR to test a built release")
+	}
+	version := os.Getenv("MKCERT_RELEASE_VERSION")
+	asset := releaseAsset(t, dir, version)
 	workdir := t.TempDir()
 	caroot := filepath.Join(workdir, "ca")
 	runExit := func(wantExit int, root, stores string, args ...string) []byte {

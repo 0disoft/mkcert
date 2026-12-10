@@ -17,6 +17,7 @@ import (
 const managedUsage = `Managed projects (v2):
   mkcert managed init --state DIR --ca ID [--from-caroot DIR]
   mkcert managed migrate-project --ca ID --project ID --config LEGACY --out FILE
+  mkcert managed validate --config FILE [--ca ID] [--compose [--timeout DURATION]]
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
   mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
@@ -38,7 +39,7 @@ var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 type managedCommand struct {
 	action, root, authority, project, config, legacy, source, out string
 	operation, planID, stores, generation                         string
-	overlap, ecdsa                                                bool
+	overlap, ecdsa, checkCompose                                  bool
 	timeout                                                       time.Duration
 	parallel                                                      int
 	group, check, challenge, key, proof                           string
@@ -65,6 +66,7 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.StringVar(&c.generation, "generation", "current", "current or next")
 	flags.BoolVar(&c.overlap, "overlap", false, "include both public roots")
 	flags.BoolVar(&c.ecdsa, "ecdsa", false, "create an ECDSA CA")
+	flags.BoolVar(&c.checkCompose, "compose", false, "validate resolved Docker Compose services")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
 	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent deployment groups")
 	flags.StringVar(&c.group, "group", "", "deployment group ID")
@@ -82,6 +84,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 	allowed := map[string][]string{
 		"init":            {"from-caroot", "ecdsa"},
 		"migrate-project": {"project", "config", "out"},
+		"validate":        {"config", "compose", "timeout"},
 		"register":        {"config", "legacy"},
 		"plan":            {"project", "operation", "timeout", "parallel"},
 		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
@@ -95,13 +98,13 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return fmt.Errorf("invalid managed command or positional arguments")
 	}
 	offline := c.action == "verifier-keygen" || c.action == "attest"
-	if c.action != "migrate-project" && !offline {
+	if c.action != "migrate-project" && c.action != "validate" && !offline {
 		options = append(options, "state")
 		if c.root == "" {
 			return fmt.Errorf("--state is required")
 		}
 	}
-	if !offline && !managedID.MatchString(c.authority) {
+	if !offline && c.action != "validate" && !managedID.MatchString(c.authority) {
 		return fmt.Errorf("--ca must be a lowercase identifier")
 	}
 	var err error
@@ -109,6 +112,10 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		switch {
 		case (f.Name != "ca" || offline) && !slices.Contains(options, f.Name):
 			err = fmt.Errorf("--%s is unavailable for managed %s", f.Name, c.action)
+		case f.Name == "ca" && !managedID.MatchString(c.authority):
+			err = fmt.Errorf("--ca must be a lowercase identifier")
+		case f.Name == "timeout" && c.action == "validate" && !c.checkCompose:
+			err = fmt.Errorf("managed validate --timeout requires --compose")
 		case f.Name == "group" && !managedID.MatchString(c.group):
 			err = fmt.Errorf("invalid deploy group ID")
 		case f.Name == "parallel" && c.operation == "retire":
@@ -119,6 +126,10 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return err
 	}
 	switch c.action {
+	case "validate":
+		if c.config == "" || c.timeout <= 0 {
+			return fmt.Errorf("validate requires --config FILE and a positive timeout")
+		}
 	case "migrate-project":
 		if !managedID.MatchString(c.project) || c.config == "" || c.out == "" {
 			return fmt.Errorf("migrate-project requires --project ID, --config FILE and --out FILE")
@@ -189,6 +200,7 @@ type managedReport struct {
 	Trust       *publicTrustReport    `json:"trust,omitempty"`
 	Projects    []managedProjectProof `json:"project_checks,omitempty"`
 	VerifierKey string                `json:"verifier_key,omitempty"`
+	Validation  *managedValidation    `json:"validation,omitempty"`
 }
 
 func (c managedCommand) run(out io.Writer, compose composeCommand) error {
@@ -213,6 +225,8 @@ func (c managedCommand) run(out io.Writer, compose composeCommand) error {
 
 func (c managedCommand) execute(ctx context.Context, compose composeCommand, report *managedReport) error {
 	switch c.action {
+	case "validate":
+		return c.validateProject(ctx, compose, report)
 	case "verifier-keygen":
 		key, err := generateManagedVerifier(c.out)
 		report.VerifierKey = key

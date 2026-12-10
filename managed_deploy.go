@@ -183,16 +183,18 @@ func managedComposeConfig(ctx context.Context, run composeCommand, file, name st
 	return compose, config, nil
 }
 
-func validateManagedServices(input managedProjectInput, config composeConfiguration) error {
+func validateManagedServices(input managedProjectInput, config composeConfiguration) *managedValidationError {
 	for _, target := range input.config.Targets {
 		if _, ok := config.Services[target.Service]; !ok {
-			return fmt.Errorf("Compose target %q refers to unknown service %q", target.ID, target.Service)
+			return &managedValidationError{reason: "unknown_compose_service", field: "targets.service", resourceID: target.ID,
+				err: fmt.Errorf("Compose target %q refers to unknown service %q", target.ID, target.Service)}
 		}
 	}
 	for _, check := range input.config.Checks {
 		if check.Kind == "node" {
 			if _, ok := config.Services[check.Service]; !ok {
-				return fmt.Errorf("Node check %q refers to unknown service %q", check.ID, check.Service)
+				return &managedValidationError{reason: "unknown_compose_service", field: "checks.service", resourceID: check.ID,
+					err: fmt.Errorf("Node check %q refers to unknown service %q", check.ID, check.Service)}
 			}
 		}
 	}
