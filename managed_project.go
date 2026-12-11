@@ -484,12 +484,8 @@ func (s managedStore) seedManagedDeployment(ctx context.Context, run composeComm
 		return nil, err
 	}
 	if input.composeFile != "" {
-		services, err := s.writeComposeOverride(*d, input.config.Targets)
-		if err != nil {
-			return nil, err
-		}
-		d.ComposeFile, d.ComposeName, d.ComposeDigest, d.Services = input.composeFile, compose.name, compose.revision, services
-		if err := s.initializeArtifactOrigin(id); err != nil {
+		d.ComposeFile, d.ComposeName, d.ComposeDigest = input.composeFile, compose.name, compose.revision
+		if err := s.stageComposeArtifact(d, input.config.Targets); err != nil {
 			return nil, err
 		}
 	}

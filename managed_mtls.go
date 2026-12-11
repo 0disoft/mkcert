@@ -121,12 +121,7 @@ func (s managedStore) stageOverlapDeployment(p managedPlan, config managedProjec
 	if err := s.saveArtifactManifest(d.Artifact, config); err != nil {
 		return nil, err
 	}
-	services, err := s.writeComposeOverride(d, config.Targets)
-	if err != nil {
-		return nil, err
-	}
-	d.Services = services
-	if err := s.initializeArtifactOrigin(d.Artifact); err != nil {
+	if err := s.stageComposeArtifact(&d, config.Targets); err != nil {
 		return nil, err
 	}
 	complete = true

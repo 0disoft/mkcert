@@ -121,12 +121,7 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 		return nil, err
 	}
 	if d.ComposeFile != "" {
-		services, err := s.writeComposeOverride(*d, input.config.Targets)
-		if err != nil {
-			return nil, err
-		}
-		d.Services = services
-		if err := s.initializeArtifactOrigin(artifact); err != nil {
+		if err := s.stageComposeArtifact(d, input.config.Targets); err != nil {
 			return nil, err
 		}
 	}
@@ -145,7 +140,7 @@ type managedComposeVolume struct {
 	ReadOnly bool   `json:"read_only"`
 }
 
-func (s managedStore) writeComposeOverride(d managedDeployment, targets []managedTarget) ([]string, error) {
+func (s managedStore) stageComposeArtifact(d *managedDeployment, targets []managedTarget) error {
 	overrides := make(map[string]managedComposeService, len(targets))
 	var names []string
 	for _, target := range targets {
@@ -159,7 +154,11 @@ func (s managedStore) writeComposeOverride(d managedDeployment, targets []manage
 	data := struct {
 		Services map[string]managedComposeService `json:"services"`
 	}{overrides}
-	return names, writeCAState(filepath.Join(s.artifact(d.Artifact), "compose.json"), data)
+	if err := writeCAState(filepath.Join(s.artifact(d.Artifact), "compose.json"), data); err != nil {
+		return err
+	}
+	d.Services = names
+	return s.initializeArtifactOrigin(d.Artifact)
 }
 
 func managedComposeConfig(ctx context.Context, run composeCommand, file, name string, timeout time.Duration) (projectCompose, composeConfiguration, error) {
