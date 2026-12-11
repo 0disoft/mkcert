@@ -312,6 +312,17 @@ mkcert managed renew --state STATE --ca dev --project PROJECT_ID --apply
 
 Run `--apply` directly from a scheduler or CI job for one renewal pass. A project with reusable certificates needs zero new plans, artifacts, or Compose calls. When issuance is needed, the command returns the normal deployment plan ID and applies it, including file publication and live checks when configured. Use `managed resume --plan ID` or `managed rollback --plan ID` for a pending plan. While a CA rotation is in progress, the report includes `renewal.rotation_ca_sha256`. Use the regular deployment workflow for configuration-only changes and CA rotation.
 
+For a shared CA, add `--all` to report or renew every registered project:
+
+```sh
+mkcert managed renew --state STATE --ca dev --all --check --parallel 2
+mkcert managed renew --state STATE --ca dev --all --apply
+```
+
+`renewal.projects` lists results in project ID order, with each project's certificate decisions and plan ID when applicable. The read-only check reports all projects using up to `--parallel` concurrent assessments. Any error takes precedence over exit code `3`. Apply processes one project at a time and stops at the first failure or pending approval. Completed projects stay committed, and later projects are marked `not_run`. Resolve a pending plan with `resume` or `rollback`, then run the batch again to reassess the current state.
+
+Add `--require-external-tls` to renewal apply to require approval on each deployment created by that run. A project that needs renewal must have an `external_tls` check for this mode. Exit code `4` identifies the waiting plan.
+
 ### Unregister a project and prune deployments
 
 Remove the project's Compose containers or retire its file consumers before unregistering it. For a deployed file-only project or an older Compose deployment without Docker engine records, use `--confirm-inactive` after retiring its consumers. Running and stopped Compose containers, bind mounts on the inspected engine, pending plans, and CA rotation can block unregistering.
@@ -363,9 +374,11 @@ mk export-ca --overlap --out dev-roots.pem
 mk activate-ca
 mk plan
 mk apply --plan DEPLOY_PLAN_ID
-mk plan --operation retire
+mk plan --operation retire --parallel 2
 mk apply --plan RETIRE_PLAN_ID
 ```
+
+With a shared CA, retirement checks up to `--parallel` projects at a time (1–4, default 2) and reports the results in project ID order under `project_checks`. It rechecks configuration and evidence after the live checks and removes trust entries sequentially.
 
 To require signed TLS verification from an external CI runner or remote host before retirement:
 

@@ -343,6 +343,8 @@ func requireDeploymentProofs(p managedPlan, config managedProject, authority str
 
 func (s managedStore) requireExternalProofs(state managedAuthority, p managedPlan, scopes []managedPlan) error {
 	now := time.Now().UTC()
+	var earliest time.Time
+	var firstExpiring string
 	for _, scope := range scopes {
 		input, err := s.checkedPlanProject(state, scope)
 		if err != nil {
@@ -356,10 +358,18 @@ func (s managedStore) requireExternalProofs(state managedAuthority, p managedPla
 			if deployment == nil {
 				return fmt.Errorf("external TLS check %s/%s has no deployed artifact", scope.Project, check.ID)
 			}
-			if err := validateExternalEvidence(p.Evidence[scope.Project+"/"+check.ID], p, scope, check, *deployment, state.ID, now); err != nil {
+			id := scope.Project + "/" + check.ID
+			evidence := p.Evidence[id]
+			if err := validateExternalEvidence(evidence, p, scope, check, *deployment, state.ID, now); err != nil {
 				return err
 			}
+			if expires := evidence.Challenge.Expires; earliest.IsZero() || expires.Before(earliest) {
+				earliest, firstExpiring = expires, id
+			}
 		}
+	}
+	if !earliest.IsZero() && !time.Now().Before(earliest) {
+		return fmt.Errorf("external TLS proof for %s expired during retirement verification", firstExpiring)
 	}
 	return nil
 }

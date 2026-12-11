@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -184,9 +185,146 @@ func TestManagedRenewalSelectsProjectAndBlocksDuringRotation(t *testing.T) {
 
 func TestManagedRenewalRequiresExplicitMode(t *testing.T) {
 	base := []string{"renew", "--state", "state", "--ca", "dev"}
-	for _, flags := range [][]string{nil, {"--check", "--apply"}} {
+	for _, flags := range [][]string{
+		nil, {"--check", "--apply"}, {"--check", "--all", "--project", "alpha"}, {"--check", "--require-external-tls"},
+	} {
 		if _, err := parseManagedCommand(slices.Concat(base, flags), io.Discard); err == nil {
 			t.Fatalf("renewal accepted ambiguous mode %v", flags)
 		}
+	}
+}
+
+func TestManagedRenewAllChecksAndAppliesSequentially(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	call, ok := managedTestCLI(t, state, nil)
+	ok("init", "--ecdsa")
+	path := func(id string) string { return filepath.Join(dir, id+".json") }
+	config := func(id, name string) {
+		t.Helper()
+		project := managedProject{Version: 6, ID: id, CA: "dev", FileTarget: id + "-files",
+			Certificates: []managedCertificate{{ID: "web", Names: []string{name}, ECDSA: true}}}
+		if err := writeCAState(path(id), project); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"gamma", "beta", "alpha"} {
+		config(id, "localhost")
+		ok("register", "--config", path(id))
+	}
+	store, err := openManagedStore(state, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := filepath.Join(store.dir, "authority.json")
+	before := readTestFile(t, authority)
+	checked, err := call("renew", "--all", "--check", "--parallel", "2")
+	if !errors.Is(err, errProjectNeedsIssuance) || checked.Renewal.Status != "renewal_needed" || checked.PlanID != "" {
+		t.Fatalf("checks did not report required issuance: %+v, %v", checked, err)
+	}
+	for i, id := range []string{"alpha", "beta", "gamma"} {
+		if len(checked.Renewal.Projects) != 3 {
+			t.Fatalf("expected exactly three ordered check results: %+v", checked.Renewal)
+		}
+		row := checked.Renewal.Projects[i]
+		if row.Project != id || row.Status != "renewal_needed" || len(row.Certificates) != 1 || row.Certificates[0].Action != "create" {
+			t.Fatalf("incorrect check result for %s: %+v", id, row)
+		}
+	}
+	config("gamma", "unregistered.localhost")
+	checked, err = call("renew", "--all", "--check")
+	if err == nil || errors.Is(err, errProjectNeedsIssuance) || checked.Renewal.Projects[2].Status != "failed" ||
+		checked.Renewal.Projects[0].Status != "renewal_needed" || !bytes.Equal(before, readTestFile(t, authority)) {
+		t.Fatalf("failed assessment hid other decisions or changed state: %+v, %v", checked, err)
+	}
+	for _, path := range []string{filepath.Join(store.dir, "plans"), filepath.Join(dir, "alpha-files")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("check wrote %s: %v", path, err)
+		}
+	}
+
+	part, err := call("renew", "--all", "--apply")
+	rows := part.Renewal.Projects
+	if err == nil || rows[0].Status != "applied" || rows[1].Status != "applied" || rows[2].Status != "failed" ||
+		part.State.Revision != checked.State.Revision+2 || part.State.Pending != "" || part.State.project("gamma").Deployment != nil {
+		t.Fatalf("expected two committed renewals before the failure: %+v, %v", part, err)
+	}
+	for i, row := range rows[:2] {
+		p, err := store.loadPlan(row.PlanID)
+		if err != nil || p.Revision != checked.State.Revision+uint64(i) || p.Phase != "complete" {
+			t.Fatalf("plan for %s did not use the latest authority revision: %+v, %v", row.Project, p, err)
+		}
+	}
+	config("gamma", "localhost")
+	done := ok("renew", "--all", "--apply")
+	rows = done.Renewal.Projects
+	if rows[0].Status != "up_to_date" || rows[0].PlanID != "" || rows[1].Status != "up_to_date" ||
+		rows[1].PlanID != "" || rows[2].Status != "applied" || done.State.Revision != part.State.Revision+1 {
+		t.Fatalf("retry replaced already completed work: %+v", done)
+	}
+	allCurrent := ok("renew", "--all", "--check")
+	if allCurrent.State.Revision != done.State.Revision || allCurrent.Renewal.Status != "complete" {
+		t.Fatalf("all projects should now be current: %+v", allCurrent)
+	}
+}
+
+func TestManagedRenewAllStopsForExternalEvidence(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	call, ok := managedTestCLI(t, state, nil)
+	ok("init", "--ecdsa")
+	runtime := newManagedTLSTestService(t)
+	key := filepath.Join(dir, "verifier.key")
+	verifier, err := invokeManaged(t, nil, "verifier-keygen", "--out", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := "localhost"
+	for _, id := range []string{"beta", "alpha"} {
+		project := managedProject{Version: 6, ID: id, CA: "dev", FileTarget: id + "-files",
+			Certificates: []managedCertificate{{ID: "web", Names: []string{host}, ECDSA: true}},
+			Checks: []managedCheck{{ID: "remote", Kind: "external_tls", Certificate: "web", Address: runtime.address,
+				ServerName: &host, VerifierKey: verifier.VerifierKey}}}
+		path := filepath.Join(dir, id+".json")
+		if err := writeCAState(path, project); err != nil {
+			t.Fatal(err)
+		}
+		ok("register", "--config", path)
+	}
+	wait, err := call("renew", "--all", "--apply", "--require-external-tls")
+	if !errors.Is(err, errManagedExternalVerificationRequired) || wait.Renewal.Status != managedAwaitingExternal ||
+		wait.Project != "alpha" || wait.PlanID == "" || wait.State.Pending != wait.PlanID ||
+		wait.Renewal.Projects[0].PlanID != wait.PlanID || wait.Renewal.Projects[1].Status != "not_run" {
+		t.Fatalf("batch crossed the external approval boundary: %+v, %v", wait, err)
+	}
+	blocked, err := call("renew", "--all", "--check")
+	if !errors.Is(err, errManagedExternalVerificationRequired) || blocked.PlanID != wait.PlanID ||
+		blocked.Renewal.Projects[0].Status != managedAwaitingExternal || blocked.Renewal.Projects[1].Status != "not_run" {
+		t.Fatalf("retry did not report the existing approval boundary: %+v, %v", blocked, err)
+	}
+	store, err := openManagedStore(state, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.publish(store.certificateOutput(wait.Plan.Deployment.Artifact, "web")); err != nil {
+		t.Fatal(err)
+	}
+	challenge, proof := filepath.Join(dir, "challenge.json"), filepath.Join(dir, "proof.json")
+	ok("challenge", "--plan", wait.PlanID, "--project", "alpha", "--check", "remote", "--out", challenge)
+	if _, err := invokeManaged(t, nil, "attest", "--challenge", challenge, "--key", key, "--out", proof); err != nil {
+		t.Fatal(err)
+	}
+	ok("submit", "--plan", wait.PlanID, "--proof", proof)
+	done := ok("resume", "--plan", wait.PlanID)
+	wait, err = call("renew", "--all", "--apply", "--require-external-tls")
+	if !errors.Is(err, errManagedExternalVerificationRequired) || wait.Project != "beta" ||
+		wait.Renewal.Projects[0].Status != "up_to_date" || wait.Renewal.Projects[1].Status != managedAwaitingExternal ||
+		wait.Plan.Revision != done.State.Revision {
+		t.Fatalf("batch failed to continue from the approved deployment: %+v, %v", wait, err)
+	}
+	reverted := ok("rollback", "--plan", wait.PlanID)
+	if reverted.State.Pending != "" || reverted.State.project("alpha").Deployment.Artifact != done.State.project("alpha").Deployment.Artifact ||
+		reverted.State.project("beta").Deployment != nil {
+		t.Fatalf("rolling back the waiting project affected a completed project: %+v", reverted)
 	}
 }

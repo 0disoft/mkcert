@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -10,6 +11,16 @@ type managedRenewalReport struct {
 	Mode         string                      `json:"mode"`
 	Status       string                      `json:"status"`
 	RotationCA   string                      `json:"rotation_ca_sha256,omitempty"`
+	Certificates []managedRenewalCertificate `json:"certificates,omitempty"`
+	Projects     []managedRenewalProject     `json:"projects,omitempty"`
+}
+
+type managedRenewalProject struct {
+	Project      string                      `json:"project_id"`
+	Status       string                      `json:"status"`
+	PlanID       string                      `json:"plan_id,omitempty"`
+	Phase        string                      `json:"phase,omitempty"`
+	Detail       string                      `json:"detail,omitempty"`
 	Certificates []managedRenewalCertificate `json:"certificates,omitempty"`
 }
 
@@ -22,18 +33,44 @@ type managedRenewalCertificate struct {
 	RenewalWindowStart *time.Time `json:"renewal_window_start,omitempty"`
 }
 
-func (c managedCommand) beginRenewalReport(state managedAuthority, report *managedReport) error {
+func (s managedStore) beginRenewalReport(c managedCommand, state managedAuthority, report *managedReport) error {
 	renewal := &managedRenewalReport{Mode: "check", Status: "failed"}
 	if c.apply {
 		renewal.Mode = "apply"
 	}
 	report.Renewal = renewal
-	if c.project != "" {
+	if c.allProjects {
+		report.Project = ""
+		for _, project := range state.projectIDs() {
+			renewal.Projects = append(renewal.Projects, managedRenewalProject{Project: project, Status: "not_run"})
+		}
+	} else if c.project != "" {
 		report.Project = c.project
 	}
 	if state.Pending != "" {
 		report.PlanID, report.Phase, report.Reason = state.Pending, "blocked", "pending_plan"
 		renewal.Status = "blocked"
+		if c.allProjects {
+			if pending, err := s.loadPlan(state.Pending); err == nil {
+				report.Project = pending.Project
+				waiting := pending.Phase == managedAwaitingExternal
+				for i := range renewal.Projects {
+					row := &renewal.Projects[i]
+					if row.Project == pending.Project {
+						row.PlanID, row.Phase, row.Status = pending.ID, pending.Phase, "blocked"
+						if waiting {
+							row.Status = managedAwaitingExternal
+						}
+						break
+					}
+				}
+				if waiting {
+					report.Phase, renewal.Status = managedAwaitingExternal, managedAwaitingExternal
+					return fmt.Errorf("%w; resolve pending plan %s with managed resume or rollback",
+						errManagedExternalVerificationRequired, state.Pending)
+				}
+			}
+		}
 		return fmt.Errorf("resolve pending plan %s with managed resume or rollback", state.Pending)
 	}
 	if state.Next != "" || state.Previous != "" {
@@ -48,14 +85,83 @@ func (c managedCommand) beginRenewalReport(state managedAuthority, report *manag
 }
 
 func (s managedStore) renew(ctx context.Context, run composeCommand, state *managedAuthority, c managedCommand, report *managedReport) error {
-	if err := c.beginRenewalReport(*state, report); err != nil {
+	if err := s.beginRenewalReport(c, *state, report); err != nil {
 		return err
 	}
-	renewal := report.Renewal
+	if c.allProjects {
+		return s.renewProjects(ctx, run, state, c, report)
+	}
 	project, err := selectManagedDeploymentProject(state.projectIDs(), c.project)
 	if err != nil {
 		return err
 	}
+	return s.renewProject(ctx, run, state, c, project, report)
+}
+
+func (s managedStore) renewProjects(ctx context.Context, run composeCommand, state *managedAuthority, c managedCommand, report *managedReport) error {
+	renewal := report.Renewal
+	if len(renewal.Projects) == 0 {
+		return fmt.Errorf("register a managed project first")
+	}
+	results := make([]error, len(renewal.Projects))
+	runProject := func(i int) {
+		row := &renewal.Projects[i]
+		item := managedReport{Phase: "failed", Renewal: &managedRenewalReport{Status: "failed"}}
+		err := s.renewProject(ctx, run, state, c, row.Project, &item)
+		row.Status, row.PlanID, row.Phase = item.Renewal.Status, item.PlanID, item.Phase
+		row.Certificates = item.Renewal.Certificates
+		if err == nil || errors.Is(err, errProjectNeedsIssuance) {
+			row.Phase = "complete"
+		} else {
+			row.Status, row.Detail = "failed", err.Error()
+			if errors.Is(err, errManagedExternalVerificationRequired) {
+				row.Status = managedAwaitingExternal
+			}
+		}
+		results[i] = err
+		if c.apply && (item.PlanID != "" || err != nil) {
+			report.Project, report.PlanID, report.Plan, report.Phase = row.Project, item.PlanID, item.Plan, row.Phase
+		}
+	}
+	if c.apply {
+		for i := range renewal.Projects {
+			if err := ctx.Err(); err != nil {
+				report.Phase = "failed"
+				return err
+			}
+			runProject(i)
+			if err := results[i]; err != nil {
+				renewal.Status = renewal.Projects[i].Status
+				return fmt.Errorf("project %q: %w", renewal.Projects[i].Project, err)
+			}
+		}
+	} else {
+		managedParallelChecks(ctx, len(renewal.Projects), c.parallel, runProject)
+		var failures []error
+		needed := false
+		for i, err := range results {
+			switch {
+			case errors.Is(err, errProjectNeedsIssuance):
+				needed = true
+			case err != nil:
+				failures = append(failures, fmt.Errorf("project %q: %w", renewal.Projects[i].Project, err))
+			}
+		}
+		if err := errors.Join(append(failures, ctx.Err())...); err != nil {
+			return err
+		}
+		if needed {
+			report.Phase, report.Reason = "complete", "renewal_needed"
+			renewal.Status = "renewal_needed"
+			return errProjectNeedsIssuance
+		}
+	}
+	renewal.Status = "complete"
+	return nil
+}
+
+func (s managedStore) renewProject(ctx context.Context, run composeCommand, state *managedAuthority, c managedCommand, project string, report *managedReport) error {
+	renewal := report.Renewal
 	report.Project = project
 	input, err := s.registeredProject(*state, project)
 	if err != nil {
@@ -92,10 +198,13 @@ func (s managedStore) renew(ctx context.Context, run composeCommand, state *mana
 		report.Phase, report.Reason = "complete", "renewal_needed"
 		return errProjectNeedsIssuance
 	}
-	if err := s.plan(ctx, run, *state, "deploy", project, c.timeout, c.parallel, false, report); err != nil {
+	if err := s.plan(ctx, run, *state, "deploy", project, c.timeout, c.parallel, c.requireExternalTLS, report); err != nil {
 		return err
 	}
 	if err := s.runPlan(ctx, run, state, report.PlanID, "apply", report); err != nil {
+		if errors.Is(err, errManagedExternalVerificationRequired) {
+			renewal.Status = managedAwaitingExternal
+		}
 		return err
 	}
 	renewal.Status = "applied"

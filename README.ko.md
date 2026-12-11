@@ -298,6 +298,17 @@ mkcert managed renew --state STATE --ca dev --project PROJECT_ID --apply
 
 스케줄러나 CI에서 `--apply`를 실행하면 한 번만 갱신을 시도합니다. 모두 재사용할 수 있으면 새 계획, 산출물, Compose 호출이 생기지 않습니다. 발급이 필요하면 기존 관리형 배포 절차를 실행합니다. 진행 중인 계획은 출력된 `plan_id`로 `resume` 또는 `rollback`할 수 있습니다. CA 교체 중에는 `renewal.rotation_ca_sha256`이 반환됩니다. 구성만 바꾸거나 CA 교체로 인한 배포가 필요하면 기존 `plan`과 `apply` 절차를 사용합니다.
 
+공유 CA에 등록된 모든 프로젝트를 확인하거나 갱신하려면 `--all`을 사용합니다.
+
+```sh
+mkcert managed renew --state STATE --ca dev --all --check --parallel 2
+mkcert managed renew --state STATE --ca dev --all --apply
+```
+
+`renewal.projects`에 프로젝트 ID 순으로 인증서별 판단과 생성된 계획 ID가 표시됩니다. 읽기 전용 확인은 최대 `--parallel`개 프로젝트를 동시에 검사합니다. 확인 도중 오류가 있으면 종료 코드 `1`을 반환합니다. 적용은 프로젝트를 순차 처리하다가 첫 실패나 승인 대기에서 멈춥니다. 완료한 프로젝트는 유지되며 후속 항목은 `not_run`으로 표시됩니다. `resume` 또는 `rollback`으로 대기 중인 계획을 처리한 뒤 일괄 실행을 반복하면 현재 상태를 다시 확인합니다.
+
+갱신 적용에 `--require-external-tls`를 추가하면 실행 중 생성되는 각 배포에 외부 승인이 필요합니다. 이 모드에서 갱신이 필요한 프로젝트에는 `external_tls` 검사가 있어야 합니다. 승인 대기 시 종료 코드 `4`와 계획 ID를 반환합니다.
+
 ### 프로젝트 등록 해제와 배포 산출물 정리
 
 등록을 해제하기 전에 프로젝트의 Compose 컨테이너를 제거하거나 인증서 파일을 사용하는 앱을 종료합니다. 파일로만 배포한 프로젝트나 Docker 엔진 기록이 없는 기존 Compose 배포는 소비자 종료를 확인한 후 `--confirm-inactive`를 사용합니다. 실행 중이거나 중지된 Compose 컨테이너, 검사한 엔진의 바인드 마운트, 진행 중인 계획이나 CA 교체가 등록 해제를 막을 수 있습니다.
@@ -349,9 +360,11 @@ mk export-ca --overlap --out dev-roots.pem
 mk activate-ca
 mk plan
 mk apply --plan DEPLOY_PLAN_ID
-mk plan --operation retire
+mk plan --operation retire --parallel 2
 mk apply --plan RETIRE_PLAN_ID
 ```
+
+공유 CA를 폐기할 때는 최대 `--parallel`개 프로젝트를 동시에 확인합니다. 허용 범위는 1~4이며 기본값은 2입니다. `project_checks`에는 프로젝트 ID 순으로 결과가 표시됩니다. 실제 서비스 검사 후 구성과 증거를 다시 확인하고 신뢰 항목을 순차 제거합니다.
 
 폐기 전 외부 CI 러너나 원격 호스트의 서명된 TLS 검증을 필수로 요구하려면:
 

@@ -21,7 +21,7 @@ const managedUsage = `Managed projects (v2):
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
   mkcert managed unregister --state DIR --ca ID --project ID [--confirm-inactive] [--timeout DURATION]
   mkcert managed prune --state DIR --ca ID [--apply] [--timeout DURATION]
-  mkcert managed renew --state DIR --ca ID [--project ID] (--check | --apply) [--timeout DURATION] [--parallel N]
+  mkcert managed renew --state DIR --ca ID [--project ID | --all] (--check | --apply) [--timeout DURATION] [--parallel N] [--require-external-tls]
   mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N] [--require-external-tls]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
   mkcert managed rollback --state DIR --ca ID --plan ID --group ID
@@ -44,6 +44,7 @@ type managedCommand struct {
 	operation, planID, stores, generation                         string
 	overlap, ecdsa, checkCompose                                  bool
 	confirmInactive, apply, renewCheck                            bool
+	allProjects                                                   bool
 	requireExternalTLS                                            bool
 	timeout                                                       time.Duration
 	parallel                                                      int
@@ -75,11 +76,12 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.BoolVar(&c.confirmInactive, "confirm-inactive", false, "confirm consumers outside the observed Docker engine have been retired")
 	flags.BoolVar(&c.apply, "apply", false, "apply the requested changes")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
-	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent deployment groups")
+	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent checks or deployment groups")
 	flags.BoolVar(&c.requireExternalTLS, "require-external-tls", false, "require signed external TLS checks before completing a deployment")
 	flags.StringVar(&c.group, "group", "", "deployment group ID")
 	if c.action == "renew" {
 		flags.BoolVar(&c.renewCheck, "check", false, "report renewal decisions without applying them")
+		flags.BoolVar(&c.allProjects, "all", false, "select every registered project")
 	} else {
 		flags.StringVar(&c.check, "check", "", "external check ID")
 	}
@@ -100,7 +102,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"register":        {"config", "legacy"},
 		"unregister":      {"project", "confirm-inactive", "timeout"},
 		"prune":           {"apply", "timeout"},
-		"renew":           {"project", "check", "apply", "timeout", "parallel"},
+		"renew":           {"project", "all", "check", "apply", "timeout", "parallel", "require-external-tls"},
 		"plan":            {"project", "operation", "timeout", "parallel", "require-external-tls"},
 		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
 		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
@@ -133,8 +135,8 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			err = fmt.Errorf("managed validate --timeout requires --compose")
 		case f.Name == "group" && !managedID.MatchString(c.group):
 			err = fmt.Errorf("invalid deploy group ID")
-		case f.Name == "parallel" && c.operation == "retire":
-			err = fmt.Errorf("--parallel is only available for deployment plans")
+		case f.Name == "project" && c.action == "renew" && c.allProjects:
+			err = fmt.Errorf("renew --all cannot be combined with --project")
 		}
 	})
 	if err != nil {
@@ -164,6 +166,9 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 	case "renew":
 		if c.renewCheck == c.apply {
 			return fmt.Errorf("renew requires exactly one of --check and --apply")
+		}
+		if c.requireExternalTLS && !c.apply {
+			return fmt.Errorf("renew --require-external-tls requires --apply")
 		}
 		if c.project != "" && !managedID.MatchString(c.project) {
 			return fmt.Errorf("--project must be a lowercase identifier")
@@ -304,7 +309,7 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 			// can identify a plan held by another process even after a lock timeout.
 			if snapshot, readErr := store.load(); readErr == nil {
 				report.State = &snapshot
-				return errors.Join(err, c.beginRenewalReport(snapshot, report))
+				return errors.Join(err, store.beginRenewalReport(c, snapshot, report))
 			}
 		}
 		return err

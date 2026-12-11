@@ -144,10 +144,7 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 	ids := state.projectIDs()
 	p := managedPlan{
 		Version: 1, ID: newOperationID(), Kind: kind, Phase: "planned", Revision: state.Revision,
-		Current: state.Current, OldCA: state.Previous, Timeout: timeout,
-	}
-	if kind == "deploy" {
-		p.Parallel = parallel
+		Current: state.Current, OldCA: state.Previous, Timeout: timeout, Parallel: parallel,
 	}
 	switch {
 	case kind == "retire" && len(ids) > 1:

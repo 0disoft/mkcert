@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestManagedRetiresSharedCAOnlyAfterEveryRegisteredProject(t *testing.T) {
@@ -24,17 +29,31 @@ func TestManagedRetiresSharedCAOnlyAfterEveryRegisteredProject(t *testing.T) {
 	type projectEndpointFixture struct {
 		config string
 		slot   *atomic.Pointer[tls.Certificate]
+		hook   *atomic.Pointer[func() error]
+	}
+	verifierPath := filepath.Join(dir, "verifier.key")
+	verifier, err := generateManagedVerifier(verifierPath)
+	if err != nil {
+		t.Fatal(err)
 	}
 	register := func(id string) projectEndpointFixture {
 		t.Helper()
 		slot := &atomic.Pointer[tls.Certificate]{}
+		hook := &atomic.Pointer[func() error]{}
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		server := &http.Server{}
 		go server.Serve(tls.NewListener(listener, &tls.Config{
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return slot.Load(), nil },
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if f := hook.Load(); f != nil {
+					if err := (*f)(); err != nil {
+						return nil, err
+					}
+				}
+				return slot.Load(), nil
+			},
 		}))
 		t.Cleanup(func() { _ = server.Close(); _ = listener.Close() })
 		host := "localhost"
@@ -43,12 +62,16 @@ func TestManagedRetiresSharedCAOnlyAfterEveryRegisteredProject(t *testing.T) {
 			Certificates: []managedCertificate{{ID: "web", Names: []string{host}, ECDSA: true}},
 			Checks:       []managedCheck{{ID: "web-tls", Kind: "tls", Certificate: "web", Address: listener.Addr().String(), ServerName: &host}},
 		}
+		if id == "gamma" {
+			config.Checks = append(config.Checks, managedCheck{ID: "remote", Kind: "external_tls", Certificate: "web",
+				Address: listener.Addr().String(), ServerName: &host, VerifierKey: verifier})
+		}
 		path := filepath.Join(dir, id+".json")
 		if err := writeCAState(path, config); err != nil {
 			t.Fatal(err)
 		}
 		ok("register", "--config", path)
-		return projectEndpointFixture{config: path, slot: slot}
+		return projectEndpointFixture{config: path, slot: slot, hook: hook}
 	}
 	load := func(d *managedDeployment, fixture projectEndpointFixture) {
 		t.Helper()
@@ -107,14 +130,116 @@ func TestManagedRetiresSharedCAOnlyAfterEveryRegisteredProject(t *testing.T) {
 	}
 	deploy("gamma", third)
 	current := ok("status").State
-	p := ok("plan", "--operation", "retire")
+	p := ok("plan", "--operation", "retire", "--parallel", "2", "--timeout", "6s")
+	prove := func() managedReport {
+		t.Helper()
+		proofDir := t.TempDir()
+		challenge, proof := filepath.Join(proofDir, "challenge.json"), filepath.Join(proofDir, "proof.json")
+		ok("challenge", "--plan", p.PlanID, "--project", "gamma", "--check", "remote", "--out", challenge)
+		if _, err := invokeManaged(t, nil, "attest", "--challenge", challenge, "--key", verifierPath, "--out", proof); err != nil {
+			t.Fatal(err)
+		}
+		return ok("submit", "--plan", p.PlanID, "--proof", proof)
+	}
+	prove()
+	load(initial.project("alpha").Deployment, first)
 	load(initial.project("beta").Deployment, second)
 	blocked, err := call("apply", "--plan", p.PlanID)
-	if err == nil || len(blocked.Projects) != 2 || blocked.Projects[1].Project != "beta" ||
-		blocked.Projects[1].Detail == "" || blocked.State.Previous != old {
+	if err == nil || len(blocked.Projects) != 3 || blocked.Projects[0].Project != "alpha" || blocked.Projects[0].Detail == "" ||
+		blocked.Projects[1].Project != "beta" || blocked.Projects[1].Detail == "" ||
+		blocked.Projects[2].Project != "gamma" || blocked.Projects[2].TLS == nil || blocked.Projects[2].TLS.Status != "verified" ||
+		blocked.State.Previous != old || blocked.Phase != "planned" || blocked.Trust != nil {
 		t.Fatalf("retirement crossed a failed member: %+v, %v", blocked, err)
 	}
+	load(current.project("alpha").Deployment, first)
 	load(current.project("beta").Deployment, second)
+
+	// While both read-only checks are inside their TLS handshakes, change the
+	// first project's configuration, after it was checked for the first time.
+	firstManifest := readTestFile(t, first.config)
+	alphaStarted, betaStarted := make(chan struct{}, 1), make(chan struct{}, 1)
+	rendezvous := func(project, peer chan struct{}) error {
+		project <- struct{}{}
+		select {
+		case <-peer:
+			return nil
+		case <-time.After(2 * time.Second):
+			return errors.New("TLS checks did not overlap")
+		}
+	}
+	alphaProbe := sync.OnceValue(func() error {
+		if err := rendezvous(alphaStarted, betaStarted); err != nil {
+			return err
+		}
+		return os.WriteFile(first.config, []byte("{}"), 0600)
+	})
+	betaProbe := sync.OnceValue(func() error { return rendezvous(betaStarted, alphaStarted) })
+	first.hook.Store(&alphaProbe)
+	second.hook.Store(&betaProbe)
+	drift, err := call("resume", "--plan", p.PlanID)
+	first.hook.Store(nil)
+	second.hook.Store(nil)
+	if err == nil || !strings.Contains(err.Error(), "alpha") || drift.Trust != nil || drift.Phase != "planned" ||
+		drift.State.Previous != old || len(drift.Projects) != 3 || drift.Projects[0].TLS == nil || drift.Projects[0].TLS.Status != "verified" ||
+		drift.Projects[1].TLS == nil || drift.Projects[1].TLS.Status != "verified" {
+		t.Fatalf("concurrent health checks did not complete before drift blocked removal: %+v, %v", drift, err)
+	}
+	if err := os.WriteFile(first.config, firstManifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelDuringProbe := func() error {
+		cancel()
+		return nil
+	}
+	first.hook.Store(&cancelDuringProbe)
+	command := managedCommand{action: "resume", root: root, authority: "dev", planID: p.PlanID}
+	var canceled managedReport
+	err = command.execute(ctx, nil, nil, &canceled)
+	first.hook.Store(nil)
+	if !errors.Is(err, context.Canceled) || canceled.Trust != nil || canceled.Phase != "planned" || canceled.State.Previous != old {
+		t.Fatalf("cancellation crossed into trust removal: %+v, %v", canceled, err)
+	}
+
+	// A valid signed observation can expire while the project probes are
+	// running. Age the stored fixture and re-sign it with the enrolled test key.
+	withProof, err := store.loadPlan(p.PlanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signer managedVerifierSecret
+	if err := readCAState(verifierPath, &signer); err != nil {
+		t.Fatal(err)
+	}
+	evidence := withProof.Evidence["gamma/remote"]
+	expires := time.Now().UTC().Add(3 * time.Second)
+	evidence.Challenge.Expires = expires
+	evidence.Challenge.Issued = expires.Add(-managedChallengeLifetime)
+	evidence.Proof.Observation.Challenge = evidence.Challenge
+	evidence.Proof.Observation.At = evidence.Challenge.Issued
+	message, err := evidence.Proof.Observation.signingBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence.Proof.Signature = ed25519.Sign(ed25519.NewKeyFromSeed(signer.Seed), message)
+	withProof.Evidence["gamma/remote"] = evidence
+	if err := store.savePlan(&withProof); err != nil {
+		t.Fatal(err)
+	}
+	waitForExpiry := func() error {
+		<-time.After(time.Until(expires))
+		return nil
+	}
+	first.hook.Store(&waitForExpiry)
+	expired, err := call("resume", "--plan", p.PlanID)
+	first.hook.Store(nil)
+	if err == nil || !strings.Contains(err.Error(), "expired") || expired.Trust != nil || expired.Phase != "planned" ||
+		expired.State.Previous != old || len(expired.Projects) != 3 || expired.Projects[0].TLS == nil || expired.Projects[0].TLS.Status != "verified" {
+		t.Fatalf("expired proof crossed into trust removal: %+v, %v", expired, err)
+	}
+	prove()
 	retired := ok("resume", "--plan", p.PlanID)
 	if retired.State.Previous != "" || retired.State.Current != next ||
 		!slices.Contains(retired.State.History, old) || len(retired.Plan.Proofs) != 3 {

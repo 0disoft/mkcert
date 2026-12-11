@@ -24,38 +24,69 @@ func (s managedStore) applyRetirementPlan(ctx context.Context, run composeComman
 	if err != nil {
 		return err
 	}
-	for _, scope := range scopes {
-		var check managedReport
-		err := s.verifyRetirementProject(ctx, run, *state, scope, ca, &check)
-		if len(scopes) == 1 {
-			report.TLS, report.Node, report.Host = check.TLS, check.Node, check.Host
-		} else {
-			proof := managedProjectProof{Project: scope.Project, TLS: check.TLS, Node: check.Node, Host: check.Host}
-			if err != nil {
-				proof.Detail = err.Error()
-			}
-			report.Projects = append(report.Projects, proof)
-		}
-		if err != nil {
-			return fmt.Errorf("project %q: %w", scope.Project, err)
-		}
+	checks := make([]managedReport, len(scopes))
+	if len(scopes) > 1 {
+		report.Projects = make([]managedProjectProof, len(scopes))
 	}
-	// Recheck earlier members after the last project's network probes.
-	for _, scope := range scopes {
+	err = verifyRetirementScopes(ctx, scopes, p.Parallel, report.Projects, func(i int) error {
+		err := s.verifyRetirementProject(ctx, run, *state, scopes[i], ca, &checks[i])
+		if len(scopes) > 1 {
+			check, proof := &checks[i], &report.Projects[i]
+			proof.TLS, proof.Node, proof.Host = check.TLS, check.Node, check.Host
+		}
+		return err
+	})
+	if len(scopes) == 1 {
+		check := checks[0]
+		report.TLS, report.Node, report.Host = check.TLS, check.Node, check.Host
+	}
+	if err != nil {
+		return err
+	}
+	// Recheck the frozen configuration after all live probes have stopped.
+	if err := verifyRetirementScopes(ctx, scopes, p.Parallel, report.Projects, func(i int) error {
+		scope := scopes[i]
 		if _, err := s.checkedPlanProject(*state, scope); err != nil {
-			return fmt.Errorf("project %q: %w", scope.Project, err)
+			return err
 		}
-		if _, _, err := scope.checkedCompose(ctx, run); err != nil {
-			return fmt.Errorf("project %q: %w", scope.Project, err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
+		_, _, err := scope.checkedCompose(ctx, run)
+		return err
+	}); err != nil {
 		return err
 	}
 	if err := s.requireExternalProofs(*state, *p, scopes); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return s.removeManagedTrust(p, report)
+}
+
+func verifyRetirementScopes(ctx context.Context, scopes []managedPlan, parallel int, proofs []managedProjectProof, check func(int) error) error {
+	results := make([]error, len(scopes))
+	finished := make([]bool, len(scopes))
+	managedParallelChecks(ctx, len(scopes), parallel, func(i int) {
+		results[i] = check(i)
+		finished[i] = true
+	})
+	var failures []error
+	for i, scope := range scopes {
+		err := results[i]
+		if !finished[i] {
+			err = ctx.Err()
+		}
+		if len(proofs) > 0 {
+			proofs[i].Project = scope.Project
+			if err != nil {
+				proofs[i].Detail = err.Error()
+			}
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("project %q: %w", scope.Project, err))
+		}
+	}
+	return errors.Join(append(failures, ctx.Err())...)
 }
 
 func (s managedStore) verifyRetirementProject(ctx context.Context, run composeCommand, state managedAuthority, p managedPlan, ca *x509.Certificate, report *managedReport) error {
