@@ -427,9 +427,15 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 	}
 	if old.ComposeFile != "" {
 		if p.ComposeFile == "" {
-			return fmt.Errorf("restore the project's Compose configuration before rolling back its previous deployment")
+			baseline := managedPlan{
+				ComposeFile: old.ComposeFile, ComposeName: old.ComposeName, ComposeDigest: old.ComposeDigest, Timeout: p.Timeout,
+			}
+			compose, cfg, err = baseline.checkedCompose(ctx, run)
+			if err != nil {
+				return err
+			}
 		}
-		if old.ComposeName != p.ComposeName {
+		if old.ComposeName != compose.name {
 			return fmt.Errorf("previous deployment belongs to a different Compose project")
 		}
 		if err := s.convergeCompose(ctx, compose, old, config.Targets, old.Services, p.Timeout); err != nil {
