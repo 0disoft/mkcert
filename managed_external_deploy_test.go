@@ -171,7 +171,27 @@ func TestManagedExternalDeploymentRequiresEveryProofAndCanRollback(t *testing.T)
 	if err := attest(westChallenge, westProof); err != nil {
 		t.Fatal(err)
 	}
-	ok("submit", "--plan", plan.PlanID, "--proof", westProof)
+	acceptedWest := ok("submit", "--plan", plan.PlanID, "--proof", westProof)
+	reissuedChallenge, reissuedProof := filepath.Join(dir, "west-reissued.json"), filepath.Join(dir, "west-reissued-proof.json")
+	reissued := ok("challenge", "--plan", plan.PlanID, "--project", "app", "--check", "west", "--out", reissuedChallenge)
+	oldWest, newWest := acceptedWest.Plan.Evidence["app/west"], reissued.Plan.Evidence["app/west"]
+	if oldWest.Proof == nil || newWest.Proof != nil || newWest.Challenge.Nonce == oldWest.Challenge.Nonce ||
+		newWest.Challenge.Artifact != d.Artifact {
+		t.Fatalf("reissuing the challenge did not replace its accepted proof: %+v", newWest)
+	}
+	if _, err := call("submit", "--plan", plan.PlanID, "--proof", westProof); err == nil {
+		t.Fatal("proof for the superseded challenge was accepted")
+	}
+	waitingAgain, err := call("resume", "--plan", plan.PlanID)
+	if !errors.Is(err, errManagedExternalVerificationRequired) || !strings.Contains(err.Error(), "app/west") ||
+		waitingAgain.State == nil || waitingAgain.State.Pending != plan.PlanID || waitingAgain.State.Deployment == nil ||
+		waitingAgain.State.Deployment.Artifact != original.Artifact {
+		t.Fatalf("deployment did not wait for replacement evidence: %+v, %v", waitingAgain, err)
+	}
+	if err := attest(reissuedChallenge, reissuedProof); err != nil {
+		t.Fatal(err)
+	}
+	ok("submit", "--plan", plan.PlanID, "--proof", reissuedProof)
 	forced.Store(&oldPair)
 	regressed, err := call("resume", "--plan", plan.PlanID)
 	if err == nil || errors.Is(err, errManagedExternalVerificationRequired) ||
