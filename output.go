@@ -227,9 +227,10 @@ func inspectOutput(path string) (os.FileInfo, error) {
 }
 
 type outputFile struct {
-	path string
-	data []byte
-	mode os.FileMode
+	path    string
+	data    []byte
+	mode    os.FileMode
+	private bool
 }
 
 func writeFiles(outputs []outputFile) error {
@@ -350,6 +351,11 @@ func stageOutput(output outputFile) (string, error) {
 }
 
 func writeOutput(temp *os.File, output outputFile) error {
+	if output.private {
+		if err := restrictPrivateOutput(temp); err != nil {
+			return fmt.Errorf("restrict private output permissions: %w", err)
+		}
+	}
 	if _, err := temp.Write(output.data); err != nil {
 		return err
 	}

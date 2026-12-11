@@ -411,7 +411,7 @@ func migrateManagedProject(in, out, ca, project string) error {
 	if err != nil {
 		return err
 	}
-	return writeNewManagedFile(destination, append(data, '\n'), 0644)
+	return writeNewManagedFile(outputFile{path: destination, data: append(data, '\n'), mode: 0644})
 }
 
 func (s managedStore) seedManagedDeployment(ctx context.Context, run composeCommand, state managedAuthority, input managedProjectInput, legacy string) (*managedDeployment, error) {

@@ -115,11 +115,11 @@ func certificateFiles(out certificateOutput, cert []byte, ca *x509.Certificate, 
 		if err != nil {
 			return nil, fmt.Errorf("generate PKCS#12: %w", err)
 		}
-		return []outputFile{{out.file, bundle, 0600}}, nil
+		return []outputFile{{path: out.file, data: bundle, mode: 0600}}, nil
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
 	if out.format == formatCertificatePEM {
-		return []outputFile{{out.file, certPEM, 0644}}, nil
+		return []outputFile{{path: out.file, data: certPEM, mode: 0644}}, nil
 	}
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
@@ -127,9 +127,9 @@ func certificateFiles(out certificateOutput, cert []byte, ca *x509.Certificate, 
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	if out.format == formatCombinedPEM {
-		return []outputFile{{out.file, append(certPEM, keyPEM...), 0600}}, nil
+		return []outputFile{{path: out.file, data: append(certPEM, keyPEM...), mode: 0600}}, nil
 	}
-	return []outputFile{{out.file, certPEM, 0644}, {out.keyFile, keyPEM, 0600}}, nil
+	return []outputFile{{path: out.file, data: certPEM, mode: 0644}, {path: out.keyFile, data: keyPEM, mode: 0600}}, nil
 }
 
 func (m *mkcert) printHosts(hosts []string) {
@@ -371,8 +371,8 @@ func (m *mkcert) newCA() ([]byte, error) {
 	keyPath := filepath.Join(m.CAROOT, rootKeyName)
 	// Publish the key first so a published certificate always has its key.
 	if err := writeFilesWithRollback([]outputFile{
-		{keyPath, keyPEM, 0600},
-		{filepath.Join(m.CAROOT, rootName), certPEM, 0644},
+		{path: keyPath, data: keyPEM, mode: 0600, private: true},
+		{path: filepath.Join(m.CAROOT, rootName), data: certPEM, mode: 0644},
 	}, func() error {
 		// This runs only if our key was published and publishing the
 		// certificate failed. Leave any independently replaced key alone.

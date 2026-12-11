@@ -73,8 +73,8 @@ func writePolicyCA(t *testing.T, path string, start, expiry time.Time) {
 		t.Fatal(err)
 	}
 	if err := writeFiles([]outputFile{
-		{filepath.Join(path, rootName), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}), 0644},
-		{filepath.Join(path, rootKeyName), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600},
+		{path: filepath.Join(path, rootName), data: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}), mode: 0644},
+		{path: filepath.Join(path, rootKeyName), data: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), mode: 0600},
 	}); err != nil {
 		t.Fatal(err)
 	}

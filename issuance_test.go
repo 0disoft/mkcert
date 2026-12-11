@@ -251,8 +251,8 @@ func TestWriteFilesStagesAllOutputsBeforeReplacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := writeFiles([]outputFile{
-		{first, []byte("replacement"), 0644},
-		{filepath.Join(dir, "absent", "key.pem"), []byte("key"), 0600},
+		{path: first, data: []byte("replacement"), mode: 0644},
+		{path: filepath.Join(dir, "absent", "key.pem"), data: []byte("key"), mode: 0600},
 	})
 	if err == nil || string(readTestFile(t, first)) != "original" {
 		t.Fatalf("invalid output should leave the original file intact: %v", err)

@@ -515,7 +515,8 @@ func (s managedStore) beginRollback(ctx context.Context, run composeCommand, sta
 	return s.commitPlan(state, p)
 }
 
-func writeNewManagedFile(path string, data []byte, mode os.FileMode) error {
+func writeNewManagedFile(output outputFile) error {
+	path := output.path
 	unlock, err := lockPEMOutputs([]string{path})
 	if err != nil {
 		return err
@@ -527,5 +528,5 @@ func writeNewManagedFile(path string, data []byte, mode os.FileMode) error {
 		}
 		return err
 	}
-	return writeFiles([]outputFile{{path: path, data: data, mode: mode}})
+	return writeFiles([]outputFile{output})
 }

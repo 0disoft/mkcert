@@ -105,7 +105,7 @@ func writeManagedEvidenceFile(path string, value any, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	return writeNewManagedFile(path, append(data, '\n'), mode)
+	return writeNewManagedFile(outputFile{path: path, data: append(data, '\n'), mode: mode, private: mode == 0600})
 }
 
 func (c managedChallenge) validAt(now time.Time) bool {

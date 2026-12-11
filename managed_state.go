@@ -266,7 +266,7 @@ func (s managedStore) copyRoot(from, expected string, private bool) (string, err
 		if err != nil {
 			return "", err
 		}
-		files = append(files, outputFile{path: filepath.Join(tmp, rootKeyName), data: data, mode: 0600})
+		files = append(files, outputFile{path: filepath.Join(tmp, rootKeyName), data: data, mode: 0600, private: true})
 	}
 	if err := writeFiles(files); err != nil {
 		return "", err

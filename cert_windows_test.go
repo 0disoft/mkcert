@@ -49,3 +49,63 @@ func TestFailedCAPublicationRollsBackNewKey(t *testing.T) {
 		t.Fatalf("CA initialization could not be retried: %v", err)
 	}
 }
+
+func TestWindowsSigningKeysRestrictInheritedAccess(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;OICI;GR;;;AU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	permissions, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(parent, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, permissions, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertRestricted := func(t *testing.T, path string) {
+		t.Helper()
+		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bits, _, err := sd.Control()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bits&windows.SE_DACL_PROTECTED == 0 || strings.Contains(sd.String(), ";;;AU)") {
+			t.Fatalf("%s did not restrict inherited permissions", filepath.Base(path))
+		}
+	}
+	caDir := filepath.Join(parent, "caroot")
+	m := &mkcert{CAROOT: caDir, ecdsa: true}
+	if _, err := m.initializeCA(); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("legacy root", func(t *testing.T) { assertRestricted(t, filepath.Join(caDir, rootKeyName)) })
+	t.Run("imported root", func(t *testing.T) {
+		root := filepath.Join(parent, "state")
+		_, ok := managedTestCLI(t, root, nil)
+		r := ok("init", "--from-caroot", caDir)
+		store, err := openManagedStore(root, "dev", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRestricted(t, filepath.Join(store.keyDir(r.State.Current), rootKeyName))
+	})
+	t.Run("verifier", func(t *testing.T) {
+		path := filepath.Join(parent, "verifier.key")
+		if _, err := generateManagedVerifier(path); err != nil {
+			t.Fatal(err)
+		}
+		assertRestricted(t, path)
+	})
+}
