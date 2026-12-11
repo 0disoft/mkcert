@@ -440,6 +440,9 @@ func (s managedStore) seedManagedDeployment(ctx context.Context, run composeComm
 			return nil, err
 		}
 		d.ComposeFile, d.ComposeName, d.ComposeDigest, d.Services = input.composeFile, compose.name, compose.revision, services
+		if err := s.initializeArtifactOrigin(id); err != nil {
+			return nil, err
+		}
 	}
 	return d, s.saveArtifactManifest(id, input.config)
 }

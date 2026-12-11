@@ -18,12 +18,17 @@ import (
 
 func invokeManaged(t *testing.T, run composeCommand, args ...string) (managedReport, error) {
 	t.Helper()
+	return invokeManagedWithDocker(t, run, nil, args...)
+}
+
+func invokeManagedWithDocker(t *testing.T, run, docker composeCommand, args ...string) (managedReport, error) {
+	t.Helper()
 	command, err := parseCommand(append([]string{"managed"}, args...), &bytes.Buffer{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	runErr := command.managed.run(&out, run)
+	runErr := command.managed.run(&out, run, docker)
 	var result managedReport
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatalf("managed output %q: %v (%v)", out.Bytes(), err, runErr)

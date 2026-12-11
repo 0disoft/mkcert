@@ -17,7 +17,8 @@ import (
 const managedMarker = ".mkcert-managed-v2"
 
 type managedStore struct {
-	dir string
+	dir    string
+	docker *managedDocker
 }
 
 type managedAuthority struct {
@@ -41,31 +42,40 @@ type managedProjectState struct {
 	Deployment   *managedDeployment  `json:"deployment,omitempty"`
 }
 
-func (a managedAuthority) projectIDs() []string {
+func (a managedAuthority) projectRegistry() map[string]managedProjectState {
 	if a.Project != nil {
-		return []string{a.Project.ID}
+		return map[string]managedProjectState{a.Project.ID: {Registration: *a.Project, Deployment: a.Deployment}}
 	}
-	return slices.Sorted(maps.Keys(a.Projects))
+	return a.Projects
+}
+
+func (a managedAuthority) projectIDs() []string {
+	return slices.Sorted(maps.Keys(a.projectRegistry()))
 }
 
 func (a managedAuthority) project(id string) managedProjectState {
-	if a.Project != nil && a.Project.ID == id {
-		return managedProjectState{Registration: *a.Project, Deployment: a.Deployment}
-	}
-	return a.Projects[id]
+	return a.projectRegistry()[id]
 }
 
 func (a *managedAuthority) setProject(p managedProjectState) {
-	id := p.Registration.ID
-	if len(a.Projects) == 0 && (a.Project == nil || a.Project.ID == id) {
-		a.Project, a.Deployment = &p.Registration, p.Deployment
+	registry := a.projectRegistry()
+	if registry == nil {
+		registry = make(map[string]managedProjectState)
+	}
+	registry[p.Registration.ID] = p
+	a.setProjectRegistry(registry)
+}
+
+func (a *managedAuthority) setProjectRegistry(registry map[string]managedProjectState) {
+	// Keep the original wire formats for clients that read authority.json or status.
+	a.Project, a.Deployment, a.Projects = nil, nil, nil
+	if len(registry) > 1 {
+		a.Projects = registry
 		return
 	}
-	if a.Projects == nil {
-		a.Projects = map[string]managedProjectState{a.Project.ID: a.project(a.Project.ID)}
-		a.Project, a.Deployment = nil, nil
+	for _, project := range registry {
+		a.Project, a.Deployment = &project.Registration, project.Deployment
 	}
-	a.Projects[id] = p
 }
 
 type managedRegistration struct {

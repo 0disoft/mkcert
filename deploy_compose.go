@@ -19,7 +19,11 @@ var composeServiceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 type composeCommand func(ctx context.Context, dir string, args ...string) ([]byte, error)
 
 func runDockerCompose(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "docker", append([]string{"compose"}, args...)...)
+	return runDocker(ctx, dir, append([]string{"compose"}, args...)...)
+}
+
+func runDocker(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) != 0 {

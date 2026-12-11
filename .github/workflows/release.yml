@@ -79,7 +79,7 @@ jobs:
           MKCERT_TEST_DISPOSABLE_TRUST: ${{ runner.os == 'macOS' && '1' || '0' }}
           MKCERT_TEST_JAVA_TRUST: ${{ runner.os == 'Windows' && '1' || '0' }}
         run: go test -mod=readonly -count=1 -v -run '^TestReleaseArtifact$' ./tests
-      - name: Verify managed deployment and resume with Docker Compose
+      - name: Verify managed deployment, resume and cleanup with Docker Compose
         if: runner.os == 'Linux'
         timeout-minutes: 8
         env:

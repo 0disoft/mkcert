@@ -19,6 +19,8 @@ const managedUsage = `Managed projects (v2):
   mkcert managed migrate-project --ca ID --project ID --config LEGACY --out FILE
   mkcert managed validate --config FILE [--ca ID] [--compose [--timeout DURATION]]
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
+  mkcert managed unregister --state DIR --ca ID --project ID [--confirm-inactive] [--timeout DURATION]
+  mkcert managed prune --state DIR --ca ID [--apply] [--timeout DURATION]
   mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
   mkcert managed rollback --state DIR --ca ID --plan ID --group ID
@@ -40,6 +42,7 @@ type managedCommand struct {
 	action, root, authority, project, config, legacy, source, out string
 	operation, planID, stores, generation                         string
 	overlap, ecdsa, checkCompose                                  bool
+	confirmInactive, pruneApply                                   bool
 	timeout                                                       time.Duration
 	parallel                                                      int
 	group, check, challenge, key, proof                           string
@@ -67,6 +70,8 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.BoolVar(&c.overlap, "overlap", false, "include both public roots")
 	flags.BoolVar(&c.ecdsa, "ecdsa", false, "create an ECDSA CA")
 	flags.BoolVar(&c.checkCompose, "compose", false, "validate resolved Docker Compose services")
+	flags.BoolVar(&c.confirmInactive, "confirm-inactive", false, "confirm consumers outside the observed Docker engine have been retired")
+	flags.BoolVar(&c.pruneApply, "apply", false, "remove eligible deployment artifacts")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
 	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent deployment groups")
 	flags.StringVar(&c.group, "group", "", "deployment group ID")
@@ -86,6 +91,8 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"migrate-project": {"project", "config", "out"},
 		"validate":        {"config", "compose", "timeout"},
 		"register":        {"config", "legacy"},
+		"unregister":      {"project", "confirm-inactive", "timeout"},
+		"prune":           {"apply", "timeout"},
 		"plan":            {"project", "operation", "timeout", "parallel"},
 		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
 		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
@@ -137,6 +144,14 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 	case "register":
 		if c.config == "" {
 			return fmt.Errorf("register requires --config FILE")
+		}
+	case "unregister":
+		if !managedID.MatchString(c.project) || c.timeout <= 0 {
+			return fmt.Errorf("unregister requires --project ID and a positive timeout")
+		}
+	case "prune":
+		if c.timeout <= 0 {
+			return fmt.Errorf("prune requires a positive timeout")
 		}
 	case "plan":
 		if (c.operation != "deploy" && c.operation != "retire") || c.timeout <= 0 {
@@ -201,9 +216,10 @@ type managedReport struct {
 	Projects    []managedProjectProof `json:"project_checks,omitempty"`
 	VerifierKey string                `json:"verifier_key,omitempty"`
 	Validation  *managedValidation    `json:"validation,omitempty"`
+	Prune       *managedPruneReport   `json:"prune,omitempty"`
 }
 
-func (c managedCommand) run(out io.Writer, compose composeCommand) error {
+func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error {
 	if c.action == "help" {
 		_, err := fmt.Fprint(out, managedUsage)
 		return err
@@ -211,7 +227,7 @@ func (c managedCommand) run(out io.Writer, compose composeCommand) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	report := managedReport{Version: 2, Action: c.action, CA: c.authority, Phase: "failed", Reason: "operation_failed"}
-	err := c.execute(ctx, compose, &report)
+	err := c.execute(ctx, compose, docker, &report)
 	if err != nil {
 		report.Detail = err.Error()
 	} else {
@@ -223,7 +239,7 @@ func (c managedCommand) run(out io.Writer, compose composeCommand) error {
 	return errors.Join(err, writeIssuanceJSON(out, report))
 }
 
-func (c managedCommand) execute(ctx context.Context, compose composeCommand, report *managedReport) error {
+func (c managedCommand) execute(ctx context.Context, compose, docker composeCommand, report *managedReport) error {
 	switch c.action {
 	case "validate":
 		return c.validateProject(ctx, compose, report)
@@ -241,6 +257,9 @@ func (c managedCommand) execute(ctx context.Context, compose composeCommand, rep
 	store, err := openManagedStore(c.root, c.authority, c.action == "init")
 	if err != nil {
 		return err
+	}
+	if docker != nil {
+		store.docker = &managedDocker{run: docker}
 	}
 	unlock, err := lockCAState(filepath.Join(store.dir, "lock"))
 	if err != nil {
@@ -279,6 +298,10 @@ func (c managedCommand) execute(ctx context.Context, compose composeCommand, rep
 		return store.handleExternalEvidence(state, c, report)
 	case "export-ca":
 		return store.exportRoots(state, c.out, c.overlap)
+	case "unregister":
+		return store.unregister(ctx, &state, c, report)
+	case "prune":
+		return store.prune(ctx, state, c.pruneApply, c.timeout, report)
 	}
 	if state.Pending != "" {
 		return fmt.Errorf("resolve pending plan %s with managed resume or rollback", state.Pending)

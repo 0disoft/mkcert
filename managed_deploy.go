@@ -131,6 +131,9 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 			return nil, err
 		}
 		d.Services = services
+		if err := s.initializeArtifactOrigin(artifact); err != nil {
+			return nil, err
+		}
 	}
 	complete = true
 	return d, nil
@@ -271,6 +274,9 @@ func (s managedStore) verifyArtifact(d managedDeployment, config managedProject,
 }
 
 func (s managedStore) convergeCompose(ctx context.Context, compose projectCompose, d managedDeployment, targets []managedTarget, services []string, timeout time.Duration) error {
+	if err := s.recordComposeUse(ctx, d, timeout); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

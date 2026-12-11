@@ -277,6 +277,18 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 - **증분 Compose 롤아웃**: 변경되지 않은 인증서는 `certificate_artifacts`를 통해 재사용됩니다. `--parallel N` (기본값 `2`, 최대 `4`)으로 동시성을 제어하며, `--group GROUP_ID`로 실패한 단일 종속성 그룹만 `rollback`한 뒤 `resume`할 수 있습니다.
 - **공유 CA**: 서로 다른 `--project ID` 값을 지정해 여러 매니페스트를 하나의 `--ca`에 등록할 수 있습니다 (`authority.projects`가 각 프로젝트를 추적합니다).
 
+### 프로젝트 등록 해제와 배포 산출물 정리
+
+등록을 해제하기 전에 프로젝트의 Compose 컨테이너를 제거하거나 인증서 파일을 사용하는 앱을 종료합니다. 파일로만 배포한 프로젝트나 Docker 엔진 기록이 없는 기존 Compose 배포는 소비자 종료를 확인한 후 `--confirm-inactive`를 사용합니다. 실행 중이거나 중지된 Compose 컨테이너, 검사한 엔진의 바인드 마운트, 진행 중인 계획이나 CA 교체가 등록 해제를 막을 수 있습니다.
+
+```sh
+mkcert managed unregister --state STATE --ca dev --project PROJECT_ID
+mkcert managed prune --state STATE --ca dev
+mkcert managed prune --state STATE --ca dev --apply
+```
+
+`prune`은 산출물별 정리 여부와 사유를 미리 보여줍니다. `--apply`는 Docker 마운트를 다시 확인한 뒤 정리 가능한 Compose 산출물을 제거합니다. 활성 배포, 재사용 중인 PEM 경로, 재개와 롤백에 필요한 파일은 보존합니다. 파일로만 배포했거나 현재 Docker 엔진과 일치하는 기록이 없는 산출물도 보존합니다. 수동 컨테이너 작업은 정리 전에 마치고, 관리형 Compose 파일은 기록된 Docker 엔진에서 사용하세요. 과거 계획은 `status --plan`으로 조회할 수 있습니다.
+
 ### 레거시 프로젝트 마이그레이션
 
 기존 쓰기 작업을 중지하고 이전 상태를 백업한 뒤 관리형 상태 디렉터리로 가져오세요:

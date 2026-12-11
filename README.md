@@ -277,6 +277,18 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 - **Incremental Compose rollouts**: Unchanged certificates are reused via `certificate_artifacts`; `--parallel N` (default `2`, max `4`) controls concurrency; `--group GROUP_ID` lets `rollback` restore a single failed dependency group before `resume`.
 - **Shared CA**: Register multiple manifests against one `--ca` with distinct `--project ID` values (`authority.projects` tracks each project).
 
+### Unregister a project and prune deployments
+
+Remove the project's Compose containers or retire its file consumers before unregistering it. For a deployed file-only project or an older Compose deployment without Docker engine records, use `--confirm-inactive` after retiring its consumers. Running and stopped Compose containers, bind mounts on the inspected engine, pending plans, and CA rotation can block unregistering.
+
+```sh
+mkcert managed unregister --state STATE --ca dev --project PROJECT_ID
+mkcert managed prune --state STATE --ca dev
+mkcert managed prune --state STATE --ca dev --apply
+```
+
+`prune` previews each artifact's disposition. `--apply` removes eligible Compose artifacts after refreshing the mount inventory. Active deployments, reused PEM directories, resumable plans and rollback artifacts stay available. File-only deployments and artifacts without a matching recorded Docker engine stay in place. Keep managed Compose files within the recorded engine's lifecycle and finish any manual container changes before cleanup. Historical plans remain available through `status --plan`.
+
 ### Migrating a legacy project
 
 Stop legacy writers, back up your old state, and import into a managed state directory:

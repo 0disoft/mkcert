@@ -510,7 +510,7 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 
 func (c *cliCommand) run(stdout, stderr io.Writer) error {
 	if c.managed != nil {
-		return c.managed.run(stdout, runDockerCompose)
+		return c.managed.run(stdout, runDockerCompose, runDocker)
 	}
 	switch c.action {
 	case commandHelp:

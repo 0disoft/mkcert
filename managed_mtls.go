@@ -126,6 +126,9 @@ func (s managedStore) stageOverlapDeployment(p managedPlan, config managedProjec
 		return nil, err
 	}
 	d.Services = services
+	if err := s.initializeArtifactOrigin(d.Artifact); err != nil {
+		return nil, err
+	}
 	complete = true
 	return &d, nil
 }

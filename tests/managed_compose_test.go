@@ -19,6 +19,7 @@ import (
 type composeReleaseReport struct {
 	Phase  string `json:"phase"`
 	Reason string `json:"reason_code"`
+	Detail string `json:"detail"`
 	PlanID string `json:"plan_id"`
 	Plan   struct {
 		Deployment struct {
@@ -40,6 +41,12 @@ type composeReleaseReport struct {
 	Validation struct {
 		ComposeStatus string `json:"compose_status"`
 	} `json:"validation"`
+	Prune struct {
+		Artifacts []struct {
+			ID     string `json:"artifact"`
+			Status string `json:"status"`
+		} `json:"artifacts"`
+	} `json:"prune"`
 }
 
 // Opt in with MKCERT_TEST_MANAGED_COMPOSE=1 on a Docker host. Each run uses
@@ -166,11 +173,24 @@ func TestManagedComposeRelease(t *testing.T) {
 			t.Fatalf("expected TLS and Node to observe deployed leaf %q: %+v", leaf, report)
 		}
 	}
+	assertDockerOrigin := func(id string) {
+		t.Helper()
+		path := filepath.Join(state, "authorities", "dev", "deployments", id, "docker-origin.json")
+		data := readReleaseFile(t, path)
+		var origin struct {
+			Engine    string `json:"docker_engine"`
+			Uncertain bool   `json:"uncertain"`
+		}
+		if err := json.Unmarshal(data, &origin); err != nil || origin.Engine == "" || origin.Uncertain {
+			t.Fatalf("deployment %q did not record a known Docker engine: %s (%v)", id, data, err)
+		}
+	}
 	mk(0, "register", "--config", "project-v6.json")
 	initialPlan := mk(0, "plan").PlanID
 	initial := mk(0, "apply", "--plan", initialPlan)
 	firstLeaf := initial.Plan.Deployment.Leaves["api"]
 	assertDeployment(initial, firstLeaf)
+	assertDockerOrigin(initial.Plan.Deployment.Artifact)
 
 	// Rotate just the leaf and stop its consumer to interrupt real verification.
 	manifest := filepath.Join(dir, "project-v6.json")
@@ -194,7 +214,37 @@ func TestManagedComposeRelease(t *testing.T) {
 	runCompose("up", "--wait", "--wait-timeout", "30", "--no-deps", "frontend")
 	resumed := mk(0, "resume", "--plan", nextPlan)
 	assertDeployment(resumed, staged.Leaves["api"])
+	assertDockerOrigin(resumed.Plan.Deployment.Artifact)
 	if resumed.Plan.Deployment.Artifact != staged.Artifact {
 		t.Fatal("resume replaced the staged certificate instead of verifying it")
 	}
+
+	// Both the active generation and its immediate rollback must survive pruning.
+	firstArtifact := initial.Plan.Deployment.Artifact
+	secondArtifact := resumed.Plan.Deployment.Artifact
+	assertPrune := func(report composeReleaseReport, status string) {
+		t.Helper()
+		rows := make(map[string]string, len(report.Prune.Artifacts))
+		for _, row := range report.Prune.Artifacts {
+			rows[row.ID] = row.Status
+		}
+		if len(rows) != 2 || rows[firstArtifact] != status || rows[secondArtifact] != status {
+			t.Fatalf("expected both deployment artifacts to be %s: %+v", status, report.Prune)
+		}
+	}
+	assertPrune(mk(0, "prune", "--apply"), "kept")
+	runCompose("stop")
+	if report := mk(1, "unregister", "--project", "compose-demo"); !strings.Contains(report.Detail, "still has containers") {
+		t.Fatalf("stopped containers did not guard unregister: %+v", report)
+	}
+	runCompose("down")
+	mk(0, "unregister", "--project", "compose-demo")
+	assertPrune(mk(0, "prune"), "eligible")
+	assertPrune(mk(0, "prune", "--apply"), "removed")
+	for _, id := range []string{firstArtifact, secondArtifact} {
+		if _, err := os.Stat(filepath.Join(state, "authorities", "dev", "deployments", id)); !os.IsNotExist(err) {
+			t.Fatalf("pruned deployment %q still exists: %v", id, err)
+		}
+	}
+	mk(0, "status", "--plan", nextPlan)
 }
