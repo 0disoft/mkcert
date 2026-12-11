@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,60 @@ func TestManagedUnregisterKeepsRegistryCompatible(t *testing.T) {
 		t.Fatalf("prune made a file consumer artifact eligible: %+v", report.Prune)
 	}
 	ok("register", "--config", filepath.Join(dir, "first.json"))
+}
+
+func TestManagedUnregisterRestoresFileManifestOnAuthorityWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "state")
+	config := filepath.Join(dir, "project.json")
+	project := managedProject{Version: 6, ID: "app", CA: "dev", FileTarget: "files",
+		Certificates: []managedCertificate{{ID: "web", Names: []string{"localhost"}, ECDSA: true}}}
+	if err := writeCAState(config, project); err != nil {
+		t.Fatal(err)
+	}
+	_, ok := managedTestCLI(t, root, nil)
+	ok("init", "--ecdsa")
+	ok("register", "--config", config)
+	deployed := ok("apply", "--plan", ok("plan").PlanID)
+	store, err := openManagedStore(root, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dir, "files", managedFileManifestName)
+	before := readTestFile(t, manifest)
+	authority := filepath.Join(store.dir, "authority.json")
+	saved := authority + ".saved"
+	// Deny the authority publication after loading the in-memory snapshot.
+	if err := os.Rename(authority, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(authority, 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := *deployed.State
+	cmd := managedCommand{project: "app", confirmInactive: true, timeout: time.Second}
+	err = store.unregister(context.Background(), &state, cmd, &managedReport{})
+	if err == nil || !strings.Contains(err.Error(), "authority.json") {
+		t.Fatalf("authority write failure did not reach unregister: %v", err)
+	}
+	if state.Revision != deployed.State.Revision || state.Deployment == nil ||
+		state.Deployment.Artifact != deployed.State.Deployment.Artifact || !bytes.Equal(before, readTestFile(t, manifest)) {
+		t.Fatal("failed unregister changed the active authority or file manifest")
+	}
+	if err := os.Remove(authority); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, authority); err != nil {
+		t.Fatal(err)
+	}
+	removed := ok("unregister", "--project", "app", "--confirm-inactive")
+	var after managedFileManifest
+	if err := readCAState(manifest, &after); err != nil {
+		t.Fatal(err)
+	}
+	if removed.State.Project != nil || after.Phase != "inactive" || after.Active != nil {
+		t.Fatalf("successful retry did not deactivate the project: %+v, %+v", removed.State, after)
+	}
 }
 
 func TestManagedPruneProtectsPlansAndDockerMounts(t *testing.T) {

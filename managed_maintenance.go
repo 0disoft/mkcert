@@ -29,19 +29,37 @@ func (s managedStore) unregister(ctx context.Context, state *managedAuthority, c
 	if err := s.checkUnregisterConsumers(ctx, project, c.confirmInactive, c.timeout); err != nil {
 		return err
 	}
-	if active := project.Deployment; active != nil && active.FileDirectory != "" {
-		if err := s.updateFileManifest(active.FileDirectory, c.project, false, func(m *managedFileManifest) error {
+	var before managedFileManifest
+	manifestUpdated := false
+	active := project.Deployment
+	if active != nil && active.FileDirectory != "" {
+		err := s.updateFileManifest(active.FileDirectory, c.project, false, func(m *managedFileManifest) error {
+			before = *m
 			m.Phase, m.Plan, m.Active, m.Staged = "inactive", "", nil, nil
 			return nil
-		}); err != nil && !errors.Is(err, os.ErrNotExist) {
+		})
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		manifestUpdated = err == nil
 	}
 	delete(registry, c.project)
 	next := *state
 	next.setProjectRegistry(registry)
 	next.Revision++
 	if err := s.save(&next); err != nil {
+		if manifestUpdated {
+			restoreErr := s.updateFileManifest(active.FileDirectory, c.project, false, func(m *managedFileManifest) error {
+				if m.Phase != "inactive" || m.Plan != "" || m.Active != nil || m.Staged != nil {
+					return fmt.Errorf("file deployment manifest changed after deactivation")
+				}
+				*m = before
+				return nil
+			})
+			if restoreErr != nil {
+				return errors.Join(err, fmt.Errorf("restore file manifest for project %q: %w", c.project, restoreErr))
+			}
+		}
 		return err
 	}
 	*state = next
