@@ -24,7 +24,24 @@ func projectHealthPath(path string) (string, error) {
 		strings.ContainsAny(parsed.Path, "\r\n\\") {
 		return "", fmt.Errorf("health_path must be an absolute URL path without a host, query or fragment")
 	}
-	return parsed.EscapedPath(), nil
+	escaped := parsed.EscapedPath()
+	if parsed.RawPath == "" || escaped == path || !strings.Contains(path, "%") {
+		return escaped, nil
+	}
+	// EscapedPath can discard RawPath if it contains unescaped characters,
+	// which would turn an existing %2F into a path separator. Parsing above
+	// already verified that each percent escape is complete.
+	var result strings.Builder
+	for {
+		prefix, escape, found := strings.Cut(path, "%")
+		result.WriteString((&url.URL{Path: prefix}).EscapedPath())
+		if !found {
+			return result.String(), nil
+		}
+		result.WriteByte('%')
+		result.WriteString(escape[:2])
+		path = escape[2:]
+	}
 }
 
 func (plan projectPlan) loadTLSClient(validator *outputPathValidator, id string, publicOnly bool, roots *x509.CertPool) (*tls.Certificate, error) {

@@ -83,7 +83,11 @@ func prepareManagedVerification(project managedProject) (managedVerification, er
 				prepared.nodeClients[check.ID] = target.Certificate
 			}
 		case "node":
-			prepared.nodes = append(prepared.nodes, nodeProbe{ID: check.ID, Entry: check.Certificate, Service: check.Service, Port: check.Port, Path: check.Path})
+			path, err := projectHealthPath(check.Path)
+			if err != nil {
+				return managedVerification{}, err
+			}
+			prepared.nodes = append(prepared.nodes, nodeProbe{ID: check.ID, Entry: check.Certificate, Service: check.Service, Port: check.Port, Path: path})
 		case "host":
 			path, err := projectHealthPath(check.Path)
 			if err != nil {
