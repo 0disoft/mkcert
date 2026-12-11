@@ -145,7 +145,8 @@ func (s managedStore) protectedArtifacts(state managedAuthority) (map[string]str
 		if p.ID == state.Pending {
 			pendingFound = true
 		}
-		if p.Kind == "deploy" && (p.Phase == "complete" || p.Phase == "reverting") && p.Deployment != nil && state.project(p.Project).Registration.ID != "" {
+		if p.Kind == "deploy" && (p.Phase == "verified" || p.Phase == "complete" || p.Phase == "reverting") &&
+			p.Deployment != nil && state.project(p.Project).Registration.ID != "" {
 			ref := deploymentRef{p.Project, p.Deployment.Artifact}
 			rollbacks[ref] = append(rollbacks[ref], p)
 		}

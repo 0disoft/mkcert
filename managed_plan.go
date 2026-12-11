@@ -290,10 +290,14 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	if p.Project != "" && state.project(p.Project).Registration.ID == "" {
 		return fmt.Errorf("the managed project for this plan is unavailable")
 	}
-	if state.Pending == "" && state.Last == p.ID {
-		if p.Phase == "verified" || p.Phase == "reverted" {
-			return s.finalizePlan(&p)
+	last := state.Pending == "" && state.Last == p.ID
+	active := state.Pending == "" && p.matchesActiveDeployment(*state)
+	if (p.Phase == "verified" && (last || active)) || (p.Phase == "reverted" && last) {
+		if err := s.finalizePlan(&p); err != nil {
+			return err
 		}
+	}
+	if last {
 		if p.Phase == "rolled_back" || (p.Phase == "complete" && action != "rollback") {
 			return nil
 		}
@@ -307,15 +311,11 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	if state.Pending == p.ID && (p.Phase == "reverting" || p.Phase == "reverted") {
 		return s.beginRollback(ctx, run, state, &p, report)
 	}
-	if state.Pending == "" && p.Kind == "deploy" && (p.Phase == "complete" || p.Phase == "reverting") {
-		d := state.project(p.Project).Deployment
-		if d != nil && p.Deployment != nil && d.Artifact == p.Deployment.Artifact &&
-			state.Current == p.Current && state.Previous == p.OldCA {
-			if action == "rollback" || p.Phase == "reverting" {
-				return s.beginRollback(ctx, run, state, &p, report)
-			}
-			return nil
+	if active && (p.Phase == "complete" || p.Phase == "reverting") {
+		if action == "rollback" || p.Phase == "reverting" {
+			return s.beginRollback(ctx, run, state, &p, report)
 		}
+		return nil
 	}
 	if state.Revision != p.Revision || p.Current != state.Current {
 		return fmt.Errorf("plan is stale; create a new plan")
@@ -405,6 +405,14 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	return s.commitPlan(state, &p)
 }
 
+func (p managedPlan) matchesActiveDeployment(state managedAuthority) bool {
+	if p.Kind != "deploy" || p.Deployment == nil || state.Current != p.Current || state.Previous != p.OldCA {
+		return false
+	}
+	d := state.project(p.Project).Deployment
+	return d != nil && d.Artifact == p.Deployment.Artifact
+}
+
 func (s managedStore) checkedPlanProject(state managedAuthority, p managedPlan) (managedProjectInput, error) {
 	input, err := s.registeredProject(state, p.Project)
 	if err == nil {
@@ -473,12 +481,17 @@ func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error 
 }
 
 func (s managedStore) finalizePlan(p *managedPlan) error {
+	final := *p
 	if p.Phase == "reverted" {
-		p.Phase = "rolled_back"
+		final.Phase = "rolled_back"
 	} else {
-		p.Phase = "complete"
+		final.Phase = "complete"
 	}
-	return s.savePlan(p)
+	if err := s.savePlan(&final); err != nil {
+		return err
+	}
+	*p = final
+	return nil
 }
 
 func (s managedStore) beginRollback(ctx context.Context, run composeCommand, state *managedAuthority, p *managedPlan, report *managedReport) error {

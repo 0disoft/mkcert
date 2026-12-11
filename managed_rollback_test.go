@@ -76,3 +76,68 @@ func TestManagedRollbackRestoresComposeAfterRemovingComposeConfiguration(t *test
 		t.Fatalf("rollback did not restore and verify the Compose deployment: %+v", restored)
 	}
 }
+
+func TestManagedRollbackAfterInterruptedFinalPlanWrite(t *testing.T) {
+	for _, advance := range []bool{false, true} {
+		t.Run(fmt.Sprintf("other_project_committed=%t", advance), func(t *testing.T) {
+			dir := t.TempDir()
+			state := filepath.Join(dir, "state")
+			_, ok := managedTestCLI(t, state, nil)
+			ok("init", "--ecdsa")
+			register := func(id string, names ...string) {
+				t.Helper()
+				config := managedProject{Version: 6, ID: id, CA: "dev", FileTarget: id + "-files",
+					Certificates: []managedCertificate{{ID: "web", Names: names, ECDSA: true}}}
+				path := filepath.Join(dir, id+".json")
+				if err := writeCAState(path, config); err != nil {
+					t.Fatal(err)
+				}
+				ok("register", "--config", path)
+			}
+			register("alpha", "localhost")
+			first := ok("apply", "--plan", ok("plan", "--project", "alpha").PlanID)
+			register("alpha", "localhost", "changed.localhost")
+			register("beta", "localhost")
+			second := ok("apply", "--plan", ok("plan", "--project", "alpha").PlanID)
+			store, err := openManagedStore(state, "dev", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Recreate the persisted state after authority and file manifest
+			// publication, with the final plan write still incomplete.
+			interrupted := *second.Plan
+			interrupted.Phase = "verified"
+			if err := store.savePlan(&interrupted); err != nil {
+				t.Fatal(err)
+			}
+			var betaArtifact string
+			if advance {
+				beta := ok("apply", "--plan", ok("plan", "--project", "beta").PlanID)
+				betaArtifact = beta.State.project("beta").Deployment.Artifact
+			}
+			protected, err := store.protectedArtifacts(*ok("status").State)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := first.State.Deployment.Artifact
+			restored := ok("rollback", "--plan", second.PlanID)
+			if restored.Phase != "rolled_back" || restored.State.Pending != "" ||
+				restored.State.project("alpha").Deployment.Artifact != prior {
+				t.Fatalf("rollback did not restore the prior artifact: %+v", restored)
+			}
+			if protected[prior] != "recoverable_plan" {
+				t.Fatalf("prune could remove the prior artifact after an interrupted commit: %v", protected)
+			}
+			if advance && restored.State.project("beta").Deployment.Artifact != betaArtifact {
+				t.Fatal("rollback changed the other project's active deployment")
+			}
+			var manifest managedFileManifest
+			if err := readCAState(filepath.Join(dir, "alpha-files", managedFileManifestName), &manifest); err != nil {
+				t.Fatal(err)
+			}
+			if manifest.Active == nil || manifest.Active.ID != prior || manifest.Staged != nil {
+				t.Fatalf("rollback did not restore the active file manifest: %+v", manifest)
+			}
+		})
+	}
+}
