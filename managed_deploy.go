@@ -328,16 +328,7 @@ func (s managedStore) convergeCompose(ctx context.Context, compose projectCompos
 }
 
 func (s managedStore) withDeploymentOverride(compose projectCompose, d managedDeployment) projectCompose {
-	original := compose.run
-	override := filepath.Join(s.artifact(d.Artifact), "compose.json")
-	compose.run = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
-		if len(args) < 4 {
-			return nil, fmt.Errorf("invalid Compose command")
-		}
-		combined := append([]string{}, args[:4]...)
-		combined = append(combined, "-f", override)
-		return original(ctx, dir, append(combined, args[4:]...)...)
-	}
+	compose.overrideFile = filepath.Join(s.artifact(d.Artifact), "compose.json")
 	return compose
 }
 
@@ -400,8 +391,7 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 		}
 		// A first deployment has no verified managed baseline. The base
 		// configuration declares the services to restore.
-		_, err = compose.command(restoreCtx, append([]string{"up", "--detach", "--no-deps", "--wait"}, p.Deployment.Services...)...)
-		return err
+		return compose.startManagedServices(restoreCtx, p.Deployment.Services)
 	}
 	old := *previous
 	config, err := s.deploymentManifest(old)
@@ -421,7 +411,7 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 		}
 	}
 	if p.ComposeFile != "" && (old.ComposeFile == "" || !reflect.DeepEqual(old.Services, p.Deployment.Services)) {
-		if _, err := compose.command(restoreCtx, append([]string{"up", "--detach", "--no-deps", "--wait"}, p.Deployment.Services...)...); err != nil {
+		if err := compose.startManagedServices(restoreCtx, p.Deployment.Services); err != nil {
 			return err
 		}
 	}

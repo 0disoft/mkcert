@@ -53,8 +53,8 @@ type composeServiceConfig struct {
 }
 
 type projectCompose struct {
-	file, name, revision string
-	run                  composeCommand
+	file, overrideFile, name, revision string
+	run                                composeCommand
 }
 
 func (c projectCompose) command(ctx context.Context, args ...string) ([]byte, error) {
@@ -62,6 +62,9 @@ func (c projectCompose) command(ctx context.Context, args ...string) ([]byte, er
 	defer cancel()
 	dir := filepath.Dir(c.file)
 	flags := []string{"--project-directory", dir, "-f", c.file}
+	if c.overrideFile != "" {
+		flags = append(flags, "-f", c.overrideFile)
+	}
 	if c.name != "" {
 		flags = append(flags, "--project-name", c.name)
 	}
