@@ -287,6 +287,17 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 
 `resume`은 스테이징된 배포 ID를 그대로 사용합니다. `rollback`은 직전 검증 세대로 돌아가며, 첫 배포를 되돌리면 `inactive`가 됩니다. 파일 소비자를 종료하고 등록을 해제하면 매니페스트가 비활성화됩니다. 이미 내보낸 세대별 파일은 대상 디렉터리에 보존됩니다.
 
+### 인증서 갱신 확인 및 적용
+
+```sh
+mkcert managed renew --state STATE --ca dev --project PROJECT_ID --check
+mkcert managed renew --state STATE --ca dev --project PROJECT_ID --apply
+```
+
+`--check`는 CA 공개 인증서로 판단하며 인증서마다 조치, 사유, 현재 만료일, 갱신 시작 시점을 `renewal.certificates`에 반환합니다. 종료 코드 `0`은 전부 재사용 가능, `3`은 발급 또는 갱신 필요, `1`은 작업 충돌 또는 오류를 뜻합니다. CA에 등록된 프로젝트가 하나면 `--project`를 생략할 수 있습니다.
+
+스케줄러나 CI에서 `--apply`를 실행하면 한 번만 갱신을 시도합니다. 모두 재사용할 수 있으면 새 계획, 산출물, Compose 호출이 생기지 않습니다. 발급이 필요하면 기존 관리형 배포 절차를 실행합니다. 진행 중인 계획은 출력된 `plan_id`로 `resume` 또는 `rollback`할 수 있습니다. CA 교체 중에는 `renewal.rotation_ca_sha256`이 반환됩니다. 구성만 바꾸거나 CA 교체로 인한 배포가 필요하면 기존 `plan`과 `apply` 절차를 사용합니다.
+
 ### 프로젝트 등록 해제와 배포 산출물 정리
 
 등록을 해제하기 전에 프로젝트의 Compose 컨테이너를 제거하거나 인증서 파일을 사용하는 앱을 종료합니다. 파일로만 배포한 프로젝트나 Docker 엔진 기록이 없는 기존 Compose 배포는 소비자 종료를 확인한 후 `--confirm-inactive`를 사용합니다. 실행 중이거나 중지된 Compose 컨테이너, 검사한 엔진의 바인드 마운트, 진행 중인 계획이나 CA 교체가 등록 해제를 막을 수 있습니다.

@@ -115,9 +115,6 @@ func (s managedStore) savePlan(p *managedPlan) error {
 
 func (s managedStore) plan(ctx context.Context, run composeCommand, state managedAuthority, kind, project string, timeout time.Duration, parallel int, report *managedReport) error {
 	ids := state.projectIDs()
-	if len(ids) == 0 {
-		return fmt.Errorf("register a managed project first")
-	}
 	p := managedPlan{
 		Version: 1, ID: newOperationID(), Kind: kind, Phase: "planned", Revision: state.Revision,
 		Current: state.Current, OldCA: state.Previous, Timeout: timeout,
@@ -139,11 +136,9 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 			p.Members = append(p.Members, managedRetirementMember{Project: id, Digest: item.Digest, Artifact: item.Previous.Artifact})
 		}
 	default:
-		if project == "" {
-			if len(ids) != 1 {
-				return fmt.Errorf("select a deploy project with --project ID")
-			}
-			project = ids[0]
+		project, err := selectManagedDeploymentProject(ids, project)
+		if err != nil {
+			return err
 		}
 		input, err := s.bindPlanToProject(ctx, run, state, &p, project)
 		if err != nil {
@@ -161,6 +156,19 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 	report.Project = p.Project
 	report.Plan, report.PlanID, report.Phase = &p, p.ID, p.Phase
 	return nil
+}
+
+func selectManagedDeploymentProject(ids []string, project string) (string, error) {
+	if len(ids) == 0 {
+		return "", fmt.Errorf("register a managed project first")
+	}
+	if project != "" {
+		return project, nil
+	}
+	if len(ids) != 1 {
+		return "", fmt.Errorf("select a deploy project with --project ID")
+	}
+	return ids[0], nil
 }
 
 func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand, state managedAuthority, p *managedPlan, project string) (managedProjectInput, error) {

@@ -301,6 +301,17 @@ The optional `host` check requests `http://127.0.0.1:8080/ready`. Have the app m
 
 `resume` keeps the staged deployment ID. `rollback` switches the manifest back to the previous verified generation, or to `inactive` after rolling back the first deployment. Unregistering deactivates the manifest once the file consumers have been retired. Exported generations stay in the target directory for file consumers and rollback.
 
+### Check for and apply certificate renewals
+
+```sh
+mkcert managed renew --state STATE --ca dev --project PROJECT_ID --check
+mkcert managed renew --state STATE --ca dev --project PROJECT_ID --apply
+```
+
+`--check` reports each certificate's action, reason, current expiry, and renewal window in `renewal.certificates`. It needs only the CA's public certificate. Exit status `0` means every certificate can be reused, `3` means one or more need issuance, and `1` means the check was blocked or failed. Omit `--project` when the CA has one registered project.
+
+Run `--apply` directly from a scheduler or CI job for one renewal pass. A project with reusable certificates needs zero new plans, artifacts, or Compose calls. When issuance is needed, the command returns the normal deployment plan ID and applies it, including file publication and live checks when configured. Use `managed resume --plan ID` or `managed rollback --plan ID` for a pending plan. While a CA rotation is in progress, the report includes `renewal.rotation_ca_sha256`. Use the regular deployment workflow for configuration-only changes and CA rotation.
+
 ### Unregister a project and prune deployments
 
 Remove the project's Compose containers or retire its file consumers before unregistering it. For a deployed file-only project or an older Compose deployment without Docker engine records, use `--confirm-inactive` after retiring its consumers. Running and stopped Compose containers, bind mounts on the inspected engine, pending plans, and CA rotation can block unregistering.

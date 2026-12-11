@@ -211,12 +211,9 @@ func (p managedPlan) checkedCompose(ctx context.Context, run composeCommand) (pr
 }
 
 func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCompose, config composeConfiguration, p *managedPlan, input managedProjectInput, report *managedReport) error {
-	ca, err := s.certificate(p.Current, false)
+	ca, err := s.deploymentCA(p.Current)
 	if err != nil {
 		return err
-	}
-	if err := checkPublicRoot(ca, true); err != nil {
-		return fmt.Errorf("CA in %q: %w", s.keyDir(p.Current), err)
 	}
 	if p.Deployment == nil {
 		if input.fileDir != "" {

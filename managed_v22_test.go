@@ -72,9 +72,10 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 	mode := "initial"
 	gammaState := "running"
 	driftOnStatus, drifted := false, false
-	var baseConfigs, mergedConfigs, starts atomic.Int32
+	var baseConfigs, mergedConfigs, starts, commands atomic.Int32
 	alphaStarted, betaStarted := make(chan struct{}), make(chan struct{})
 	run := func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+		commands.Add(1)
 		override := struct {
 			Services map[string]managedComposeService
 		}{Services: map[string]managedComposeService{"alpha": {}, "beta": {}, "gamma": {}}}
@@ -157,6 +158,12 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 	key := filepath.Join(store.keyDir(init.State.Current), rootKeyName)
 	if err := os.Rename(key, key+".offline"); err != nil {
 		t.Fatal(err)
+	}
+	beforeRenew := commands.Load()
+	unchangedRenew := ok("renew", "--apply")
+	if unchangedRenew.Renewal.Status != "up_to_date" || unchangedRenew.PlanID != "" ||
+		unchangedRenew.State.Deployment.Artifact != baseline.Artifact || commands.Load() != beforeRenew {
+		t.Fatalf("up-to-date renewal invoked Compose or created a deployment: %+v", unchangedRenew)
 	}
 	ca, err := store.certificate(init.State.Current, false)
 	if err != nil {

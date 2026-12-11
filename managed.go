@@ -21,6 +21,7 @@ const managedUsage = `Managed projects (v2):
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
   mkcert managed unregister --state DIR --ca ID --project ID [--confirm-inactive] [--timeout DURATION]
   mkcert managed prune --state DIR --ca ID [--apply] [--timeout DURATION]
+  mkcert managed renew --state DIR --ca ID [--project ID] (--check | --apply) [--timeout DURATION] [--parallel N]
   mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
   mkcert managed rollback --state DIR --ca ID --plan ID --group ID
@@ -42,7 +43,7 @@ type managedCommand struct {
 	action, root, authority, project, config, legacy, source, out string
 	operation, planID, stores, generation                         string
 	overlap, ecdsa, checkCompose                                  bool
-	confirmInactive, pruneApply                                   bool
+	confirmInactive, apply, renewCheck                            bool
 	timeout                                                       time.Duration
 	parallel                                                      int
 	group, check, challenge, key, proof                           string
@@ -71,11 +72,15 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.BoolVar(&c.ecdsa, "ecdsa", false, "create an ECDSA CA")
 	flags.BoolVar(&c.checkCompose, "compose", false, "validate resolved Docker Compose services")
 	flags.BoolVar(&c.confirmInactive, "confirm-inactive", false, "confirm consumers outside the observed Docker engine have been retired")
-	flags.BoolVar(&c.pruneApply, "apply", false, "remove eligible deployment artifacts")
+	flags.BoolVar(&c.apply, "apply", false, "apply the requested changes")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
 	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent deployment groups")
 	flags.StringVar(&c.group, "group", "", "deployment group ID")
-	flags.StringVar(&c.check, "check", "", "external check ID")
+	if c.action == "renew" {
+		flags.BoolVar(&c.renewCheck, "check", false, "report renewal decisions without applying them")
+	} else {
+		flags.StringVar(&c.check, "check", "", "external check ID")
+	}
 	flags.StringVar(&c.challenge, "challenge", "", "external challenge file")
 	flags.StringVar(&c.key, "key", "", "external verifier private key file")
 	flags.StringVar(&c.proof, "proof", "", "signed external proof file")
@@ -93,6 +98,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"register":        {"config", "legacy"},
 		"unregister":      {"project", "confirm-inactive", "timeout"},
 		"prune":           {"apply", "timeout"},
+		"renew":           {"project", "check", "apply", "timeout", "parallel"},
 		"plan":            {"project", "operation", "timeout", "parallel"},
 		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
 		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
@@ -152,6 +158,16 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 	case "prune":
 		if c.timeout <= 0 {
 			return fmt.Errorf("prune requires a positive timeout")
+		}
+	case "renew":
+		if c.renewCheck == c.apply {
+			return fmt.Errorf("renew requires exactly one of --check and --apply")
+		}
+		if c.project != "" && !managedID.MatchString(c.project) {
+			return fmt.Errorf("--project must be a lowercase identifier")
+		}
+		if c.timeout <= 0 || c.parallel < 1 || c.parallel > 4 {
+			return fmt.Errorf("renew requires a positive timeout and --parallel between 1 and 4")
 		}
 	case "plan":
 		if (c.operation != "deploy" && c.operation != "retire") || c.timeout <= 0 {
@@ -218,6 +234,7 @@ type managedReport struct {
 	VerifierKey string                `json:"verifier_key,omitempty"`
 	Validation  *managedValidation    `json:"validation,omitempty"`
 	Prune       *managedPruneReport   `json:"prune,omitempty"`
+	Renewal     *managedRenewalReport `json:"renewal,omitempty"`
 }
 
 func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error {
@@ -229,6 +246,12 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 	defer stop()
 	report := managedReport{Version: 2, Action: c.action, CA: c.authority, Phase: "failed", Reason: "operation_failed"}
 	err := c.execute(ctx, compose, docker, &report)
+	if errors.Is(err, errProjectNeedsIssuance) {
+		if writeErr := writeIssuanceJSON(out, report); writeErr != nil {
+			return writeErr
+		}
+		return err
+	}
 	if err != nil {
 		report.Detail = err.Error()
 	} else {
@@ -264,6 +287,14 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	}
 	unlock, err := lockCAState(filepath.Join(store.dir, "lock"))
 	if err != nil {
+		if c.action == "renew" {
+			// Authority state is replaced atomically. This read-only snapshot
+			// can identify a plan held by another process even after a lock timeout.
+			if snapshot, readErr := store.load(); readErr == nil {
+				report.State = &snapshot
+				return errors.Join(err, c.beginRenewalReport(snapshot, report))
+			}
+		}
 		return err
 	}
 	defer unlock()
@@ -302,7 +333,9 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	case "unregister":
 		return store.unregister(ctx, &state, c, report)
 	case "prune":
-		return store.prune(ctx, state, c.pruneApply, c.timeout, report)
+		return store.prune(ctx, state, c.apply, c.timeout, report)
+	case "renew":
+		return store.renew(ctx, compose, &state, c, report)
 	}
 	if state.Pending != "" {
 		return fmt.Errorf("resolve pending plan %s with managed resume or rollback", state.Pending)

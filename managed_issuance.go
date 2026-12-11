@@ -9,6 +9,7 @@ import (
 type managedIssuanceDecision struct {
 	spec        managedCertificate
 	certificate *x509.Certificate
+	priorLeaf   *x509.Certificate
 	prior       certificateOutput
 	pin         string
 	reason      string
@@ -37,6 +38,7 @@ func (s managedStore) prepareManagedIssuance(p *managedPlan, project managedProj
 				if err != nil || reason != "" || fingerprint(pair.Leaf.Raw) != pin {
 					return nil, fmt.Errorf("previous artifact for %q changed or is unavailable", spec.ID)
 				}
+				decision.priorLeaf = pair.Leaf
 				decision.reason = certificateReuseReason(pair.Leaf, template, ca, roots, spec.Days, spec.ECDSA)
 				if decision.reason == "valid_pair" {
 					decision.prior, decision.pin, decision.certificate = prior, pin, pair.Leaf
@@ -46,4 +48,15 @@ func (s managedStore) prepareManagedIssuance(p *managedPlan, project managedProj
 		decisions = append(decisions, decision)
 	}
 	return decisions, nil
+}
+
+func (s managedStore) deploymentCA(issuer string) (*x509.Certificate, error) {
+	ca, err := s.certificate(issuer, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPublicRoot(ca, true); err != nil {
+		return nil, fmt.Errorf("CA in %q: %w", s.keyDir(issuer), err)
+	}
+	return ca, nil
 }
