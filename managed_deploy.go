@@ -64,6 +64,7 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 	d := &managedDeployment{
 		Artifact: artifact, Issuer: p.Current, ProjectDigest: p.Digest, Leaves: make(map[string]string),
 		ComposeFile: p.ComposeFile, ComposeName: p.ComposeName, ComposeDigest: p.ComposeDigest,
+		FileDirectory: input.fileDir,
 	}
 	var key crypto.Signer
 	mtls := input.config.mtlsCertificates()
@@ -218,6 +219,11 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 		return fmt.Errorf("CA in %q: %w", s.keyDir(p.Current), err)
 	}
 	if p.Deployment == nil {
+		if input.fileDir != "" {
+			if err := s.updateFileManifest(input.fileDir, p.Project, true, nil); err != nil {
+				return err
+			}
+		}
 		p.Deployment, err = s.stageDeployment(p, input, ca)
 		if err != nil {
 			return err
@@ -228,12 +234,23 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 		}
 	}
 	d := p.Deployment
+	if !samePath(d.FileDirectory, input.fileDir) {
+		return fmt.Errorf("file_target changed after staging")
+	}
 	if err := s.verifyArtifact(*d, input.config, ca); err != nil {
 		return err
 	}
 	checks, err := prepareManagedVerification(input.config)
 	if err != nil {
 		return err
+	}
+	if d.FileDirectory != "" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.stageFileManifest(p, d, "staged"); err != nil {
+			return err
+		}
 	}
 	if d.ComposeFile != "" {
 		needsOverlap := p.needsOverlapTrust(input.config)
@@ -266,6 +283,9 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 	}
 	if err := s.verifyManagedChecks(ctx, compose, config, *d, checks, ca, p.Timeout, report); err != nil {
 		return err
+	}
+	if d.FileDirectory != "" {
+		return ctx.Err()
 	}
 	_, _, err = p.checkedCompose(ctx, compose.run)
 	return err
@@ -352,7 +372,7 @@ func (s managedStore) validateComposeMounts(d managedDeployment, targets []manag
 	return nil
 }
 
-func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeCommand, p managedPlan, report *managedReport) error {
+func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeCommand, p *managedPlan, report *managedReport) error {
 	if p.Deployment == nil {
 		return nil
 	}
@@ -362,8 +382,14 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 	}
 	restoreCtx, cancel := context.WithTimeout(ctx, p.Timeout)
 	defer cancel()
+	if p.Deployment.FileDirectory != "" && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	previous := p.rollbackDeployment()
 	if previous == nil {
+		if p.Deployment.FileDirectory != "" {
+			return s.stageFileManifest(p, nil, "reverting")
+		}
 		if p.ComposeFile == "" {
 			return nil
 		}
@@ -383,6 +409,11 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 	}
 	if err := s.verifyArtifact(old, config, ca); err != nil {
 		return err
+	}
+	if p.Deployment.FileDirectory != "" {
+		if err := s.stageFileManifest(p, previous, "reverting"); err != nil {
+			return err
+		}
 	}
 	if p.ComposeFile != "" && (old.ComposeFile == "" || !reflect.DeepEqual(old.Services, p.Deployment.Services)) {
 		if _, err := compose.command(restoreCtx, append([]string{"up", "--detach", "--no-deps", "--wait"}, p.Deployment.Services...)...); err != nil {

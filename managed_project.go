@@ -19,6 +19,7 @@ type managedProject struct {
 	ID           string               `json:"project_id"`
 	CA           string               `json:"ca_id"`
 	Compose      string               `json:"compose_file,omitempty"`
+	FileTarget   string               `json:"file_target,omitempty"`
 	Certificates []managedCertificate `json:"certificates"`
 	Targets      []managedTarget      `json:"targets,omitempty"`
 	Checks       []managedCheck       `json:"checks,omitempty"`
@@ -64,6 +65,7 @@ type managedProjectInput struct {
 	config      managedProject
 	digest      string
 	composeFile string
+	fileDir     string
 }
 
 func loadManagedProject(path, caID string) (managedProjectInput, error) {
@@ -74,7 +76,13 @@ func loadManagedProject(path, caID string) (managedProjectInput, error) {
 	if caID == "" {
 		caID = config.CA
 	}
-	return prepareManagedProject(config, path, caID)
+	input, err := prepareManagedProject(config, path, caID)
+	if err == nil && input.fileDir != "" {
+		if fileErr := checkFileDirectory(input.fileDir); fileErr != nil {
+			return managedProjectInput{}, managedManifestIssue("file_target", "", fileErr)
+		}
+	}
+	return input, err
 }
 
 func prepareManagedProject(config managedProject, path, caID string) (managedProjectInput, error) {
@@ -107,6 +115,20 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 			return managedProjectInput{}, managedManifestIssue("compose_file", "", fmt.Errorf("compose_file must stay within the project directory"))
 		}
 	}
+	var fileDir string
+	if config.FileTarget != "" {
+		if compose != "" {
+			return managedProjectInput{}, managedManifestIssue("file_target", "", fmt.Errorf("file_target and compose_file are mutually exclusive"))
+		}
+		dir, err := resolvedPath(filepath.Dir(path))
+		if err != nil {
+			return managedProjectInput{}, managedManifestIssue("file_target", "", err)
+		}
+		if !filepath.IsLocal(config.FileTarget) || filepath.Clean(config.FileTarget) == "." {
+			return managedProjectInput{}, managedManifestIssue("file_target", "", fmt.Errorf("file_target must be a directory inside the project"))
+		}
+		fileDir = filepath.Join(dir, config.FileTarget)
+	}
 	specs := make(map[string]managedCertificate, len(config.Certificates))
 	for _, cert := range config.Certificates {
 		if !managedID.MatchString(cert.ID) || specs[cert.ID].ID != "" || len(cert.Names) == 0 || cert.Days < 0 || cert.Days > maxLeafDays {
@@ -130,6 +152,7 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 		return managedProjectInput{}, managedManifestIssue("targets", "", fmt.Errorf("compose_file requires at least one target"))
 	}
 	var nodes []nodeProbe
+	var hosts []managedCheck
 	endpoints := make(map[string]projectEndpointList)
 	ids := make(map[string]bool)
 	targetChecks := make(map[string]bool)
@@ -200,6 +223,16 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 				return managedProjectInput{}, managedManifestIssue("checks", check.ID, fmt.Errorf("Node check %q contains TLS fields", check.ID))
 			}
 			nodes = append(nodes, nodeProbe{ID: check.ID, Entry: cert.ID, Service: check.Service, Port: check.Port, Path: check.Path})
+		case "host":
+			if check.Address != "" || check.Target != "" || check.ServerName != nil || check.ClientCertificate != nil ||
+				check.HealthPath != nil || check.ClientProbe != nil || check.ClientTarget != "" ||
+				check.Service != "" || check.Port < 1 || check.Port > 65535 {
+				return managedProjectInput{}, managedManifestIssue("checks", check.ID, fmt.Errorf("host check %q requires a loopback port and path", check.ID))
+			}
+			if _, err := projectHealthPath(check.Path); err != nil {
+				return managedProjectInput{}, managedManifestIssue("checks.path", check.ID, err)
+			}
+			hosts = append(hosts, check)
 		default:
 			return managedProjectInput{}, managedManifestIssue("checks.kind", check.ID, fmt.Errorf("unknown check kind %q", check.Kind))
 		}
@@ -207,6 +240,11 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 	for _, target := range config.Targets {
 		if !targetChecks[target.ID] {
 			return managedProjectInput{}, managedManifestIssue("targets", target.ID, fmt.Errorf("Compose target %q requires its own TLS check or mTLS client probe", target.ID))
+		}
+	}
+	for _, host := range hosts {
+		if len(endpoints[host.Certificate]) == 0 {
+			return managedProjectInput{}, managedManifestIssue("checks.certificate", host.ID, fmt.Errorf("host check %q requires a TLS check for the same certificate", host.ID))
 		}
 	}
 	var entries []projectEntry
@@ -228,7 +266,7 @@ func prepareManagedProject(config managedProject, path, caID string) (managedPro
 	if err != nil {
 		return managedProjectInput{}, err
 	}
-	return managedProjectInput{config: config, digest: fingerprint(data), composeFile: compose}, nil
+	return managedProjectInput{config: config, digest: fingerprint(data), composeFile: compose, fileDir: fileDir}, nil
 }
 
 func (m managedProjectInput) retirementCoverage() error {
@@ -278,6 +316,9 @@ func (s managedStore) register(ctx context.Context, run composeCommand, state *m
 		return err
 	}
 	slot := state.project(input.config.ID)
+	if err := s.checkManagedFileTarget(input.fileDir, slot.Deployment); err != nil {
+		return err
+	}
 	if state.Next != "" || state.Previous != "" {
 		if slot.Registration.ID != "" && input.digest != slot.Registration.Digest {
 			return fmt.Errorf("registered targets and checks cannot change during a CA rotation")

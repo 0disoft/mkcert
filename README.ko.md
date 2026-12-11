@@ -277,6 +277,16 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 - **증분 Compose 롤아웃**: 변경되지 않은 인증서는 `certificate_artifacts`를 통해 재사용됩니다. `managed apply`는 인증서 서명이 필요할 때만 CA 개인키를 읽으며, 배포를 확정하기 전에 설정된 검사를 실제 서비스에 대해 수행합니다. `--parallel N` (기본값 `2`, 최대 `4`)으로 동시성을 제어하며, `--group GROUP_ID`로 실패한 단일 종속성 그룹만 `rollback`한 뒤 `resume`할 수 있습니다.
 - **공유 CA**: 서로 다른 `--project ID` 값을 지정해 여러 매니페스트를 하나의 `--ca`에 등록할 수 있습니다 (`authority.projects`가 각 프로젝트를 추적합니다).
 
+### 로컬 앱에 파일로 배포하기
+
+같은 호스트에서 직접 실행하는 앱은 프로젝트 매니페스트에 전용 디렉터리를 `"file_target": "local-tls"`처럼 지정할 수 있습니다. 매니페스트 기준 상대 경로를 사용하며, 첫 배포 때 대상 디렉터리가 비어 있어야 합니다. 이 경로는 버전 관리에서 제외하고 앱에 읽기 권한을 부여합니다.
+
+기존 `register`, `plan`, `apply` 명령을 사용합니다. 앱은 `local-tls/deployment.json`을 한 번 읽고 같은 세대에서 인증서와 키 경로를 가져옵니다. `staged`나 `reverting` 단계에서는 `staged` 값을, `active` 단계에서는 `active` 값을 사용합니다. 선택한 값이 `null`이면 읽을 관리형 PEM 쌍이 없습니다. `deployment_id`가 바뀌면 다시 읽고, `certificates.<인증서 ID>.cert_file`, `key_file`, `ca_file`은 `local-tls` 기준으로 해석합니다. `ca_file`에는 발급 CA의 공개 인증서가 들어 있습니다.
+
+`{"id":"app-ready","kind":"host","certificate":"api","port":8080,"path":"/ready"}`를 검사 목록에 추가하면 mkcert가 `http://127.0.0.1:8080/ready`를 조회합니다. 앱은 직접 HTTPS 요청을 한 뒤 HTTP 200과 `{"status":"ready","peer_leaf_sha256":"<실제로 관측한 SHA-256 지문>"}`을 반환하면 됩니다. 같은 인증서에 대한 `tls` 검사도 구성해야 합니다.
+
+`resume`은 스테이징된 배포 ID를 그대로 사용합니다. `rollback`은 직전 검증 세대로 돌아가며, 첫 배포를 되돌리면 `inactive`가 됩니다. 파일 소비자를 종료하고 등록을 해제하면 매니페스트가 비활성화됩니다. 이미 내보낸 세대별 파일은 대상 디렉터리에 보존됩니다.
+
 ### 프로젝트 등록 해제와 배포 산출물 정리
 
 등록을 해제하기 전에 프로젝트의 Compose 컨테이너를 제거하거나 인증서 파일을 사용하는 앱을 종료합니다. 파일로만 배포한 프로젝트나 Docker 엔진 기록이 없는 기존 Compose 배포는 소비자 종료를 확인한 후 `--confirm-inactive`를 사용합니다. 실행 중이거나 중지된 Compose 컨테이너, 검사한 엔진의 바인드 마운트, 진행 중인 계획이나 CA 교체가 등록 해제를 막을 수 있습니다.

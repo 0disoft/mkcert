@@ -34,6 +34,7 @@ type managedPlan struct {
 	Removals      []managedTrustChange               `json:"trust_changes,omitempty"`
 	TLS           *projectTLSReport                  `json:"verified_tls,omitempty"`
 	Node          []nodeProbeResult                  `json:"verified_node,omitempty"`
+	Host          []nodeProbeResult                  `json:"verified_host,omitempty"`
 	Members       []managedRetirementMember          `json:"retirement_projects,omitempty"`
 	Proofs        []managedProjectProof              `json:"verified_projects,omitempty"`
 	Evidence      map[string]managedExternalEvidence `json:"external_evidence,omitempty"`
@@ -49,6 +50,7 @@ type managedProjectProof struct {
 	Project string            `json:"project_id"`
 	TLS     *projectTLSReport `json:"tls,omitempty"`
 	Node    []nodeProbeResult `json:"node,omitempty"`
+	Host    []nodeProbeResult `json:"host,omitempty"`
 	Detail  string            `json:"detail,omitempty"`
 }
 
@@ -167,6 +169,9 @@ func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand,
 		return input, err
 	}
 	p.Project, p.Digest, p.Previous = input.config.ID, input.digest, state.project(project).Deployment
+	if err := s.checkManagedFileTarget(input.fileDir, p.Previous); err != nil {
+		return input, err
+	}
 	if input.composeFile != "" {
 		name := ""
 		if p.Previous != nil {
@@ -323,7 +328,7 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		}
 		p.Deployment.Converged = p.ComposeFile != ""
 	}
-	p.TLS, p.Node = report.TLS, report.Node
+	p.TLS, p.Node, p.Host = report.TLS, report.Node, report.Host
 	p.Proofs = report.Projects
 	p.Phase = "verified"
 	if err := s.savePlan(&p); err != nil {
@@ -334,8 +339,12 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 
 func (s managedStore) checkedPlanProject(state managedAuthority, p managedPlan) (managedProjectInput, error) {
 	input, err := s.registeredProject(state, p.Project)
-	if err == nil && (input.digest != p.Digest || input.composeFile != p.ComposeFile) {
-		err = fmt.Errorf("project configuration changed after planning")
+	if err == nil {
+		if input.digest != p.Digest || input.composeFile != p.ComposeFile {
+			err = fmt.Errorf("project configuration changed after planning")
+		} else {
+			err = s.checkManagedFileTarget(input.fileDir, state.project(p.Project).Deployment)
+		}
 	}
 	return input, err
 }
@@ -343,6 +352,17 @@ func (s managedStore) checkedPlanProject(state managedAuthority, p managedPlan) 
 func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error {
 	if state.Pending != p.ID {
 		return fmt.Errorf("planned operation is not reserved")
+	}
+	if p.Kind == "deploy" && p.Deployment != nil && p.Deployment.FileDirectory != "" {
+		// The plan has already recorded verification. Resume can finish the
+		// authority update if interruption occurs after publishing the manifest.
+		target, phase := p.Deployment, "staged"
+		if p.Phase == "reverted" {
+			target, phase = p.rollbackDeployment(), "reverting"
+		}
+		if err := s.finalizeFileManifest(p, target, phase); err != nil {
+			return err
+		}
 	}
 	switch {
 	case p.Phase == "reverted" && p.Kind == "deploy":
@@ -399,7 +419,7 @@ func (s managedStore) beginRollback(ctx context.Context, run composeCommand, sta
 	}
 	var err error
 	if p.Kind == "deploy" {
-		err = s.restoreManagedDeployment(ctx, run, *p, report)
+		err = s.restoreManagedDeployment(ctx, run, p, report)
 	} else {
 		err = s.restoreManagedTrust(p, report)
 	}

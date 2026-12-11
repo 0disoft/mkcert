@@ -302,7 +302,7 @@ func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCom
 			}
 			group.Phase, group.Detail = "failed", res.err.Error()
 			if len(failures) == 0 {
-				report.TLS, report.Node = res.report.TLS, res.report.Node
+				report.TLS, report.Node, report.Host = res.report.TLS, res.report.Node, res.report.Host
 			}
 			failures = append(failures, fmt.Errorf("%s (%s): %w", group.ID, strings.Join(group.Services, ", "), res.err))
 		}

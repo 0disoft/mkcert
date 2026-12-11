@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"path/filepath"
 	"time"
 )
@@ -17,6 +18,7 @@ type managedVerification struct {
 	tls          map[string]managedTLSChecks
 	tlsIndices   map[string]int
 	nodes        []nodeProbe
+	hosts        []nodeProbe
 	nodeClients  map[string]string
 }
 
@@ -53,6 +55,12 @@ func prepareManagedVerification(project managedProject) (managedVerification, er
 			}
 		case "node":
 			prepared.nodes = append(prepared.nodes, nodeProbe{ID: check.ID, Entry: check.Certificate, Service: check.Service, Port: check.Port, Path: check.Path})
+		case "host":
+			path, err := projectHealthPath(check.Path)
+			if err != nil {
+				return managedVerification{}, err
+			}
+			prepared.hosts = append(prepared.hosts, nodeProbe{ID: check.ID, Entry: check.Certificate, Port: check.Port, Path: path})
 		}
 	}
 	for _, spec := range project.Certificates {
@@ -85,6 +93,11 @@ func (v managedVerification) forChecks(checks []managedCheck) managedVerificatio
 	for _, probe := range v.nodes {
 		if ids[probe.ID] {
 			scoped.nodes = append(scoped.nodes, probe)
+		}
+	}
+	for _, probe := range v.hosts {
+		if ids[probe.ID] {
+			scoped.hosts = append(scoped.hosts, probe)
 		}
 	}
 	return scoped
@@ -121,14 +134,21 @@ func (s managedStore) verifyManagedChecks(ctx context.Context, compose projectCo
 	if err != nil {
 		return err
 	}
+	var nodeErr, hostErr error
 	if len(checks.nodes) > 0 {
+		probeCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		report.Node = newNodeProbeResults(checks.nodes, d.Leaves)
 		for i := range report.Node {
 			report.Node[i].ExpectedClient = d.Leaves[checks.nodeClients[report.Node[i].ID]]
 		}
-		nodeCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		return verifyNodeProbeResults(nodeCtx, compose, cfg, report.Node)
+		nodeErr = verifyNodeProbeResults(probeCtx, compose, cfg, report.Node)
 	}
-	return nil
+	if len(checks.hosts) > 0 {
+		report.Host = newNodeProbeResults(checks.hosts, d.Leaves)
+		hostCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		hostErr = verifyHostProbes(hostCtx, report.Host)
+	}
+	return errors.Join(nodeErr, hostErr)
 }

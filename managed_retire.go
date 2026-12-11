@@ -28,9 +28,9 @@ func (s managedStore) applyRetirementPlan(ctx context.Context, run composeComman
 		var check managedReport
 		err := s.verifyRetirementProject(ctx, run, *state, scope, ca, &check)
 		if len(scopes) == 1 {
-			report.TLS, report.Node = check.TLS, check.Node
+			report.TLS, report.Node, report.Host = check.TLS, check.Node, check.Host
 		} else {
-			proof := managedProjectProof{Project: scope.Project, TLS: check.TLS, Node: check.Node}
+			proof := managedProjectProof{Project: scope.Project, TLS: check.TLS, Node: check.Node, Host: check.Host}
 			if err != nil {
 				proof.Detail = err.Error()
 			}

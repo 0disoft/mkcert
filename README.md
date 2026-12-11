@@ -277,6 +277,30 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 - **Incremental Compose rollouts**: Unchanged certificates are reused via `certificate_artifacts`. Managed apply reads the CA private key only when it needs to sign a certificate and runs the configured checks against live services before committing the deployment. `--parallel N` (default `2`, max `4`) controls concurrency, and `--group GROUP_ID` lets `rollback` restore a single failed dependency group before `resume`.
 - **Shared CA**: Register multiple manifests against one `--ca` with distinct `--project ID` values (`authority.projects` tracks each project).
 
+### Deploy to a local app
+
+For an app running directly on the same host, give the project a dedicated `file_target` directory relative to its manifest. The directory must be empty when first claimed. Keep it outside source control and give the app read access to it.
+
+```json
+{
+  "schema_version": 6,
+  "project_id": "local-api",
+  "ca_id": "dev",
+  "file_target": "local-tls",
+  "certificates": [{ "id": "api", "names": ["localhost"] }],
+  "checks": [
+    { "id": "api-tls", "kind": "tls", "certificate": "api", "address": "localhost:8443" },
+    { "id": "app-ready", "kind": "host", "certificate": "api", "port": 8080, "path": "/ready" }
+  ]
+}
+```
+
+Use the normal `register`, `plan`, and `apply` commands. Have the app read `local-tls/deployment.json` as one snapshot and use one generation for both PEM paths. The schema version is `1`. On `staged` or `reverting`, load `staged` so live checks can see the candidate. On `active`, use `active`. A null selected generation means there is no managed pair to load. Reload when the selected `deployment_id` changes. Resolve `certificates.api.cert_file`, `certificates.api.key_file`, and `ca_file` relative to `local-tls`. The CA file contains the issuer's public certificate.
+
+The optional `host` check requests `http://127.0.0.1:8080/ready`. Have the app make its own HTTPS request and return HTTP 200 with `{"status":"ready","peer_leaf_sha256":"<observed SHA-256 fingerprint>"}`. mkcert compares the fingerprint to the issued certificate. Each host check also requires a TLS check for the same certificate.
+
+`resume` keeps the staged deployment ID. `rollback` switches the manifest back to the previous verified generation, or to `inactive` after rolling back the first deployment. Unregistering deactivates the manifest once the file consumers have been retired. Exported generations stay in the target directory for file consumers and rollback.
+
 ### Unregister a project and prune deployments
 
 Remove the project's Compose containers or retire its file consumers before unregistering it. For a deployed file-only project or an older Compose deployment without Docker engine records, use `--confirm-inactive` after retiring its consumers. Running and stopped Compose containers, bind mounts on the inspected engine, pending plans, and CA rotation can block unregistering.

@@ -29,6 +29,14 @@ func (s managedStore) unregister(ctx context.Context, state *managedAuthority, c
 	if err := s.checkUnregisterConsumers(ctx, project, c.confirmInactive, c.timeout); err != nil {
 		return err
 	}
+	if active := project.Deployment; active != nil && active.FileDirectory != "" {
+		if err := s.updateFileManifest(active.FileDirectory, c.project, false, func(m *managedFileManifest) error {
+			m.Phase, m.Plan, m.Active, m.Staged = "inactive", "", nil, nil
+			return nil
+		}); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	delete(registry, c.project)
 	next := *state
 	next.setProjectRegistry(registry)

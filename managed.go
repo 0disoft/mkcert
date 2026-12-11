@@ -212,6 +212,7 @@ type managedReport struct {
 	Plan        *managedPlan          `json:"plan,omitempty"`
 	TLS         *projectTLSReport     `json:"tls,omitempty"`
 	Node        []nodeProbeResult     `json:"node,omitempty"`
+	Host        []nodeProbeResult     `json:"host,omitempty"`
 	Trust       *publicTrustReport    `json:"trust,omitempty"`
 	Projects    []managedProjectProof `json:"project_checks,omitempty"`
 	VerifierKey string                `json:"verifier_key,omitempty"`

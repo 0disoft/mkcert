@@ -177,6 +177,16 @@ func newNodeProbeResults(probes []nodeProbe, pins map[string]string) []nodeProbe
 }
 
 func verifyNodeProbeResults(ctx context.Context, compose projectCompose, config composeConfiguration, results []nodeProbeResult) error {
+	return verifyRuntimeProbeResults(ctx, "Node", results, func(ctx context.Context, result *nodeProbeResult) {
+		if _, ok := config.Services[result.Service]; !ok {
+			result.ReasonCode = "unknown_compose_service"
+			return
+		}
+		compose.checkNodeProbe(ctx, result)
+	})
+}
+
+func verifyRuntimeProbeResults(ctx context.Context, runtime string, results []nodeProbeResult, probe func(context.Context, *nodeProbeResult)) error {
 	jobs := make(chan int)
 	var workers sync.WaitGroup
 	for range min(4, len(results)) {
@@ -189,11 +199,7 @@ func verifyNodeProbeResults(ctx context.Context, compose projectCompose, config 
 				case ctx.Err() != nil:
 					result.ReasonCode = "probe_timeout"
 				default:
-					if _, ok := config.Services[result.Service]; !ok {
-						result.ReasonCode = "unknown_compose_service"
-						continue
-					}
-					compose.checkNodeProbe(ctx, result)
+					probe(ctx, result)
 				}
 			}
 		})
@@ -210,7 +216,7 @@ func verifyNodeProbeResults(ctx context.Context, compose projectCompose, config 
 		}
 	}
 	if failures > 0 {
-		return fmt.Errorf("%d of %d Node runtime probes failed", failures, len(results))
+		return fmt.Errorf("%d of %d %s runtime probes failed", failures, len(results), runtime)
 	}
 	return nil
 }
@@ -281,15 +287,21 @@ func checkNodeProbeResponse(output []byte, result *nodeProbeResult) {
 		result.ReasonCode = "probe_response_invalid"
 		return
 	}
-	result.HTTPStatus = response.HTTPStatus
+	checkRuntimeProbeResponse(response.HTTPStatus, []byte(response.Body), result)
+}
+
+const runtimeProbeBodyLimit = 4096
+
+func checkRuntimeProbeResponse(status int, data []byte, result *nodeProbeResult) {
+	result.HTTPStatus = status
 	var body struct {
 		Status     string `json:"status"`
 		ReasonCode string `json:"reason_code"`
 		PeerLeaf   string `json:"peer_leaf_sha256"`
 		ClientLeaf string `json:"client_leaf_sha256"`
 	}
-	validBody := len(response.Body) <= 4096 && json.Unmarshal([]byte(response.Body), &body) == nil
-	if response.HTTPStatus < 200 || response.HTTPStatus >= 300 {
+	validBody := len(data) <= runtimeProbeBodyLimit && json.Unmarshal(data, &body) == nil
+	if status < 200 || status >= 300 {
 		result.ReasonCode = "probe_http_error"
 		if validBody && body.Status == "failed" {
 			switch body.ReasonCode {
