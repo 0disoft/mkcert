@@ -22,7 +22,7 @@ const managedUsage = `Managed projects (v2):
   mkcert managed unregister --state DIR --ca ID --project ID [--confirm-inactive] [--timeout DURATION]
   mkcert managed prune --state DIR --ca ID [--apply] [--timeout DURATION]
   mkcert managed renew --state DIR --ca ID [--project ID] (--check | --apply) [--timeout DURATION] [--parallel N]
-  mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N]
+  mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N] [--require-external-tls]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
   mkcert managed rollback --state DIR --ca ID --plan ID --group ID
   mkcert managed verifier-keygen --out FILE
@@ -44,6 +44,7 @@ type managedCommand struct {
 	operation, planID, stores, generation                         string
 	overlap, ecdsa, checkCompose                                  bool
 	confirmInactive, apply, renewCheck                            bool
+	requireExternalTLS                                            bool
 	timeout                                                       time.Duration
 	parallel                                                      int
 	group, check, challenge, key, proof                           string
@@ -75,6 +76,7 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.BoolVar(&c.apply, "apply", false, "apply the requested changes")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
 	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent deployment groups")
+	flags.BoolVar(&c.requireExternalTLS, "require-external-tls", false, "require signed external TLS checks before completing a deployment")
 	flags.StringVar(&c.group, "group", "", "deployment group ID")
 	if c.action == "renew" {
 		flags.BoolVar(&c.renewCheck, "check", false, "report renewal decisions without applying them")
@@ -99,7 +101,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"unregister":      {"project", "confirm-inactive", "timeout"},
 		"prune":           {"apply", "timeout"},
 		"renew":           {"project", "check", "apply", "timeout", "parallel"},
-		"plan":            {"project", "operation", "timeout", "parallel"},
+		"plan":            {"project", "operation", "timeout", "parallel", "require-external-tls"},
 		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
 		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
 		"challenge": {"plan", "project", "check", "out"}, "submit": {"plan", "proof"},
@@ -179,6 +181,9 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		if c.parallel < 1 || c.parallel > 4 {
 			return fmt.Errorf("--parallel must be between 1 and 4")
 		}
+		if c.requireExternalTLS && c.operation != "deploy" {
+			return fmt.Errorf("--require-external-tls is available only for deployment plans")
+		}
 	case "apply", "resume", "rollback":
 		if !operationID.MatchString(c.planID) {
 			return fmt.Errorf("a valid --plan ID is required")
@@ -254,13 +259,20 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 	}
 	if err != nil {
 		report.Detail = err.Error()
+		if errors.Is(err, errManagedExternalVerificationRequired) {
+			report.Reason = "external_verification_required"
+		}
 	} else {
 		report.Reason = "ok"
 		if report.Phase == "failed" {
 			report.Phase = "complete"
 		}
 	}
-	return errors.Join(err, writeIssuanceJSON(out, report))
+	writeErr := writeIssuanceJSON(out, report)
+	if writeErr != nil && errors.Is(err, errManagedExternalVerificationRequired) {
+		return writeErr
+	}
+	return errors.Join(err, writeErr)
 }
 
 func (c managedCommand) execute(ctx context.Context, compose, docker composeCommand, report *managedReport) error {
@@ -344,7 +356,7 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	case "register":
 		return store.register(ctx, compose, &state, c.config, c.legacy, report)
 	case "plan":
-		return store.plan(ctx, compose, state, c.operation, c.project, c.timeout, c.parallel, report)
+		return store.plan(ctx, compose, state, c.operation, c.project, c.timeout, c.parallel, c.requireExternalTLS, report)
 	case "prepare-ca":
 		return store.prepareCA(&state, c.ecdsa)
 	case "activate-ca":

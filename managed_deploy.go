@@ -241,6 +241,10 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 	if err != nil {
 		return err
 	}
+	if p.Phase == managedAwaitingExternal {
+		// The candidate is already in use. Recheck it before approval.
+		return s.verifyDeploymentCandidate(ctx, compose, config, p, checks, ca, report)
+	}
 	if d.FileDirectory != "" {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -278,13 +282,17 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 			return err
 		}
 	}
-	if err := s.verifyManagedChecks(ctx, compose, config, *d, checks, ca, p.Timeout, report); err != nil {
+	return s.verifyDeploymentCandidate(ctx, compose, config, p, checks, ca, report)
+}
+
+func (s managedStore) verifyDeploymentCandidate(ctx context.Context, compose projectCompose, config composeConfiguration, p *managedPlan, checks managedVerification, ca *x509.Certificate, report *managedReport) error {
+	if err := s.verifyManagedChecks(ctx, compose, config, *p.Deployment, checks, ca, p.Timeout, report); err != nil {
 		return err
 	}
-	if d.FileDirectory != "" {
+	if p.Deployment.FileDirectory != "" {
 		return ctx.Err()
 	}
-	_, _, err = p.checkedCompose(ctx, compose.run)
+	_, _, err := p.checkedCompose(ctx, compose.run)
 	return err
 }
 

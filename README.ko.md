@@ -320,6 +320,25 @@ mkcert managed migrate-project --ca dev --project web --config mkcert.json --out
 mk register --config project.json --legacy mkcert.json
 ```
 
+### 배포를 확정하기 전에 외부 TLS 검증
+
+등록된 프로젝트에 Ed25519 `verifier_key`를 포함한 `external_tls` 검사를 추가하고, `plan --require-external-tls`로 배포를 계획합니다. 첫 `apply`는 후보 인증서로 서비스를 전환하고 로컬 검사를 수행한 뒤 `awaiting_external` 상태와 종료 코드 `4`를 반환합니다.
+
+```sh
+mkcert managed plan --state STATE --ca dev --project app --require-external-tls
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID
+mkcert managed challenge --state STATE --ca dev --plan PLAN_ID --project app --check ci-tls --out challenge.json
+
+# 외부 검증 호스트에서 실행
+mkcert managed attest --challenge challenge.json --key verifier.key --out proof.json
+
+# CA를 관리하는 호스트에서 실행
+mkcert managed submit --state STATE --ca dev --plan PLAN_ID --proof proof.json
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID
+```
+
+외부 검사마다 유효한 증거를 제출합니다. 챌린지는 15분 동안 유효하며 배포 계획, 스테이징된 세대, 리프 인증서 지문에 연결됩니다. `resume`은 증거와 로컬 배포 상태를 다시 확인한 뒤 활성 세대를 확정합니다. 대기 중에는 `managed rollback --plan PLAN_ID`로 이전 세대를 복원할 수 있습니다. 외부 검증을 요구하는 배포에는 관리 호스트와 검증 호스트 모두 mkcert v2.8.0 이상을 사용합니다.
+
 ### 관리형 CA 교체 및 외부 TLS 증명
 
 ```bash

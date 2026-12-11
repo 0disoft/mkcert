@@ -10,34 +10,37 @@ import (
 	"time"
 )
 
+const managedAwaitingExternal = "awaiting_external"
+
 type managedPlan struct {
-	Version       int                                `json:"schema_version"`
-	ID            string                             `json:"id"`
-	Kind          string                             `json:"operation"`
-	Phase         string                             `json:"phase"`
-	Revision      uint64                             `json:"authority_revision"`
-	Project       string                             `json:"project_id,omitempty"`
-	Digest        string                             `json:"project_sha256,omitempty"`
-	Current       string                             `json:"issuer_sha256"`
-	OldCA         string                             `json:"previous_ca_sha256,omitempty"`
-	Timeout       time.Duration                      `json:"timeout_ns"`
-	ComposeFile   string                             `json:"compose_file,omitempty"`
-	ComposeName   string                             `json:"compose_name,omitempty"`
-	ComposeDigest string                             `json:"compose_sha256,omitempty"`
-	Previous      *managedDeployment                 `json:"previous_deployment,omitempty"`
-	Deployment    *managedDeployment                 `json:"staged_deployment,omitempty"`
-	Overlap       *managedDeployment                 `json:"overlap_deployment,omitempty"`
-	Parallel      int                                `json:"parallel,omitempty"`
-	Grouped       bool                               `json:"grouped,omitempty"`
-	Groups        []managedDeployGroup               `json:"groups,omitempty"`
-	OverlapReady  bool                               `json:"overlap_verified,omitempty"`
-	Removals      []managedTrustChange               `json:"trust_changes,omitempty"`
-	TLS           *projectTLSReport                  `json:"verified_tls,omitempty"`
-	Node          []nodeProbeResult                  `json:"verified_node,omitempty"`
-	Host          []nodeProbeResult                  `json:"verified_host,omitempty"`
-	Members       []managedRetirementMember          `json:"retirement_projects,omitempty"`
-	Proofs        []managedProjectProof              `json:"verified_projects,omitempty"`
-	Evidence      map[string]managedExternalEvidence `json:"external_evidence,omitempty"`
+	Version            int                                `json:"schema_version"`
+	ID                 string                             `json:"id"`
+	Kind               string                             `json:"operation"`
+	Phase              string                             `json:"phase"`
+	Revision           uint64                             `json:"authority_revision"`
+	Project            string                             `json:"project_id,omitempty"`
+	Digest             string                             `json:"project_sha256,omitempty"`
+	Current            string                             `json:"issuer_sha256"`
+	OldCA              string                             `json:"previous_ca_sha256,omitempty"`
+	Timeout            time.Duration                      `json:"timeout_ns"`
+	ComposeFile        string                             `json:"compose_file,omitempty"`
+	ComposeName        string                             `json:"compose_name,omitempty"`
+	ComposeDigest      string                             `json:"compose_sha256,omitempty"`
+	Previous           *managedDeployment                 `json:"previous_deployment,omitempty"`
+	Deployment         *managedDeployment                 `json:"staged_deployment,omitempty"`
+	Overlap            *managedDeployment                 `json:"overlap_deployment,omitempty"`
+	Parallel           int                                `json:"parallel,omitempty"`
+	Grouped            bool                               `json:"grouped,omitempty"`
+	Groups             []managedDeployGroup               `json:"groups,omitempty"`
+	OverlapReady       bool                               `json:"overlap_verified,omitempty"`
+	Removals           []managedTrustChange               `json:"trust_changes,omitempty"`
+	TLS                *projectTLSReport                  `json:"verified_tls,omitempty"`
+	Node               []nodeProbeResult                  `json:"verified_node,omitempty"`
+	Host               []nodeProbeResult                  `json:"verified_host,omitempty"`
+	Members            []managedRetirementMember          `json:"retirement_projects,omitempty"`
+	Proofs             []managedProjectProof              `json:"verified_projects,omitempty"`
+	Evidence           map[string]managedExternalEvidence `json:"external_evidence,omitempty"`
+	ExternalApprovedAt *time.Time                         `json:"external_approved_at,omitempty"`
 }
 
 type managedRetirementMember struct {
@@ -67,7 +70,7 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 	if err := readCAState(s.planPath(id), &p); err != nil {
 		return p, err
 	}
-	if p.Version != 1 || p.ID != id || (p.Kind != "deploy" && p.Kind != "retire") || p.Revision == 0 ||
+	if !validManagedPlanVersion(p) || p.ID != id || (p.Kind != "deploy" && p.Kind != "retire") || p.Revision == 0 ||
 		!validManagedPlanScope(p) || !validManagedGroups(p) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
 		(p.OldCA != "" && !managedFingerprint(p.OldCA)) || (p.Kind == "retire" && p.OldCA == "") ||
 		(p.Previous != nil && !validManagedDeployment(p.Previous)) || (p.Deployment != nil && !validManagedDeployment(p.Deployment)) ||
@@ -76,11 +79,35 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 		return p, fmt.Errorf("invalid managed plan")
 	}
 	switch p.Phase {
-	case "planned", "staged", "removing", "verified", "complete", "reverting", "reverted", "rolled_back":
+	case "planned", "staged", "removing", managedAwaitingExternal, "verified", "complete", "reverting", "reverted", "rolled_back":
 	default:
 		return p, fmt.Errorf("invalid managed plan phase %q", p.Phase)
 	}
 	return p, nil
+}
+
+func (p managedPlan) requiresDeploymentEvidence() bool {
+	return p.Version == 2 && p.Kind == "deploy"
+}
+
+func validManagedPlanVersion(p managedPlan) bool {
+	if p.Version == 1 {
+		return p.ExternalApprovedAt == nil && p.Phase != managedAwaitingExternal
+	}
+	if !p.requiresDeploymentEvidence() || p.Phase == "removing" ||
+		(p.ExternalApprovedAt != nil && p.ExternalApprovedAt.IsZero()) ||
+		(p.Deployment != nil && (p.Deployment.Issuer != p.Current || p.Deployment.ProjectDigest != p.Digest)) {
+		return false
+	}
+	switch p.Phase {
+	case "planned", "staged":
+		return p.ExternalApprovedAt == nil
+	case managedAwaitingExternal:
+		return p.Deployment != nil && p.ExternalApprovedAt == nil
+	case "verified", "complete":
+		return p.Deployment != nil && p.ExternalApprovedAt != nil
+	}
+	return true
 }
 
 func validManagedPlanScope(p managedPlan) bool {
@@ -113,7 +140,7 @@ func (s managedStore) savePlan(p *managedPlan) error {
 	return writeCAState(path, p)
 }
 
-func (s managedStore) plan(ctx context.Context, run composeCommand, state managedAuthority, kind, project string, timeout time.Duration, parallel int, report *managedReport) error {
+func (s managedStore) plan(ctx context.Context, run composeCommand, state managedAuthority, kind, project string, timeout time.Duration, parallel int, requireExternal bool, report *managedReport) error {
 	ids := state.projectIDs()
 	p := managedPlan{
 		Version: 1, ID: newOperationID(), Kind: kind, Phase: "planned", Revision: state.Revision,
@@ -148,6 +175,11 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 			if err := p.validateRetirement(state, input); err != nil {
 				return err
 			}
+		} else if requireExternal {
+			if !slices.ContainsFunc(input.config.Checks, func(check managedCheck) bool { return check.Kind == "external_tls" }) {
+				return fmt.Errorf("--require-external-tls requires at least one external_tls check in the project")
+			}
+			p.Version = 2
 		}
 	}
 	if err := s.savePlan(&p); err != nil {
@@ -315,6 +347,9 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		}
 	}
 	if state.Pending == "" {
+		if p.Phase == managedAwaitingExternal {
+			return fmt.Errorf("external verification requires the reserved deployment plan")
+		}
 		state.Pending = p.ID
 		if err := s.save(state); err != nil {
 			return err
@@ -323,6 +358,11 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 
 	switch p.Kind {
 	case "deploy":
+		if p.Phase == managedAwaitingExternal {
+			if err := requireDeploymentProofs(p, input.config, state.ID, time.Now().UTC()); err != nil {
+				return fmt.Errorf("%w: %w", errManagedExternalVerificationRequired, err)
+			}
+		}
 		err = s.applyDeploymentPlan(ctx, compose, config, &p, input, report)
 	case "retire":
 		err = s.applyRetirementPlan(ctx, run, state, &p, report)
@@ -338,6 +378,22 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	}
 	p.TLS, p.Node, p.Host = report.TLS, report.Node, report.Host
 	p.Proofs = report.Projects
+	if p.requiresDeploymentEvidence() {
+		if p.Phase != managedAwaitingExternal {
+			p.Phase = managedAwaitingExternal
+			if err := s.savePlan(&p); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		approvedAt := time.Now().UTC()
+		if err := requireDeploymentProofs(p, input.config, state.ID, approvedAt); err != nil {
+			return fmt.Errorf("%w: %w", errManagedExternalVerificationRequired, err)
+		}
+		p.ExternalApprovedAt = &approvedAt
+	}
 	p.Phase = "verified"
 	if err := s.savePlan(&p); err != nil {
 		return err
@@ -360,6 +416,20 @@ func (s managedStore) checkedPlanProject(state managedAuthority, p managedPlan) 
 func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error {
 	if state.Pending != p.ID {
 		return fmt.Errorf("planned operation is not reserved")
+	}
+	if p.requiresDeploymentEvidence() && p.Phase == "verified" {
+		input, err := s.checkedPlanProject(*state, *p)
+		if err != nil {
+			return err
+		}
+		// Approval is the durable verification boundary. A journal replay
+		// checks proof freshness at the saved approval time.
+		if p.ExternalApprovedAt == nil {
+			return fmt.Errorf("the deployment has no recorded external TLS approval")
+		}
+		if err := requireDeploymentProofs(*p, input.config, state.ID, *p.ExternalApprovedAt); err != nil {
+			return err
+		}
 	}
 	if p.Kind == "deploy" && p.Deployment != nil && p.Deployment.FileDirectory != "" {
 		// The plan has already recorded verification. Resume can finish the

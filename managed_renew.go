@@ -92,7 +92,7 @@ func (s managedStore) renew(ctx context.Context, run composeCommand, state *mana
 		report.Phase, report.Reason = "complete", "renewal_needed"
 		return errProjectNeedsIssuance
 	}
-	if err := s.plan(ctx, run, *state, "deploy", project, c.timeout, c.parallel, report); err != nil {
+	if err := s.plan(ctx, run, *state, "deploy", project, c.timeout, c.parallel, false, report); err != nil {
 		return err
 	}
 	if err := s.runPlan(ctx, run, state, report.PlanID, "apply", report); err != nil {

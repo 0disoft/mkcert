@@ -334,6 +334,25 @@ mkcert managed migrate-project --ca dev --project web --config mkcert.json --out
 mk register --config project.json --legacy mkcert.json
 ```
 
+### Require external TLS proof before deployment completes
+
+Register one or more `external_tls` checks with their enrolled Ed25519 `verifier_key` values. Use `--require-external-tls` when planning the deployment. The initial apply switches services to the candidate, runs configured local checks, and exits with status `4` and phase `awaiting_external`.
+
+```sh
+mkcert managed plan --state STATE --ca dev --project app --require-external-tls
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID
+mkcert managed challenge --state STATE --ca dev --plan PLAN_ID --project app --check ci-tls --out challenge.json
+
+# On the external verifier
+mkcert managed attest --challenge challenge.json --key verifier.key --out proof.json
+
+# Back on the authority host
+mkcert managed submit --state STATE --ca dev --plan PLAN_ID --proof proof.json
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID
+```
+
+Submit a fresh proof for every external check. Each challenge is valid for 15 minutes and binds the deployment plan, staged generation and leaf fingerprint. Resume checks the proofs and rechecks local deployment health before marking the generation active. During the wait, `managed rollback --plan PLAN_ID` can restore the previous generation. Use mkcert v2.8.0 or later on the authority and verifier hosts for these deployment plans.
+
 ### Managed CA rotation & external TLS attestation
 
 ```bash

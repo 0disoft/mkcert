@@ -174,6 +174,9 @@ func main() {
 		if errors.Is(err, errProjectNeedsIssuance) {
 			os.Exit(3)
 		}
+		if errors.Is(err, errManagedExternalVerificationRequired) {
+			os.Exit(4)
+		}
 		log.Printf("ERROR: %s", err)
 		os.Exit(1)
 	}
