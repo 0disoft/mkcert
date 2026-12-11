@@ -101,6 +101,25 @@ func TestManagedUnregisterRestoresFileManifestOnAuthorityWriteFailure(t *testing
 	}
 }
 
+func TestManagedDockerBindOverlap(t *testing.T) {
+	root := t.TempDir()
+	artifacts := filepath.Join(root, "deployments")
+	mounted := filepath.Join(artifacts, "key")
+	sibling := filepath.Join(artifacts, "key-other")
+	var inventory managedDockerInventory
+	inventory.addBind(filepath.Join(artifacts, "KEY", "certificates"))
+	if !inventory.bindsArtifact(mounted) {
+		t.Fatal("a case-folded descendant bind must protect the artifact")
+	}
+	if inventory.bindsArtifact(sibling) {
+		t.Fatal("a sibling with a shared path prefix must remain eligible")
+	}
+	inventory.addBind(artifacts)
+	if !inventory.bindsArtifact(artifacts) || !inventory.bindsArtifact(sibling) {
+		t.Fatal("an explicit bind on an indexed ancestor must protect its descendants")
+	}
+}
+
 func TestManagedPruneProtectsPlansAndDockerMounts(t *testing.T) {
 	stateDir := t.TempDir()
 	_, ok := managedTestCLI(t, stateDir, nil)

@@ -124,7 +124,8 @@ func (s managedStore) recordComposeUse(ctx context.Context, d managedDeployment,
 type managedDockerInventory struct {
 	engine   string
 	projects map[string]bool
-	binds    []string
+	// Exact bind sources are true. Their unmounted ancestors are false.
+	binds map[string]bool
 }
 
 type managedContainerMounts struct {
@@ -200,7 +201,8 @@ func (i *managedDockerInventory) readContainers(ctx context.Context, data []byte
 			if err != nil {
 				return fmt.Errorf("resolve Docker bind source: %w", err)
 			}
-			i.binds = append(i.binds, filepath.Clean(path), resolved)
+			i.addBind(filepath.Clean(path))
+			i.addBind(resolved)
 		}
 	}
 	if len(seen) != len(ids) {
@@ -229,21 +231,47 @@ func dockerBindPath(ctx context.Context, path string) (string, error) {
 	return path, nil
 }
 
-func (i managedDockerInventory) bindsArtifact(path string) bool {
-	return slices.ContainsFunc(i.binds, func(source string) bool {
-		return dockerPathWithin(path, source) || dockerPathWithin(source, path)
-	})
+func (i *managedDockerInventory) addBind(path string) {
+	// A Docker bind may use a case-insensitive filesystem even from Linux.
+	if i.binds == nil {
+		i.binds = make(map[string]bool)
+	}
+	key := projectPathKey(path)
+	_, indexed := i.binds[key]
+	i.binds[key] = true
+	if indexed {
+		return
+	}
+	for {
+		parent := filepath.Dir(path)
+		if parent == path {
+			return
+		}
+		key := projectPathKey(parent)
+		if _, indexed := i.binds[key]; indexed {
+			return
+		}
+		i.binds[key] = false
+		path = parent
+	}
 }
 
-func dockerPathWithin(dir, path string) bool {
-	// A Docker bind may use a case-insensitive filesystem even from Linux.
+func (i managedDockerInventory) bindsArtifact(path string) bool {
+	if len(i.binds) == 0 {
+		return false
+	}
+	// A bind on or below the artifact protects it.
+	if _, indexed := i.binds[projectPathKey(path)]; indexed {
+		return true
+	}
+	// Only an actual bind above the artifact protects it, not a sibling bind.
 	for {
-		if strings.EqualFold(dir, path) {
-			return true
-		}
 		parent := filepath.Dir(path)
 		if parent == path {
 			return false
+		}
+		if i.binds[projectPathKey(parent)] {
+			return true
 		}
 		path = parent
 	}
