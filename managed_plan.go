@@ -332,16 +332,20 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	if p.Phase == "verified" {
 		return s.commitPlan(state, &p)
 	}
+	return s.applyPlan(ctx, run, state, &p, report)
+}
 
+func (s managedStore) applyPlan(ctx context.Context, run composeCommand, state *managedAuthority, p *managedPlan, report *managedReport) error {
 	var input managedProjectInput
 	var compose projectCompose
 	var config composeConfiguration
+	var err error
 	if p.Kind == "retire" {
 		if _, err := p.retirementScopes(*state); err != nil {
 			return err
 		}
 	} else {
-		input, err = s.checkedPlanProject(*state, p)
+		input, err = s.checkedPlanProject(*state, *p)
 		if err != nil {
 			return err
 		}
@@ -350,32 +354,29 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 			return err
 		}
 	}
-	if state.Pending == "" {
-		if p.Phase == managedAwaitingExternal {
-			return fmt.Errorf("external verification requires the reserved deployment plan")
-		}
-		state.Pending = p.ID
-		if err := s.save(state); err != nil {
-			return err
-		}
+	if state.Pending == "" && p.Phase == managedAwaitingExternal {
+		return fmt.Errorf("external verification requires the reserved deployment plan")
+	}
+	if err := s.reservePlan(state, p.ID); err != nil {
+		return err
 	}
 
 	switch p.Kind {
 	case "deploy":
 		if p.Phase == managedAwaitingExternal {
-			if err := requireDeploymentProofs(p, input.config, state.ID, time.Now().UTC()); err != nil {
+			if err := requireDeploymentProofs(*p, input.config, state.ID, time.Now().UTC()); err != nil {
 				return fmt.Errorf("%w: %w", errManagedExternalVerificationRequired, err)
 			}
 		}
-		err = s.applyDeploymentPlan(ctx, compose, config, &p, input, report)
+		err = s.applyDeploymentPlan(ctx, compose, config, p, input, report)
 	case "retire":
-		err = s.applyRetirementPlan(ctx, run, state, &p, report)
+		err = s.applyRetirementPlan(ctx, run, state, p, report)
 	}
 	if err != nil {
 		return fmt.Errorf("%w; plan %s can be resumed or rolled back", err, p.ID)
 	}
 	if p.Kind == "deploy" {
-		if _, err := s.checkedPlanProject(*state, p); err != nil {
+		if _, err := s.checkedPlanProject(*state, *p); err != nil {
 			return err
 		}
 		p.Deployment.Converged = p.ComposeFile != ""
@@ -385,7 +386,7 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	if p.requiresDeploymentEvidence() {
 		if p.Phase != managedAwaitingExternal {
 			p.Phase = managedAwaitingExternal
-			if err := s.savePlan(&p); err != nil {
+			if err := s.savePlan(p); err != nil {
 				return err
 			}
 		}
@@ -393,16 +394,16 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 			return err
 		}
 		approvedAt := time.Now().UTC()
-		if err := requireDeploymentProofs(p, input.config, state.ID, approvedAt); err != nil {
+		if err := requireDeploymentProofs(*p, input.config, state.ID, approvedAt); err != nil {
 			return fmt.Errorf("%w: %w", errManagedExternalVerificationRequired, err)
 		}
 		p.ExternalApprovedAt = &approvedAt
 	}
 	p.Phase = "verified"
-	if err := s.savePlan(&p); err != nil {
+	if err := s.savePlan(p); err != nil {
 		return err
 	}
-	return s.commitPlan(state, &p)
+	return s.commitPlan(state, p)
 }
 
 func (p managedPlan) matchesActiveDeployment(state managedAuthority) bool {
@@ -423,6 +424,14 @@ func (s managedStore) checkedPlanProject(state managedAuthority, p managedPlan) 
 		}
 	}
 	return input, err
+}
+
+func (s managedStore) reservePlan(state *managedAuthority, id string) error {
+	if state.Pending != "" {
+		return nil
+	}
+	state.Pending = id
+	return s.save(state)
 }
 
 func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error {
@@ -506,11 +515,8 @@ func (s managedStore) beginRollback(ctx context.Context, run composeCommand, sta
 			return err
 		}
 	}
-	if state.Pending == "" {
-		state.Pending = p.ID
-		if err := s.save(state); err != nil {
-			return err
-		}
+	if err := s.reservePlan(state, p.ID); err != nil {
+		return err
 	}
 	var err error
 	if p.Kind == "deploy" {
