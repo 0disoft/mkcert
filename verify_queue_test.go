@@ -5,9 +5,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +24,9 @@ func TestProjectWaitFirstAttemptsWithStalledPeers(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer stall.Close()
+			released := make(chan struct{})
+			release := sync.OnceFunc(func() { close(released) })
+			defer release()
 			go func() {
 				for {
 					conn, err := stall.Accept()
@@ -32,42 +35,43 @@ func TestProjectWaitFirstAttemptsWithStalledPeers(t *testing.T) {
 					}
 					go func() {
 						defer conn.Close()
-						_, _ = io.Copy(io.Discard, conn) // Accept TCP and withhold the TLS reply.
+						<-released // Withhold TLS replies until every healthy peer reaches its handshake.
 					}()
 				}
 			}()
-			epoch := time.Now()
-			var began, firstHealthy atomic.Int64
-			healthy := f.serve(t, &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-				firstHealthy.CompareAndSwap(0, time.Since(epoch).Nanoseconds()-began.Load())
-				return &f.server, nil
-			}}, func(http.ResponseWriter, *http.Request) {})
+			healthyPeers := total - projectTLSWorkers
+			var healthyStarted atomic.Int32
 			pending := make([]pendingProjectTLSCheck, total)
 			results := make([]tlsVerificationResult, total)
 			for i := range pending {
-				address := healthy.Listener.Addr().String()
-				if i < projectTLSWorkers {
-					address = stall.Addr().String()
+				address := stall.Addr().String()
+				if i >= projectTLSWorkers {
+					arrived := sync.OnceFunc(func() {
+						if int(healthyStarted.Add(1)) == healthyPeers {
+							release()
+						}
+					})
+					peer := f.serve(t, &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+						arrived()
+						return &f.server, nil
+					}}, func(http.ResponseWriter, *http.Request) {})
+					address = peer.Listener.Addr().String()
 				}
 				pending[i] = pendingProjectTLSCheck{endpoint: tlsEndpoint{address: address, name: "localhost"}, resultIndex: i}
 				results[i] = tlsVerificationResult{Status: "failed", ProjectSHA256: fingerprint(f.server.Certificate[0])}
 			}
-			const timeout = 1500 * time.Millisecond
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			// This is a hang guard. The stalled peers stay blocked even if
+			// healthy TLS handshakes take longer on a busy runner.
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
-			began.Store(time.Since(epoch).Nanoseconds())
 			verifyProjectTLSChecks(ctx, roots, pending, results, true)
-			first := time.Duration(firstHealthy.Load())
-			completed := 0
-			for _, result := range results[projectTLSWorkers:] {
-				if result.Status == "verified" {
-					completed++
-				}
+			if started := int(healthyStarted.Load()); started != healthyPeers {
+				t.Fatalf("%d of %d healthy peers reached TLS while the other peers were stalled", started, healthyPeers)
 			}
-			t.Logf("endpoints=%d first healthy TLS attempt=%s (zero means unstarted) healthy verified=%d/%d",
-				total, first.Round(time.Millisecond), completed, total-projectTLSWorkers)
-			if first <= 0 || first >= timeout || completed != total-projectTLSWorkers {
-				t.Fatalf("healthy endpoints did not receive a first attempt before the deadline")
+			for i, result := range results {
+				if wantVerified := i >= projectTLSWorkers; (result.Status == "verified") != wantVerified || result.Attempts == 0 {
+					t.Fatalf("peer %d did not receive its expected TLS result: %+v", i, result)
+				}
 			}
 		})
 	}
