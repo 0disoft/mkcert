@@ -133,10 +133,11 @@ func (s managedStore) stageOverlapDeployment(p managedPlan, config managedProjec
 	return &d, nil
 }
 
-func (s managedStore) applyOverlapTrust(ctx context.Context, compose projectCompose, cfg composeConfiguration, p *managedPlan, config managedProject, report *managedReport) error {
-	if p.OverlapReady || p.OldCA == "" || p.Previous == nil || p.Previous.Issuer != p.OldCA || len(config.mtlsCertificates()) == 0 {
-		return nil
-	}
+func (p *managedPlan) needsOverlapTrust(config managedProject) bool {
+	return !p.OverlapReady && p.OldCA != "" && p.Previous != nil && p.Previous.Issuer == p.OldCA && len(config.mtlsCertificates()) > 0
+}
+
+func (s managedStore) applyOverlapTrust(ctx context.Context, compose projectCompose, cfg composeConfiguration, p *managedPlan, config managedProject, checks managedVerification, report *managedReport) error {
 	old, err := s.certificate(p.OldCA, false)
 	if err != nil {
 		return err
@@ -157,7 +158,7 @@ func (s managedStore) applyOverlapTrust(ctx context.Context, compose projectComp
 	if err := s.convergeCompose(ctx, compose, d, config.Targets, d.Services, p.Timeout); err != nil {
 		return err
 	}
-	if err := s.verifyManagedDeployment(ctx, compose, cfg, d, config, old, p.Timeout, report); err != nil {
+	if err := s.verifyManagedChecks(ctx, compose, cfg, d, checks, old, p.Timeout, report); err != nil {
 		return fmt.Errorf("verify mTLS with the overlapping trust bundle: %w", err)
 	}
 	p.OverlapReady = true

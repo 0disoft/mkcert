@@ -274,7 +274,7 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 ```
 
 - Inspect state with `mk status --plan PLAN_ID`, continue interrupted runs with `mk resume --plan PLAN_ID`, or restore the prior generation with `mk rollback --plan PLAN_ID`.
-- **Incremental Compose rollouts**: Unchanged certificates are reused via `certificate_artifacts`; `--parallel N` (default `2`, max `4`) controls concurrency; `--group GROUP_ID` lets `rollback` restore a single failed dependency group before `resume`.
+- **Incremental Compose rollouts**: Unchanged certificates are reused via `certificate_artifacts`. Managed apply reads the CA private key only when it needs to sign a certificate and runs the configured checks against live services before committing the deployment. `--parallel N` (default `2`, max `4`) controls concurrency, and `--group GROUP_ID` lets `rollback` restore a single failed dependency group before `resume`.
 - **Shared CA**: Register multiple manifests against one `--ca` with distinct `--project ID` values (`authority.projects` tracks each project).
 
 ### Unregister a project and prune deployments

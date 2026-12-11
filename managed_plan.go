@@ -285,6 +285,8 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	}
 
 	var input managedProjectInput
+	var compose projectCompose
+	var config composeConfiguration
 	if p.Kind == "retire" {
 		if _, err := p.retirementScopes(*state); err != nil {
 			return err
@@ -294,7 +296,8 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		if err != nil {
 			return err
 		}
-		if _, _, err := p.checkedCompose(ctx, run); err != nil {
+		compose, config, err = p.checkedCompose(ctx, run)
+		if err != nil {
 			return err
 		}
 	}
@@ -307,7 +310,7 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 
 	switch p.Kind {
 	case "deploy":
-		err = s.applyDeploymentPlan(ctx, run, &p, input, report)
+		err = s.applyDeploymentPlan(ctx, compose, config, &p, input, report)
 	case "retire":
 		err = s.applyRetirementPlan(ctx, run, state, &p, report)
 	}

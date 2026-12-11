@@ -274,7 +274,7 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 ```
 
 - `mk status --plan PLAN_ID`로 상태를 확인하고, `mk resume --plan PLAN_ID`로 중단된 실행을 이어가며, `mk rollback --plan PLAN_ID`로 이전 세대를 복원합니다.
-- **증분 Compose 롤아웃**: 변경되지 않은 인증서는 `certificate_artifacts`를 통해 재사용됩니다. `--parallel N` (기본값 `2`, 최대 `4`)으로 동시성을 제어하며, `--group GROUP_ID`로 실패한 단일 종속성 그룹만 `rollback`한 뒤 `resume`할 수 있습니다.
+- **증분 Compose 롤아웃**: 변경되지 않은 인증서는 `certificate_artifacts`를 통해 재사용됩니다. `managed apply`는 인증서 서명이 필요할 때만 CA 개인키를 읽으며, 배포를 확정하기 전에 설정된 검사를 실제 서비스에 대해 수행합니다. `--parallel N` (기본값 `2`, 최대 `4`)으로 동시성을 제어하며, `--group GROUP_ID`로 실패한 단일 종속성 그룹만 `rollback`한 뒤 `resume`할 수 있습니다.
 - **공유 CA**: 서로 다른 `--project ID` 값을 지정해 여러 매니페스트를 하나의 `--ca`에 등록할 수 있습니다 (`authority.projects`가 각 프로젝트를 추적합니다).
 
 ### 프로젝트 등록 해제와 배포 산출물 정리

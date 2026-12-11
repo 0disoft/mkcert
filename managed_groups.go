@@ -239,10 +239,7 @@ func (s managedStore) planComposeGroups(ctx context.Context, compose projectComp
 	return nil
 }
 
-func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCompose, cfg composeConfiguration, p *managedPlan, project managedProject, ca *x509.Certificate, report *managedReport) error {
-	if err := s.planComposeGroups(ctx, compose, p, project, cfg); err != nil {
-		return err
-	}
+func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCompose, cfg composeConfiguration, p *managedPlan, project managedProject, checks managedVerification, ca *x509.Certificate, report *managedReport) error {
 	d := *p.Deployment
 	if !p.Grouped {
 		return s.convergeCompose(ctx, compose, d, project.Targets, d.Services, p.Timeout)
@@ -256,12 +253,19 @@ func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCom
 			pending = append(pending, i)
 		}
 	}
+	deployment := s.withDeploymentOverride(compose, d)
 	for chunk := range slices.Chunk(pending, p.Parallel) {
 		for _, i := range chunk {
 			p.Groups[i].Phase, p.Groups[i].Detail = "running", ""
 		}
 		if err := s.savePlan(p); err != nil {
 			return err
+		}
+		prepareErr := s.recordComposeUse(ctx, d, p.Timeout)
+		applyCtx, cancel := context.WithTimeout(ctx, p.Timeout)
+		var mounts map[string]managedComposeService
+		if prepareErr == nil {
+			mounts, prepareErr = deployment.renderedManagedMounts(applyCtx)
 		}
 		type result struct {
 			report managedReport
@@ -274,13 +278,20 @@ func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCom
 			scope := project.forDeploymentGroup(group.Services)
 			wg.Go(func() {
 				res := &results[j]
-				res.err = s.convergeCompose(ctx, compose, d, scope.Targets, group.Services, p.Timeout)
+				res.err = prepareErr
 				if res.err == nil {
-					res.err = s.verifyManagedDeployment(ctx, compose, cfg, d, scope, ca, p.Timeout, &res.report)
+					res.err = s.validateComposeMounts(d, scope.Targets, mounts)
+				}
+				if res.err == nil {
+					res.err = deployment.startManagedServices(applyCtx, group.Services)
+				}
+				if res.err == nil {
+					res.err = s.verifyManagedChecks(ctx, compose, cfg, d, checks.forChecks(scope.Checks), ca, p.Timeout, &res.report)
 				}
 			})
 		}
 		wg.Wait()
+		cancel()
 		var failures []error
 		for j, i := range chunk {
 			group := &p.Groups[i]

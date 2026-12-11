@@ -71,22 +71,32 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 	}
 	mode := "initial"
 	gammaState := "running"
+	driftOnStatus, drifted := false, false
+	var baseConfigs, mergedConfigs, starts atomic.Int32
 	alphaStarted, betaStarted := make(chan struct{}), make(chan struct{})
 	run := func(ctx context.Context, _ string, args ...string) ([]byte, error) {
 		override := struct {
 			Services map[string]managedComposeService
 		}{Services: map[string]managedComposeService{"alpha": {}, "beta": {}, "gamma": {}}}
+		merged := false
 		for i := 0; i+1 < len(args); i++ {
 			if args[i] == "-f" && filepath.Base(args[i+1]) == "compose.json" {
+				merged = true
 				if err := readCAState(args[i+1], &override); err != nil {
 					return nil, err
 				}
 			}
 		}
 		if slices.Contains(args, "config") {
-			return json.Marshal(map[string]any{"name": "group-test", "services": override.Services})
+			if merged {
+				mergedConfigs.Add(1)
+			} else {
+				baseConfigs.Add(1)
+			}
+			return json.Marshal(map[string]any{"name": "group-test", "services": override.Services, "drifted": drifted})
 		}
 		if slices.Contains(args, "ps") {
+			drifted = driftOnStatus
 			return json.Marshal([]composeContainerStatus{
 				{Service: "alpha", State: "running"},
 				{Service: "beta", State: "running", Health: "healthy"},
@@ -97,6 +107,7 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 		if at < 0 {
 			return nil, fmt.Errorf("unexpected Compose command %v", args)
 		}
+		starts.Add(1)
 		for _, id := range args[at+1:] {
 			if id == "gamma" {
 				gammaState = "running"
@@ -135,19 +146,62 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 		}
 		ok("register", "--config", projectPath)
 	}
-	ok("init", "--ecdsa")
+	init := ok("init", "--ecdsa")
 	writeProject()
 	first := ok("plan", "--timeout", "5s")
 	baseline := ok("apply", "--plan", first.PlanID).State.Deployment
+	store, err := openManagedStore(state, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(store.keyDir(init.State.Current), rootKeyName)
+	if err := os.Rename(key, key+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := store.certificate(init.State.Current, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisionPlan := &managedPlan{Current: init.State.Current, Previous: baseline}
+	alpha := readCertificate(t, store.certificateOutput(baseline.Artifact, "alpha").file)
+	reuse, err := store.prepareManagedIssuance(decisionPlan, project, ca, alpha.NotBefore.Add(time.Second))
+	if err != nil || len(reuse) != 3 || reuse[0].reason != "valid_pair" || !reuse[0].certificate.NotAfter.Equal(alpha.NotAfter) {
+		t.Fatalf("expected to keep the pinned leaf's original expiry: %+v, %v", reuse, err)
+	}
+	renew, err := store.prepareManagedIssuance(decisionPlan, project, ca, alpha.NotAfter.Add(-time.Hour))
+	if err != nil || len(renew) != 3 || renew[0].reason != "renewal_due" || !renew[0].certificate.NotAfter.After(alpha.NotAfter) {
+		t.Fatalf("expected to decide the renewal and expiry with the signer offline: %+v, %v", renew, err)
+	}
 	unchanged := ok("plan", "--timeout", "5s")
+	baseBefore, mergedBefore, startsBefore := baseConfigs.Load(), mergedConfigs.Load(), starts.Load()
 	noOp := ok("apply", "--plan", unchanged.PlanID)
 	if !noOp.Plan.Grouped || len(noOp.Plan.Groups) != 0 || services["alpha"].updates.Load() != 1 ||
 		noOp.State.Deployment.certificateArtifact("alpha") != baseline.Artifact {
 		t.Fatalf("identical deployment changed a mounted generation: %+v", noOp.Plan.Groups)
 	}
+	if len(noOp.TLS.Results) != 3 || baseConfigs.Load()-baseBefore != 2 || mergedConfigs.Load() != mergedBefore || starts.Load() != startsBefore {
+		t.Fatalf("unchanged apply should only check the base twice and verify all live endpoints: %+v", noOp.TLS)
+	}
+
+	unchanged = ok("plan", "--timeout", "5s")
+	driftOnStatus = true
+	finalDrift, err := call("apply", "--plan", unchanged.PlanID)
+	if err == nil || !strings.Contains(err.Error(), "resolved Compose configuration changed") || finalDrift.State.Pending != unchanged.PlanID ||
+		finalDrift.TLS == nil || len(finalDrift.TLS.Results) != 3 || starts.Load() != startsBefore {
+		t.Fatalf("unchanged apply did not check for drift after verifying endpoints: %+v, %v", finalDrift, err)
+	}
+	driftOnStatus, drifted = false, false
+	ok("resume", "--plan", unchanged.PlanID)
+
 	gammaState = "exited"
 	recoverPlan := ok("plan", "--timeout", "5s")
-	recovered := ok("apply", "--plan", recoverPlan.PlanID)
+	driftOnStatus = true
+	if _, err := call("apply", "--plan", recoverPlan.PlanID); err == nil || !strings.Contains(err.Error(), "resolved Compose configuration changed") ||
+		starts.Load() != startsBefore {
+		t.Fatalf("changed Compose settings did not block service recovery: %v", err)
+	}
+	driftOnStatus, drifted = false, false
+	recovered := ok("resume", "--plan", recoverPlan.PlanID)
 	if len(recovered.Plan.Groups) != 1 || !slices.Equal(recovered.Plan.Groups[0].Services, []string{"gamma"}) ||
 		gammaState != "running" || services["gamma"].updates.Load() != 2 ||
 		services["alpha"].updates.Load() != 1 || services["beta"].updates.Load() != 1 {
@@ -158,11 +212,24 @@ func TestManagedSelectiveDeploymentAndGroupRecovery(t *testing.T) {
 	project.Certificates[1].Names = append(project.Certificates[1].Names, "beta.localhost")
 	writeProject()
 	change := ok("plan", "--parallel", "2", "--timeout", "5s")
+	startsBefore = starts.Load()
+	if failed, err := call("apply", "--plan", change.PlanID); err == nil || !strings.Contains(err.Error(), rootKeyName) ||
+		failed.Plan.Deployment != nil || starts.Load() != startsBefore {
+		t.Fatalf("issuing a different certificate should require the CA key before any service update: %+v, %v", failed.Plan, err)
+	}
+	if err := os.Rename(key+".offline", key); err != nil {
+		t.Fatal(err)
+	}
 	mode = "interrupt-beta"
-	failed, err := call("apply", "--plan", change.PlanID)
+	baseBefore, mergedBefore = baseConfigs.Load(), mergedConfigs.Load()
+	failed, err := call("resume", "--plan", change.PlanID)
 	if err == nil || len(failed.Plan.Groups) != 2 || failed.Plan.Groups[0].Phase != "verified" ||
 		failed.Plan.Groups[1].Phase != "failed" || services["gamma"].updates.Load() != 2 {
 		t.Fatalf("failure did not preserve the independent update: %+v, %v", failed.Plan.Groups, err)
+	}
+	if baseConfigs.Load()-baseBefore != 2 || mergedConfigs.Load()-mergedBefore != 1 || starts.Load()-startsBefore != 2 {
+		t.Fatalf("independent groups should share one merged config and update separately: base=%d merged=%d up=%d",
+			baseConfigs.Load()-baseBefore, mergedConfigs.Load()-mergedBefore, starts.Load()-startsBefore)
 	}
 	mode = "recover"
 	restored := ok("rollback", "--plan", change.PlanID, "--group", failed.Plan.Groups[1].ID)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -49,6 +50,10 @@ func copyManagedPEM(source []string, dest certificateOutput) error {
 }
 
 func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput, ca *x509.Certificate) (*managedDeployment, error) {
+	decisions, err := s.prepareManagedIssuance(p, input.config, ca, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	artifact := newOperationID()
 	complete := false
 	defer func() {
@@ -60,49 +65,38 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 		Artifact: artifact, Issuer: p.Current, ProjectDigest: p.Digest, Leaves: make(map[string]string),
 		ComposeFile: p.ComposeFile, ComposeName: p.ComposeName, ComposeDigest: p.ComposeDigest,
 	}
-	signer := &mkcert{CAROOT: s.keyDir(p.Current), caCert: ca}
-	key, err := signer.loadCAKey()
-	if err != nil {
-		return nil, err
-	}
+	var key crypto.Signer
 	mtls := input.config.mtlsCertificates()
 	trustRoots := applicationTrustRoots(p.Current, p.OldCA)
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
-	for _, spec := range input.config.Certificates {
-		template, _, err := leafTemplate(spec.Names, spec.Client)
-		if err != nil {
-			return nil, err
-		}
-		if err := setLeafValidity(template, ca, time.Now(), spec.Days); err != nil {
-			return nil, err
-		}
+	for _, decision := range decisions {
+		spec := decision.spec
 		output := s.certificateOutput(artifact, spec.ID)
-		if previous := p.Previous; previous != nil && previous.Issuer == p.Current && previous.Leaves[spec.ID] != "" {
-			prior := s.certificateOutput(previous.certificateArtifact(spec.ID), spec.ID)
-			pair, reason, err := readPEMPair(prior.paths())
-			if err != nil || reason != "" || fingerprint(pair.Leaf.Raw) != previous.Leaves[spec.ID] {
-				return nil, fmt.Errorf("previous artifact for %q changed or is unavailable", spec.ID)
+		if decision.reason == "valid_pair" {
+			previous := p.Previous
+			_, bundleErr := os.Lstat(filepath.Join(filepath.Dir(decision.prior.file), "ca.pem"))
+			reuseDir := errors.Is(bundleErr, os.ErrNotExist)
+			if slices.Contains(mtls, spec.ID) {
+				reuseDir = bundleErr == nil && slices.Equal(previous.TrustRoots, trustRoots)
 			}
-			if certificateReuseReason(pair.Leaf, template, ca, roots, spec.Days, spec.ECDSA) == "valid_pair" {
-				_, bundleErr := os.Lstat(filepath.Join(filepath.Dir(prior.file), "ca.pem"))
-				reuseDir := errors.Is(bundleErr, os.ErrNotExist)
-				if slices.Contains(mtls, spec.ID) {
-					reuseDir = bundleErr == nil && slices.Equal(previous.TrustRoots, trustRoots)
+			if p.Parallel != 0 && previous.Converged && d.ComposeFile != "" && reuseDir {
+				if d.CertificateArtifacts == nil {
+					d.CertificateArtifacts = make(map[string]string)
 				}
-				if p.Parallel != 0 && previous.Converged && d.ComposeFile != "" && reuseDir {
-					if d.CertificateArtifacts == nil {
-						d.CertificateArtifacts = make(map[string]string)
-					}
-					d.CertificateArtifacts[spec.ID] = previous.certificateArtifact(spec.ID)
-				} else if err := copyManagedPEM(prior.paths(), output); err != nil {
-					return nil, err
-				}
-				d.Leaves[spec.ID] = previous.Leaves[spec.ID]
-				continue
+				d.CertificateArtifacts[spec.ID] = previous.certificateArtifact(spec.ID)
+			} else if err := copyManagedPEM(decision.prior.paths(), output); err != nil {
+				return nil, err
+			}
+			d.Leaves[spec.ID] = decision.pin
+			continue
+		}
+		if key == nil {
+			signer := &mkcert{CAROOT: s.keyDir(p.Current), caCert: ca}
+			key, err = signer.loadCAKey()
+			if err != nil {
+				return nil, err
 			}
 		}
-		files, err := signedCertificateFiles(output, template, ca, key, spec.ECDSA)
+		files, err := signedCertificateFiles(output, decision.certificate, ca, key, spec.ECDSA)
 		if err != nil {
 			return nil, err
 		}
@@ -215,10 +209,13 @@ func (p managedPlan) checkedCompose(ctx context.Context, run composeCommand) (pr
 	return compose, config, err
 }
 
-func (s managedStore) applyDeploymentPlan(ctx context.Context, run composeCommand, p *managedPlan, input managedProjectInput, report *managedReport) error {
-	ca, err := s.certificate(p.Current, true)
+func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCompose, config composeConfiguration, p *managedPlan, input managedProjectInput, report *managedReport) error {
+	ca, err := s.certificate(p.Current, false)
 	if err != nil {
 		return err
+	}
+	if err := checkPublicRoot(ca, true); err != nil {
+		return fmt.Errorf("CA in %q: %w", s.keyDir(p.Current), err)
 	}
 	if p.Deployment == nil {
 		p.Deployment, err = s.stageDeployment(p, input, ca)
@@ -234,28 +231,43 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, run composeComman
 	if err := s.verifyArtifact(*d, input.config, ca); err != nil {
 		return err
 	}
-	compose, config, err := p.checkedCompose(ctx, run)
+	checks, err := prepareManagedVerification(input.config)
 	if err != nil {
 		return err
 	}
 	if d.ComposeFile != "" {
-		overlapReady := p.OverlapReady
-		if err := s.applyOverlapTrust(ctx, compose, config, p, input.config, report); err != nil {
-			return err
-		}
-		if !overlapReady && p.OverlapReady {
-			if _, _, err := p.checkedCompose(ctx, run); err != nil {
+		needsOverlap := p.needsOverlapTrust(input.config)
+		if needsOverlap {
+			if _, _, err := p.checkedCompose(ctx, compose.run); err != nil {
+				return err
+			}
+			if err := s.applyOverlapTrust(ctx, compose, config, p, input.config, checks, report); err != nil {
+				return err
+			}
+			if _, _, err := p.checkedCompose(ctx, compose.run); err != nil {
 				return err
 			}
 		}
-		if err := s.applyComposeGroups(ctx, compose, config, p, input.config, ca, report); err != nil {
+		if err := s.planComposeGroups(ctx, compose, p, input.config, config); err != nil {
+			return err
+		}
+		// A selective plan with all groups ready performs no Compose mutation.
+		// Plans that will change services still check the base again after staging.
+		if !needsOverlap && (!p.Grouped || slices.ContainsFunc(p.Groups, func(group managedDeployGroup) bool {
+			return group.Phase != "verified"
+		})) {
+			if _, _, err := p.checkedCompose(ctx, compose.run); err != nil {
+				return err
+			}
+		}
+		if err := s.applyComposeGroups(ctx, compose, config, p, input.config, checks, ca, report); err != nil {
 			return err
 		}
 	}
-	if err := s.verifyManagedDeployment(ctx, compose, config, *d, input.config, ca, p.Timeout, report); err != nil {
+	if err := s.verifyManagedChecks(ctx, compose, config, *d, checks, ca, p.Timeout, report); err != nil {
 		return err
 	}
-	_, _, err = p.checkedCompose(ctx, run)
+	_, _, err = p.checkedCompose(ctx, compose.run)
 	return err
 }
 
@@ -279,39 +291,55 @@ func (s managedStore) convergeCompose(ctx context.Context, compose projectCompos
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	compose = s.withDeploymentOverride(compose, d)
+	mounts, err := compose.renderedManagedMounts(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.validateComposeMounts(d, targets, mounts); err != nil {
+		return err
+	}
+	return compose.startManagedServices(ctx, services)
+}
 
+func (s managedStore) withDeploymentOverride(compose projectCompose, d managedDeployment) projectCompose {
 	original := compose.run
+	override := filepath.Join(s.artifact(d.Artifact), "compose.json")
 	compose.run = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
 		if len(args) < 4 {
 			return nil, fmt.Errorf("invalid Compose command")
 		}
-		override := filepath.Join(s.artifact(d.Artifact), "compose.json")
 		combined := append([]string{}, args[:4]...)
 		combined = append(combined, "-f", override)
 		return original(ctx, dir, append(combined, args[4:]...)...)
 	}
-	if err := s.checkComposeMounts(ctx, compose, d, targets); err != nil {
-		return err
-	}
+	return compose
+}
+
+func (compose projectCompose) startManagedServices(ctx context.Context, services []string) error {
 	_, err := compose.command(ctx, append([]string{"up", "--detach", "--no-deps", "--wait"}, services...)...)
 	return err
 }
 
-func (s managedStore) checkComposeMounts(ctx context.Context, compose projectCompose, d managedDeployment, targets []managedTarget) error {
+func (compose projectCompose) renderedManagedMounts(ctx context.Context) (map[string]managedComposeService, error) {
 	data, err := compose.command(ctx, "config", "--format", "json")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var rendered struct {
 		Services map[string]managedComposeService
 	}
 	if err := json.Unmarshal(data, &rendered); err != nil {
-		return err
+		return nil, err
 	}
+	return rendered.Services, nil
+}
+
+func (s managedStore) validateComposeMounts(d managedDeployment, targets []managedTarget, mounts map[string]managedComposeService) error {
 	for _, target := range targets {
 		want := filepath.Dir(s.certificateOutput(d.certificateArtifact(target.Certificate), target.Certificate).file)
 		found := false
-		for _, volume := range rendered.Services[target.Service].Volumes {
+		for _, volume := range mounts[target.Service].Volumes {
 			if volume.Type == "bind" && volume.Target == managedMount && volume.ReadOnly && samePath(volume.Source, want) {
 				found = true
 				break
@@ -320,71 +348,6 @@ func (s managedStore) checkComposeMounts(ctx context.Context, compose projectCom
 		if !found {
 			return fmt.Errorf("resolved Compose configuration does not bind the staged generation for service %q", target.Service)
 		}
-	}
-	return nil
-}
-
-func (s managedStore) verifyManagedDeployment(ctx context.Context, compose projectCompose, cfg composeConfiguration, d managedDeployment, input managedProject, ca *x509.Certificate, timeout time.Duration, report *managedReport) error {
-	plan := projectPlan{dir: filepath.Dir(s.artifact(d.Artifact)), clients: make(map[string]certificateOutput)}
-	endpoints := make(map[string]projectEndpointList)
-	tlsChecks := make(map[string][]managedCheck)
-	var nodes []nodeProbe
-	clientPins := make(map[string]string)
-	targets := make(map[string]managedTarget)
-	for _, target := range input.Targets {
-		targets[target.ID] = target
-	}
-	for _, check := range input.Checks {
-		if check.Kind == "external_tls" {
-			continue
-		}
-		if check.Kind == "tls" {
-			tlsChecks[check.Certificate] = append(tlsChecks[check.Certificate], check)
-			endpoints[check.Certificate] = append(endpoints[check.Certificate], projectEndpoint{
-				Address: check.Address, ServerName: check.ServerName, ClientEntry: check.ClientCertificate, HealthPath: check.HealthPath,
-			})
-			if check.ClientTarget != "" {
-				target := targets[check.ClientTarget]
-				path, _ := projectHealthPath(check.ClientProbe.Path)
-				nodes = append(nodes, nodeProbe{ID: check.ID, Entry: check.Certificate, Service: target.Service, Port: check.ClientProbe.Port, Path: path})
-				clientPins[check.ID] = d.Leaves[target.Certificate]
-			}
-		} else {
-			nodes = append(nodes, nodeProbe{ID: check.ID, Entry: check.Certificate, Service: check.Service, Port: check.Port, Path: check.Path})
-		}
-	}
-	for _, spec := range input.Certificates {
-		output := s.certificateOutput(d.certificateArtifact(spec.ID), spec.ID)
-		list, err := prepareProjectTLSEndpoints(endpoints[spec.ID])
-		if err != nil {
-			return err
-		}
-		plan.pairs = append(plan.pairs, projectPair{id: spec.ID, output: output, endpoints: list})
-		if spec.Client {
-			plan.clients[spec.ID] = output
-		}
-	}
-	m := &mkcert{verifyTLSTimeout: timeout, verifyMTLS: plan.hasMTLSEndpoints(), requireClientCert: plan.hasMTLSEndpoints()}
-	tls, err := m.verifyDeployment(ctx, plan, projectPathPolicy{}, ca, d.Leaves, true)
-	indices := make(map[string]int)
-	for i := range tls.Results {
-		row := &tls.Results[i]
-		check := tlsChecks[row.ProjectID][indices[row.ProjectID]]
-		indices[row.ProjectID]++
-		row.CheckID, row.TargetID = check.ID, check.Target
-	}
-	report.TLS = tls
-	if err != nil {
-		return err
-	}
-	if len(nodes) > 0 {
-		report.Node = newNodeProbeResults(nodes, d.Leaves)
-		for i := range report.Node {
-			report.Node[i].ExpectedClient = clientPins[report.Node[i].ID]
-		}
-		nodeCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		return verifyNodeProbeResults(nodeCtx, compose, cfg, report.Node)
 	}
 	return nil
 }
