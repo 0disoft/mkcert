@@ -221,14 +221,21 @@ func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand,
 		if err := validateManagedServices(input, config); err != nil {
 			return input, err
 		}
-		for _, id := range state.projectIDs() {
-			if other := state.project(id).Deployment; id != project && other != nil && other.ComposeName == compose.name {
-				return input, fmt.Errorf("Compose project name %q already belongs to managed project %q", compose.name, id)
-			}
+		if err := state.checkComposeProjectName(project, compose.name); err != nil {
+			return input, err
 		}
 		p.ComposeFile, p.ComposeName, p.ComposeDigest = input.composeFile, compose.name, compose.revision
 	}
 	return input, nil
+}
+
+func (state managedAuthority) checkComposeProjectName(project, name string) error {
+	for _, id := range state.projectIDs() {
+		if other := state.project(id).Deployment; id != project && other != nil && other.ComposeName == name {
+			return fmt.Errorf("Compose project name %q already belongs to managed project %q", name, id)
+		}
+	}
+	return nil
 }
 
 func (p managedPlan) validateRetirement(state managedAuthority, input managedProjectInput) error {

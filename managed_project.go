@@ -331,7 +331,7 @@ func (s managedStore) register(ctx context.Context, run composeCommand, state *m
 		if slot.Registration.ID != "" {
 			return fmt.Errorf("--legacy can seed only the first registration")
 		}
-		deployment, err := s.seedManagedDeployment(ctx, run, state.Current, input, legacy)
+		deployment, err := s.seedManagedDeployment(ctx, run, *state, input, legacy)
 		if err != nil {
 			return err
 		}
@@ -414,7 +414,7 @@ func migrateManagedProject(in, out, ca, project string) error {
 	return writeNewManagedFile(destination, append(data, '\n'), 0644)
 }
 
-func (s managedStore) seedManagedDeployment(ctx context.Context, run composeCommand, issuer string, input managedProjectInput, legacy string) (*managedDeployment, error) {
+func (s managedStore) seedManagedDeployment(ctx context.Context, run composeCommand, state managedAuthority, input managedProjectInput, legacy string) (*managedDeployment, error) {
 	path, err := resolvedPath(legacy)
 	if err != nil {
 		return nil, err
@@ -423,6 +423,21 @@ func (s managedStore) seedManagedDeployment(ctx context.Context, run composeComm
 	if err != nil {
 		return nil, err
 	}
+	var compose projectCompose
+	if input.composeFile != "" {
+		var config composeConfiguration
+		compose, config, err = managedComposeConfig(ctx, run, input.composeFile, "", 30*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateManagedServices(input, config); err != nil {
+			return nil, err
+		}
+		if err := state.checkComposeProjectName(input.config.ID, compose.name); err != nil {
+			return nil, err
+		}
+	}
+	issuer := state.Current
 	ca, err := s.certificate(issuer, false)
 	if err != nil {
 		return nil, err
@@ -469,13 +484,6 @@ func (s managedStore) seedManagedDeployment(ctx context.Context, run composeComm
 		return nil, err
 	}
 	if input.composeFile != "" {
-		compose, config, err := managedComposeConfig(ctx, run, input.composeFile, "", 30*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateManagedServices(input, config); err != nil {
-			return nil, err
-		}
 		services, err := s.writeComposeOverride(*d, input.config.Targets)
 		if err != nil {
 			return nil, err

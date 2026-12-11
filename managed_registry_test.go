@@ -294,3 +294,59 @@ func TestManagedSharedCAComposeNamespaceCannotBeReused(t *testing.T) {
 		t.Fatalf("Compose namespace was allowed to overlap: %v", err)
 	}
 }
+
+func TestManagedLegacyRegistrationRejectsAnOwnedComposeNamespace(t *testing.T) {
+	dir, legacyCA := setupIssuance(t)
+	legacy := filepath.Join(dir, "legacy.json")
+	writeTestProject(t, legacy, projectConfig{SchemaVersion: 1, Entries: []projectEntry{{
+		ID: "web", Names: []string{"localhost"}, ECDSA: true, CertFile: "web.pem", KeyFile: "web-key.pem",
+	}}})
+	if _, err := runProjectCLI("-config", legacy); err != nil {
+		t.Fatal(err)
+	}
+	run := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if slices.Contains(args, filepath.Join(dir, "separate.yaml")) {
+			return []byte(`{"name":"separate","services":{"web":{}}}`), nil
+		}
+		return []byte(`{"name":"shared","services":{"web":{}}}`), nil
+	}
+	root := filepath.Join(dir, "state")
+	call, ok := managedTestCLI(t, root, run)
+	ok("init", "--from-caroot", legacyCA)
+	config := func(id, compose string) string {
+		t.Helper()
+		path := filepath.Join(dir, id+".json")
+		project := managedProject{Version: 6, ID: id, CA: "dev", Compose: compose,
+			Certificates: []managedCertificate{{ID: "web", Names: []string{"localhost"}, ECDSA: true}},
+			Targets:      []managedTarget{{ID: "web", Service: "web", Certificate: "web"}},
+			Checks:       []managedCheck{{ID: "tls", Kind: "tls", Certificate: "web", Target: "web", Address: "localhost:8443"}},
+		}
+		if err := writeCAState(path, project); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	first := ok("register", "--config", config("alpha", "shared.yaml"), "--legacy", legacy)
+	if first.State.Deployment.ComposeName != "shared" {
+		t.Fatalf("first import did not claim the Compose namespace: %+v", first.State.Deployment)
+	}
+	if _, err := call("register", "--config", config("beta", "shared.yaml"), "--legacy", legacy); err == nil ||
+		!strings.Contains(err.Error(), "already belongs to managed project \"alpha\"") {
+		t.Fatalf("legacy registration accepted an already-owned Compose namespace: %v", err)
+	}
+	observed := ok("status")
+	if observed.State.Revision != first.State.Revision || !slices.Equal(observed.State.projectIDs(), []string{"alpha"}) {
+		t.Fatalf("conflicting import modified the registry: %+v", observed.State)
+	}
+	store, err := openManagedStore(root, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(store.artifact("")); err != nil || len(entries) != 1 {
+		t.Fatalf("conflicting import created an artifact: %v, %v", entries, err)
+	}
+	separate := ok("register", "--config", config("beta", "separate.yaml"), "--legacy", legacy)
+	if separate.State.project("beta").Deployment.ComposeName != "separate" {
+		t.Fatalf("independent Compose namespace was not registered: %+v", separate.State)
+	}
+}
