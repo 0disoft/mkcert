@@ -98,7 +98,7 @@ func (m *mkcert) deployProject(ctx context.Context, run composeCommand, report *
 	if err != nil {
 		return err
 	}
-	unlock, err := lockCAState(filepath.Join(state.dir, "lock"))
+	unlock, err := lockCAStateContext(ctx, filepath.Join(state.dir, "lock"))
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func (m *mkcert) deployProject(ctx context.Context, run composeCommand, report *
 	for _, pair := range plan.pairs {
 		paths = append(paths, pair.output.paths()...)
 	}
-	unlockOutputs, err := lockPEMOutputs(paths)
+	unlockOutputs, err := lockPEMOutputsContext(ctx, paths)
 	if err != nil {
 		return err
 	}

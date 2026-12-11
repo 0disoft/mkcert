@@ -181,6 +181,13 @@ func lockPEMPair(paths []string) (func(), error) {
 }
 
 func lockPEMOutputs(paths []string) (func(), error) {
+	return lockPEMOutputsContext(context.Background(), paths)
+}
+
+func lockPEMOutputsContext(ctx context.Context, paths []string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Acquire output directories in a stable order, including two directories
 	// on different filesystems. Retain the lock files so every process opens
 	// the same file even when another process is waiting.
@@ -207,7 +214,7 @@ func lockPEMOutputs(paths []string) (func(), error) {
 		}
 		return cmp.Compare(a, b)
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var locks []*flock.Flock
 	unlock := func() {
@@ -222,7 +229,7 @@ func lockPEMOutputs(paths []string) (func(), error) {
 			return nil, err
 		}
 		lock := flock.New(name, flock.SetPermissions(0600))
-		locked, err := lock.TryLockContext(ctx, 50*time.Millisecond)
+		locked, err := lock.TryLockContext(wait, 50*time.Millisecond)
 		if !locked {
 			unlock()
 			if err != nil {
@@ -231,6 +238,10 @@ func lockPEMOutputs(paths []string) (func(), error) {
 			return nil, fmt.Errorf("lock certificate outputs in %q: another process is updating them", dir)
 		}
 		locks = append(locks, lock)
+	}
+	if err := ctx.Err(); err != nil {
+		unlock()
+		return nil, err
 	}
 	return unlock, nil
 }

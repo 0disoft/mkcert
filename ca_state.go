@@ -70,6 +70,13 @@ func writeCAState(path string, value any) error {
 }
 
 func lockCAState(path string) (func(), error) {
+	return lockCAStateContext(context.Background(), path)
+}
+
+func lockCAStateContext(ctx context.Context, path string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
@@ -77,14 +84,19 @@ func lockCAState(path string) (func(), error) {
 		return nil, err
 	}
 	lock := flock.New(path, flock.SetPermissions(0600))
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	locked, err := lock.TryLockContext(ctx, 50*time.Millisecond)
+	locked, err := lock.TryLockContext(wait, 50*time.Millisecond)
 	if err != nil {
 		return nil, fmt.Errorf("lock %q: %w", path, err)
 	}
 	if !locked {
 		return nil, fmt.Errorf("another process is updating %q", path)
 	}
-	return func() { _ = lock.Unlock() }, nil
+	unlock := func() { _ = lock.Unlock() }
+	if err := ctx.Err(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
 }

@@ -37,7 +37,7 @@ func (m *mkcert) retireReadyRotation(base string, snapshot rotationState, report
 	}
 	// Acquire the project and output locks in the same order as deployment.
 	// Keep them through the final CA-state lock and trust removal.
-	unlock, err := lockCAState(filepath.Join(state.dir, "lock"))
+	unlock, err := lockCAStateContext(ctx, filepath.Join(state.dir, "lock"))
 	if err != nil {
 		return report, err
 	}
@@ -46,7 +46,7 @@ func (m *mkcert) retireReadyRotation(base string, snapshot rotationState, report
 	for _, pair := range plan.pairs {
 		paths = append(paths, pair.output.paths()...)
 	}
-	unlockOutputs, err := lockPEMOutputs(paths)
+	unlockOutputs, err := lockPEMOutputsContext(ctx, paths)
 	if err != nil {
 		return report, err
 	}

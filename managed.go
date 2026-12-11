@@ -302,9 +302,9 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	if docker != nil {
 		store.docker = &managedDocker{run: docker}
 	}
-	unlock, err := lockCAState(filepath.Join(store.dir, "lock"))
+	unlock, err := lockCAStateContext(ctx, filepath.Join(store.dir, "lock"))
 	if err != nil {
-		if c.action == "renew" {
+		if c.action == "renew" && ctx.Err() == nil {
 			// Authority state is replaced atomically. This read-only snapshot
 			// can identify a plan held by another process even after a lock timeout.
 			if snapshot, readErr := store.load(); readErr == nil {
