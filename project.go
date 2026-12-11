@@ -17,6 +17,8 @@ import (
 
 var errProjectNeedsIssuance = errors.New("project certificates need issuance")
 
+const maxLegacyProjectSize = 16 << 20
+
 type projectConfig struct {
 	SchemaVersion int            `json:"schema_version"`
 	Entries       []projectEntry `json:"entries"`
@@ -94,18 +96,8 @@ type projectResult struct {
 
 func readProject(path string) (projectConfig, error) {
 	var config projectConfig
-	file, err := os.Open(path)
-	if err != nil {
+	if err := readStrictJSONFile(path, maxLegacyProjectSize, &config); err != nil {
 		return config, err
-	}
-	defer file.Close()
-	dec := json.NewDecoder(file)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&config); err != nil {
-		return config, err
-	}
-	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
-		return config, fmt.Errorf("expected one JSON object")
 	}
 	if config.SchemaVersion < 1 || config.SchemaVersion > 5 {
 		return config, fmt.Errorf("unsupported schema_version %d, expected 1 through 5", config.SchemaVersion)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,12 +23,31 @@ func openRegular(path string) (*os.File, error) {
 }
 
 func readCAState(path string, value any) error {
+	return readStrictJSONFile(path, maxCAStateSize, value)
+}
+
+func readBoundedRegularFile(path string, maxBytes int) ([]byte, error) {
 	file, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
+func readStrictJSONFile(path string, maxBytes int, value any) error {
+	data, err := readBoundedRegularFile(path, maxBytes)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	d := json.NewDecoder(io.LimitReader(file, maxCAStateSize))
+	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {
 		return fmt.Errorf("read %q: %w", path, err)
