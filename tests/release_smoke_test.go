@@ -372,6 +372,7 @@ func TestReleaseArtifact(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(workdir, "user-data")); !os.IsNotExist(err) {
 		t.Fatalf("CA preview changed user state: %v", err)
 	}
+	testManagedRenewalRelease(t, runExit)
 	if os.Getenv("MKCERT_TEST_JAVA_TRUST") == "1" {
 		if runtime.GOOS == "windows" {
 			var status struct {
