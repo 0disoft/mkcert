@@ -249,7 +249,7 @@ func readPEMPair(paths []string) (tls.Certificate, string, error) {
 	var data [2][]byte
 	var found [2]bool
 	for i, path := range paths {
-		content, err := os.ReadFile(path)
+		content, err := readBoundedRegularFile(path, maxPEMInputSize)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

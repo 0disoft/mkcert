@@ -165,9 +165,20 @@ func randomSerialNumber() (*big.Int, error) {
 	return rand.Int(rand.Reader, serialNumberLimit)
 }
 
+const maxPEMInputSize = 1 << 20
+
+func readCAInput(path string) ([]byte, error) {
+	// CAROOT may refer to an existing CA through symbolic links.
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	return readBoundedRegularFile(resolved, maxPEMInputSize)
+}
+
 func (m *mkcert) loadPublicCA(create bool) (bool, error) {
 	certPath := filepath.Join(m.CAROOT, rootName)
-	certPEM, err := os.ReadFile(certPath)
+	certPEM, err := readCAInput(certPath)
 	if errors.Is(err, os.ErrNotExist) && create {
 		certPEM, err = m.initializeCA()
 	}
@@ -222,7 +233,7 @@ func (m *mkcert) loadCAKey() (crypto.Signer, error) {
 }
 
 func readCAKey(path string) (crypto.Signer, error) {
-	keyPEM, err := os.ReadFile(path)
+	keyPEM, err := readCAInput(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("cannot issue a certificate without %s in CAROOT", rootKeyName)
 	}
@@ -262,7 +273,7 @@ func (m *mkcert) initializeCA() ([]byte, error) {
 	defer lock.Unlock()
 
 	certPath := filepath.Join(m.CAROOT, rootName)
-	existing, err := os.ReadFile(certPath)
+	existing, err := readCAInput(certPath)
 	if !errors.Is(err, os.ErrNotExist) {
 		return existing, err
 	}
