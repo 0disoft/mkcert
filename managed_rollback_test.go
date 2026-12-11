@@ -10,7 +10,7 @@ import (
 )
 
 func TestManagedRollbackRestoresComposeAfterRemovingComposeConfiguration(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalManagedTestDir(t, t.TempDir())
 	state := filepath.Join(dir, "state")
 	path := filepath.Join(dir, "project.json")
 	composeFile := filepath.Join(dir, "compose.yaml")

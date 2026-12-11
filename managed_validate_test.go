@@ -38,7 +38,7 @@ func TestManagedValidateBeforeRegistration(t *testing.T) {
 			composeStatus: "failed", reason: "compose_config_failed", field: "compose_file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := canonicalManagedTestDir(t, t.TempDir())
 			configPath := filepath.Join(dir, "project.json")
 			composePath := filepath.Join(dir, "compose.yaml")
 			config := fixture

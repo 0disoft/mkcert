@@ -16,6 +16,15 @@ import (
 	"testing"
 )
 
+func canonicalManagedTestDir(t *testing.T, dir string) string {
+	t.Helper()
+	path, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func invokeManaged(t *testing.T, run composeCommand, args ...string) (managedReport, error) {
 	t.Helper()
 	return invokeManagedWithDocker(t, run, nil, args...)

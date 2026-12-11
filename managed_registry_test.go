@@ -297,6 +297,7 @@ func TestManagedSharedCAComposeNamespaceCannotBeReused(t *testing.T) {
 
 func TestManagedLegacyRegistrationRejectsAnOwnedComposeNamespace(t *testing.T) {
 	dir, legacyCA := setupIssuance(t)
+	dir = canonicalManagedTestDir(t, dir)
 	legacy := filepath.Join(dir, "legacy.json")
 	writeTestProject(t, legacy, projectConfig{SchemaVersion: 1, Entries: []projectEntry{{
 		ID: "web", Names: []string{"localhost"}, ECDSA: true, CertFile: "web.pem", KeyFile: "web-key.pem",
