@@ -156,13 +156,15 @@ func (s managedStore) dockerInventory(ctx context.Context, timeout time.Duration
 			return inventory, fmt.Errorf("Docker returned an invalid container ID")
 		}
 	}
+	// Replicas can report the same bind source across multiple inspect batches.
+	seenSources := make(map[string]struct{})
 	for batch := range slices.Chunk(ids, 32) {
 		args := append([]string{"container", "inspect", "--format", managedInspectFormat}, batch...)
 		data, err := s.docker.run(ctx, s.dir, args...)
 		if err != nil {
 			return inventory, fmt.Errorf("inspect Docker containers: %w", err)
 		}
-		if err := inventory.readContainers(ctx, data, batch); err != nil {
+		if err := inventory.readContainers(ctx, data, batch, seenSources); err != nil {
 			return inventory, err
 		}
 	}
@@ -172,7 +174,7 @@ func (s managedStore) dockerInventory(ctx context.Context, timeout time.Duration
 	return inventory, nil
 }
 
-func (i *managedDockerInventory) readContainers(ctx context.Context, data []byte, ids []string) error {
+func (i *managedDockerInventory) readContainers(ctx context.Context, data []byte, ids []string, seenSources map[string]struct{}) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	seen := make(map[string]bool, len(ids))
 	for {
@@ -193,6 +195,9 @@ func (i *managedDockerInventory) readContainers(ctx context.Context, data []byte
 			if mount.Type != "bind" {
 				continue
 			}
+			if _, seen := seenSources[mount.Source]; seen {
+				continue
+			}
 			path, err := dockerBindPath(ctx, mount.Source)
 			if err != nil {
 				return err
@@ -203,6 +208,7 @@ func (i *managedDockerInventory) readContainers(ctx context.Context, data []byte
 			}
 			i.addBind(filepath.Clean(path))
 			i.addBind(resolved)
+			seenSources[mount.Source] = struct{}{}
 		}
 	}
 	if len(seen) != len(ids) {
