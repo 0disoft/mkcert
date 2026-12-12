@@ -15,33 +15,48 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"filippo.io/mkcert/internal/certificate"
 )
 
-func discoverCertutil() string {
+func brewCertutil(timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "brew", "--prefix", "nss")
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil || trustCommandTimedOut(err) {
+			return "", fmt.Errorf("brew --prefix nss: %w", errors.Join(ctx.Err(), err))
+		}
+		return "", nil
+	}
+	path := filepath.Join(strings.TrimSpace(string(out)), "bin/certutil")
+	if binaryExists(path) {
+		return path, nil
+	}
+	return "", nil
+}
+
+func discoverCertutil() (string, error) {
 	if runtime.GOOS == "windows" {
 		// Windows certutil.exe is a different tool.
-		return ""
+		return "", nil
 	}
 	if path, err := exec.LookPath("certutil"); err == nil {
-		return path
+		return path, nil
 	}
 	if runtime.GOOS == "darwin" {
 		for _, prefix := range []string{"/opt/homebrew", "/usr/local"} {
 			path := filepath.Join(prefix, "opt/nss/bin/certutil")
 			if binaryExists(path) {
-				return path
+				return path, nil
 			}
 		}
-		if out, err := exec.Command("brew", "--prefix", "nss").Output(); err == nil {
-			path := filepath.Join(strings.TrimSpace(string(out)), "bin/certutil")
-			if binaryExists(path) {
-				return path
-			}
-		}
+		return brewCertutil(trustInspectTimeout)
 	}
-	return ""
+	return "", nil
 }
 
 func certutilHelp() string {
@@ -74,9 +89,11 @@ func (m *Authority) nssTargets(includeInactive bool) []Target {
 		}
 		return targets
 	}
-	path := discoverCertutil()
+	path, discoveryErr := discoverCertutil()
 	var missing string
-	if path == "" {
+	if discoveryErr != nil {
+		missing = discoveryErr.Error()
+	} else if path == "" {
 		missing = "NSS certutil was not found"
 		if help := certutilHelp(); help != "" {
 			missing += "; install it with " + help
@@ -84,7 +101,9 @@ func (m *Authority) nssTargets(includeInactive bool) []Target {
 	}
 	for _, profile := range profiles {
 		target := Target{Store: "nss", Path: profile, Verification: "nss_ssl_ca", Unavailable: missing}
-		if path == "" {
+		if discoveryErr != nil {
+			target.Reason = inspectionFailure(discoveryErr)
+		} else if path == "" {
 			target.Reason = DiagnosisMissingTool
 		}
 		if path != "" && m.Certificate != nil {
