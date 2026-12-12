@@ -62,6 +62,7 @@ type tlsVerificationReport struct {
 }
 
 type tlsVerificationResult struct {
+	DeploymentID             string                     `json:"deployment_id,omitempty"`
 	CheckID                  string                     `json:"check_id,omitempty"`
 	TargetID                 string                     `json:"target_id,omitempty"`
 	Endpoint                 string                     `json:"endpoint"`

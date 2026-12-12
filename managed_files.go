@@ -87,7 +87,11 @@ func (s managedStore) updateFileManifest(dir, project string, create bool, updat
 		return err
 	}
 	defer unlock()
-	owner := fingerprint([]byte(s.dir + "\x00" + project))
+	ownerDir := s.ownerDir
+	if ownerDir == "" {
+		ownerDir = s.dir
+	}
+	owner := fingerprint([]byte(ownerDir + "\x00" + project))
 	path := filepath.Join(dir, managedFileManifestName)
 	var manifest managedFileManifest
 	if err := readCAState(path, &manifest); err != nil {

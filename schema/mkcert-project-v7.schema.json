@@ -1,0 +1,377 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/0disoft/mkcert/blob/master/schema/mkcert-project-v7.schema.json",
+  "title": "mkcert managed multi-destination project",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_id",
+    "ca_id",
+    "certificates",
+    "deployments"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 7
+    },
+    "project_id": {
+      "$ref": "#/definitions/id"
+    },
+    "ca_id": {
+      "$ref": "#/definitions/id"
+    },
+    "certificates": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "names"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/definitions/id"
+          },
+          "names": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/definitions/nonempty"
+            }
+          },
+          "days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 823
+          },
+          "client": {
+            "type": "boolean"
+          },
+          "ecdsa": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/definitions/tls_check"
+          },
+          {
+            "$ref": "#/definitions/node_check"
+          },
+          {
+            "$ref": "#/definitions/host_check"
+          },
+          {
+            "$ref": "#/definitions/external_tls_check"
+          }
+        ]
+      }
+    },
+    "deployments": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "directory",
+              "certificates"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/definitions/id"
+              },
+              "kind": {
+                "const": "file"
+              },
+              "directory": {
+                "type": "string",
+                "minLength": 1
+              },
+              "certificates": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "#/definitions/id"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "file",
+              "bindings"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/definitions/id"
+              },
+              "kind": {
+                "const": "compose"
+              },
+              "file": {
+                "type": "string",
+                "minLength": 1
+              },
+              "bindings": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "service",
+                    "certificate"
+                  ],
+                  "properties": {
+                    "id": {
+                      "$ref": "#/definitions/id"
+                    },
+                    "service": {
+                      "$ref": "#/definitions/service"
+                    },
+                    "certificate": {
+                      "$ref": "#/definitions/id"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,62}$"
+    },
+    "nonempty": {
+      "type": "string",
+      "minLength": 1
+    },
+    "service": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^/(?!/)[^?#]*$"
+    },
+    "tls_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "certificate",
+        "address",
+        "deployment_id"
+      ],
+      "dependencies": {
+        "client_certificate": [
+          "health_path"
+        ],
+        "health_path": [
+          "client_certificate"
+        ],
+        "client_target": [
+          "target",
+          "client_certificate",
+          "client_probe"
+        ],
+        "client_probe": [
+          "client_target"
+        ]
+      },
+      "if": {
+        "required": [
+          "target",
+          "client_certificate"
+        ]
+      },
+      "then": {
+        "required": [
+          "client_target",
+          "client_probe"
+        ]
+      },
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/id"
+        },
+        "kind": {
+          "const": "tls"
+        },
+        "certificate": {
+          "$ref": "#/definitions/id"
+        },
+        "target": {
+          "$ref": "#/definitions/id"
+        },
+        "address": {
+          "$ref": "#/definitions/nonempty"
+        },
+        "server_name": {
+          "$ref": "#/definitions/nonempty"
+        },
+        "client_certificate": {
+          "$ref": "#/definitions/id"
+        },
+        "client_target": {
+          "$ref": "#/definitions/id"
+        },
+        "client_probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "port",
+            "path"
+          ],
+          "properties": {
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "path": {
+              "$ref": "#/definitions/path"
+            }
+          }
+        },
+        "health_path": {
+          "$ref": "#/definitions/path"
+        },
+        "deployment_id": {
+          "$ref": "#/definitions/id"
+        }
+      }
+    },
+    "external_tls_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "certificate",
+        "address",
+        "verifier_key",
+        "deployment_id"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/id"
+        },
+        "kind": {
+          "const": "external_tls"
+        },
+        "certificate": {
+          "$ref": "#/definitions/id"
+        },
+        "address": {
+          "$ref": "#/definitions/nonempty"
+        },
+        "server_name": {
+          "$ref": "#/definitions/nonempty"
+        },
+        "verifier_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{43}=$"
+        },
+        "deployment_id": {
+          "$ref": "#/definitions/id"
+        }
+      }
+    },
+    "host_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "certificate",
+        "port",
+        "path",
+        "deployment_id"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/id"
+        },
+        "kind": {
+          "const": "host"
+        },
+        "certificate": {
+          "$ref": "#/definitions/id"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "path": {
+          "$ref": "#/definitions/path"
+        },
+        "deployment_id": {
+          "$ref": "#/definitions/id"
+        }
+      }
+    },
+    "node_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "certificate",
+        "service",
+        "port",
+        "path",
+        "deployment_id"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/id"
+        },
+        "kind": {
+          "const": "node"
+        },
+        "certificate": {
+          "$ref": "#/definitions/id"
+        },
+        "service": {
+          "$ref": "#/definitions/service"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "path": {
+          "$ref": "#/definitions/path"
+        },
+        "deployment_id": {
+          "$ref": "#/definitions/id"
+        }
+      }
+    }
+  }
+}

@@ -81,6 +81,7 @@ type projectReadinessReport struct {
 
 type nodeProbeResult struct {
 	nodeProbe
+	DeploymentID   string `json:"deployment_id,omitempty"`
 	Status         string `json:"status"`
 	ReasonCode     string `json:"reason_code"`
 	HTTPStatus     int    `json:"http_status,omitempty"`

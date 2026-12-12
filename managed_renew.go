@@ -47,11 +47,15 @@ func (s managedStore) beginRenewalReport(c managedCommand, state managedAuthorit
 	} else if c.project != "" {
 		report.Project = c.project
 	}
-	if state.Pending != "" {
-		report.PlanID, report.Phase, report.Reason = state.Pending, "blocked", "pending_plan"
+	pending := state.Pending
+	if pending == "" {
+		pending = state.pendingFor(c.project)
+	}
+	if pending != "" {
+		report.PlanID, report.Phase, report.Reason = pending, "blocked", "pending_plan"
 		renewal.Status = "blocked"
 		if c.allProjects {
-			if pending, err := s.loadPlan(state.Pending); err == nil {
+			if pending, err := s.loadPlan(pending); err == nil {
 				report.Project = pending.Project
 				waiting := pending.Phase == managedAwaitingExternal
 				for i := range renewal.Projects {
@@ -67,11 +71,11 @@ func (s managedStore) beginRenewalReport(c managedCommand, state managedAuthorit
 				if waiting {
 					report.Phase, renewal.Status = managedAwaitingExternal, managedAwaitingExternal
 					return fmt.Errorf("%w; resolve pending plan %s with managed resume or rollback",
-						errManagedExternalVerificationRequired, state.Pending)
+						errManagedExternalVerificationRequired, pending.ID)
 				}
 			}
 		}
-		return fmt.Errorf("resolve pending plan %s with managed resume or rollback", state.Pending)
+		return fmt.Errorf("resolve pending plan %s with managed resume or rollback", pending)
 	}
 	if state.Next != "" || state.Previous != "" {
 		renewal.Status, renewal.RotationCA = "blocked", state.Next
@@ -168,7 +172,7 @@ func (s managedStore) renewProject(ctx context.Context, run composeCommand, stat
 		return err
 	}
 	previous := state.project(project).Deployment
-	if err := s.checkManagedFileTarget(input.fileDir, previous); err != nil {
+	if err := s.checkOutputs(input, previous); err != nil {
 		return err
 	}
 	ca, err := s.deploymentCA(state.Current)

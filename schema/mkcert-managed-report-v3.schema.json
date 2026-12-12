@@ -1,0 +1,267 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "mkcert managed v3 response",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "operation",
+    "status",
+    "phase",
+    "reason_code"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 3
+    },
+    "operation": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "phase": {
+      "type": "string"
+    },
+    "reason_code": {
+      "type": "string"
+    },
+    "detail": {
+      "type": "string"
+    },
+    "ca_id": {
+      "type": "string"
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "plan_id": {
+      "type": "string"
+    },
+    "authority": {
+      "$ref": "#/definitions/authority"
+    },
+    "plan": {
+      "$ref": "#/definitions/plan"
+    },
+    "summary": {
+      "$ref": "#/definitions/summary"
+    },
+    "tls": {
+      "type": "object"
+    },
+    "node": {
+      "type": "array"
+    },
+    "host": {
+      "type": "array"
+    },
+    "trust": {
+      "type": "object"
+    },
+    "project_checks": {
+      "type": "array"
+    },
+    "verifier_key": {
+      "type": "string"
+    },
+    "validation": {
+      "type": "object"
+    },
+    "prune": {
+      "type": "object"
+    },
+    "renewal": {
+      "type": "object"
+    }
+  },
+  "definitions": {
+    "authority": {
+      "type": "object",
+      "required": [
+        "current_sha256",
+        "ca_epoch",
+        "registry_revision",
+        "projects"
+      ],
+      "properties": {
+        "current_sha256": {
+          "type": "string"
+        },
+        "next_sha256": {
+          "type": "string"
+        },
+        "previous_sha256": {
+          "type": "string"
+        },
+        "ca_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "registry_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending_plan": {
+          "type": "string"
+        },
+        "projects": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/project"
+          }
+        }
+      }
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "revision",
+        "project_sha256"
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "project_sha256": {
+          "type": "string"
+        },
+        "pending_plan": {
+          "type": "string"
+        },
+        "last_completed_plan": {
+          "type": "string"
+        },
+        "deployment": {
+          "$ref": "#/definitions/deployment"
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "required": [
+        "artifact",
+        "issuer_sha256",
+        "leaves"
+      ],
+      "properties": {
+        "artifact": {
+          "type": "string"
+        },
+        "issuer_sha256": {
+          "type": "string"
+        },
+        "leaves": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "deployment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "id",
+        "operation",
+        "phase",
+        "ca_epoch"
+      ],
+      "properties": {
+        "schema_version": {
+          "enum": [
+            1,
+            2,
+            3
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "enum": [
+            "deploy",
+            "retire"
+          ]
+        },
+        "phase": {
+          "type": "string"
+        },
+        "ca_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "project_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "groups": {
+          "type": "array"
+        },
+        "staged_deployment": {
+          "$ref": "#/definitions/deployment"
+        },
+        "require_external_tls": {
+          "type": "boolean"
+        },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": {
+            "enum": [
+              "issued",
+              "submitted"
+            ]
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "completed",
+        "awaiting_external",
+        "failed",
+        "not_run",
+        "renewal_needed"
+      ],
+      "properties": {
+        "completed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "awaiting_external": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_run": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "renewal_needed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

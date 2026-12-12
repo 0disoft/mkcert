@@ -175,7 +175,7 @@ func (s managedStore) deploymentManifest(d managedDeployment) (managedProject, e
 	if input.digest != d.ProjectDigest {
 		return project, fmt.Errorf("the deployment manifest changed")
 	}
-	return project, nil
+	return input.config, nil
 }
 
 func (s managedStore) planComposeGroups(ctx context.Context, compose projectCompose, p *managedPlan, project managedProject, cfg composeConfiguration) error {
@@ -320,7 +320,7 @@ func (s managedStore) rollbackGroup(ctx context.Context, run composeCommand, sta
 	}
 	report.Plan, report.PlanID, report.Phase, report.Project = &p, p.ID, p.Phase, p.Project
 	i := slices.IndexFunc(p.Groups, func(g managedDeployGroup) bool { return g.ID == groupID })
-	if state.Pending != p.ID || state.Revision != p.Revision || p.Phase != "staged" || i < 0 {
+	if pending, _ := p.reservation(*state); pending != p.ID || !p.currentFor(*state) || p.Phase != "staged" || i < 0 {
 		return fmt.Errorf("group rollback requires a pending deployment with the requested group")
 	}
 	group := &p.Groups[i]

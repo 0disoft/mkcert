@@ -95,7 +95,7 @@ go build -mod=readonly -ldflags "-X main.Version=$tag" .
 | 실시간 TLS 및 mTLS 엔드포인트 검증 | [`-verify-tls`, `-verify-project`](#실시간-tls-및-mtls-엔드포인트-검증) |
 | Docker Compose 롤아웃 및 Node 준비 상태 | [`-deploy-project`, `-check-project-ready`](#docker-compose-롤아웃-및-node-준비-상태-점검) |
 | 머신 간 공개 CA 신뢰 등록 및 CA 교체 | [`-export-ca`, `-trust-ca`, `-rotate-ca`](#로컬-ca-내보내기-신뢰-등록-및-교체) |
-| 관리형 PEM 배포 및 재개 가능한 교체 | [`mkcert managed`](#관리형-프로젝트-v2) |
+| 관리형 PEM 배포 및 재개 가능한 교체 | [`mkcert managed`](#관리형-프로젝트-v3) |
 
 ## 지원되는 루트 저장소
 
@@ -240,9 +240,43 @@ mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.
   - `retire` 전에는 `mkcert -rotate-ca rollback`으로 발급을 되돌릴 수 있고, `mkcert -rotate-ca migrate`로 v1 교체 상태를 업그레이드할 수 있습니다.
   - `-deploy-project apply` 이후 Compose 엔드포인트와 Node 신뢰 프로브를 기준으로 폐기를 게이트하려면 `retire`에 `-require-project-ready` (필요 시 `-mtls` 포함)를 추가하세요.
 
-## 관리형 프로젝트 (v2)
+## 관리형 프로젝트 (v3)
 
-`mkcert managed`는 각 배포 세대를 명시적 상태 디렉터리 (`--state`, `--ca`, `--project`)에 저장하고 Compose 컨테이너의 `/run/mkcert` (`tls.crt`, `tls.key`, `ca.pem`)에 읽기 전용으로 마운트합니다. [project schema v6](schema/mkcert-project-v6.schema.json)을 사용합니다.
+`mkcert managed`는 각 배포 세대를 명시적 상태 디렉터리 (`--state`, `--ca`, `--project`)에 저장하고 Compose 컨테이너의 `/run/mkcert` (`tls.crt`, `tls.key`, `ca.pem`)에 읽기 전용으로 마운트합니다. 새 CA는 기본적으로 v3 상태를 사용하며 [v6 설정](schema/mkcert-project-v6.schema.json)도 읽을 수 있습니다. [v7 설정](schema/mkcert-project-v7.schema.json)으로 여러 파일 디렉터리와 최대 한 개의 Compose 프로젝트에 같은 세대의 인증서를 배포할 수 있습니다.
+
+```json
+{
+  "schema_version": 7,
+  "project_id": "app",
+  "ca_id": "dev",
+  "certificates": [{ "id": "api", "names": ["localhost"] }],
+  "deployments": [
+    { "id": "local", "kind": "file", "directory": "local-tls", "certificates": ["api"] },
+    { "id": "gateway", "kind": "compose", "file": "compose.yaml",
+      "bindings": [{ "id": "proxy", "service": "nginx", "certificate": "api" }] }
+  ],
+  "checks": [
+    { "id": "live", "kind": "tls", "deployment_id": "gateway", "target": "proxy",
+      "certificate": "api", "address": "localhost:8443" }
+  ]
+}
+```
+
+각 파일 디렉터리에는 선택한 인증서와 v1 `deployment.json`을 게시합니다. 검사할 배포 대상은 `deployment_id`로, Compose 바인딩은 `target`으로 지정합니다. 적용·재개·전체 롤백은 프로젝트 단위입니다. 활성 파일 디렉터리를 제거하거나 옮기려면 먼저 등록을 해제하세요.
+
+[v3 응답](schema/mkcert-managed-report-v3.schema.json)에서는 `action`이 `operation`으로 바뀝니다. 프로젝트가 하나여도 `authority.projects[ID]`에서 `revision`과 승인 대기 중인 `pending_plan`을 확인하세요. 승인 대기 중에도 다른 프로젝트를 배포할 수 있습니다. 파일 디렉터리와 Compose 프로젝트가 겹치면 실행을 막고, 대기 중인 배포가 있으면 CA 교체를 차단합니다. 계획은 CA 세대 번호와 해당 프로젝트의 리비전 및 활성 배포 세대를 기준으로 검증합니다.
+
+### 관리형 v2 CA 이전
+
+기존 쓰기 작업을 중지하고 상태를 백업한 뒤 대기 중인 계획과 CA 교체를 완료하세요. CA별로 아직 존재하지 않는 별도 경로를 지정하고, 양쪽 개인 키를 모두 보호하세요.
+
+```sh
+mkcert managed upgrade --state OLD --ca dev --check
+mkcert managed upgrade --state OLD --ca dev --out NEW
+mkcert managed upgrade --state NEW --ca dev --verify
+```
+
+기존 마운트와 이전 기록을 위해 OLD를 원래 위치에 보관하세요. 이전하면 OLD가 동결되고 CA와 배포 이력이 유지됩니다. 중단된 이전은 동일한 `--out`으로 재시도하세요. 미실행 계획은 다시 생성하세요. 이전한 CA를 변경하거나 배포를 시작하기 전에는 `mkcert managed upgrade --state NEW --ca dev --revert`로 복귀할 수 있습니다. 변경을 확정한 후에는 NEW를 계속 사용하세요. 기존 v2 상태는 이전 전까지 레거시 모드로 동작합니다. 레거시 상태가 필요한 경우에만 `init --compat-v2`를 사용하세요.
 
 ### 등록 전 검증하기
 
@@ -348,7 +382,7 @@ mkcert managed submit --state STATE --ca dev --plan PLAN_ID --proof proof.json
 mkcert managed resume --state STATE --ca dev --plan PLAN_ID
 ```
 
-외부 검사마다 유효한 증거를 제출합니다. 챌린지는 15분 동안 유효하며 배포 계획, 스테이징된 세대, 리프 인증서 지문에 연결됩니다. `resume`은 증거와 로컬 배포 상태를 다시 확인한 뒤 활성 세대를 확정합니다. 대기 중에는 `managed rollback --plan PLAN_ID`로 이전 세대를 복원할 수 있습니다. 외부 검증을 요구하는 배포에는 관리 호스트와 검증 호스트 모두 mkcert v2.8.0 이상을 사용합니다.
+외부 검사마다 유효한 증거를 제출합니다. 챌린지는 15분 동안 유효하며 배포 계획, 스테이징된 세대, 리프 인증서 지문에 연결됩니다. `resume`은 증거와 로컬 배포 상태를 다시 확인한 뒤 활성 세대를 확정합니다. 대기 중에는 `managed rollback --plan PLAN_ID`로 이전 세대를 복원할 수 있습니다. v3 계획에는 관리 호스트와 검증 호스트 모두 v3를 사용하세요. 서명에는 CA 세대 번호, 프로젝트 리비전과 배포 대상 ID도 포함됩니다.
 
 ### 관리형 CA 교체 및 외부 TLS 증명
 

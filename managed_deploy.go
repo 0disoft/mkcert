@@ -27,6 +27,10 @@ func (s managedStore) certificateOutput(artifact, certificate string) certificat
 }
 
 func (s managedStore) saveArtifactManifest(artifact string, config managedProject) error {
+	if config.Version == 7 {
+		config.Compose = ""
+		config.Targets = nil
+	}
 	return writeCAState(filepath.Join(s.artifact(artifact), "project.json"), &config)
 }
 
@@ -64,7 +68,7 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 	d := &managedDeployment{
 		Artifact: artifact, Issuer: p.Current, ProjectDigest: p.Digest, Leaves: make(map[string]string),
 		ComposeFile: p.ComposeFile, ComposeName: p.ComposeName, ComposeDigest: p.ComposeDigest,
-		FileDirectory: input.fileDir,
+		FileDirectory: input.fileDir, Outputs: input.outputs, ComposeID: input.composeID,
 	}
 	var key crypto.Signer
 	mtls := input.config.mtlsCertificates()
@@ -215,8 +219,8 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 		return err
 	}
 	if p.Deployment == nil {
-		if input.fileDir != "" {
-			if err := s.updateFileManifest(input.fileDir, p.Project, true, nil); err != nil {
+		for _, out := range input.fileOutputs() {
+			if err := s.updateFileManifest(out.Directory, p.Project, true, nil); err != nil {
 				return err
 			}
 		}
@@ -230,7 +234,7 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 		}
 	}
 	d := p.Deployment
-	if !samePath(d.FileDirectory, input.fileDir) {
+	if !samePath(d.FileDirectory, input.fileDir) || !reflect.DeepEqual(d.Outputs, input.outputs) {
 		return fmt.Errorf("file_target changed after staging")
 	}
 	if err := s.verifyArtifact(*d, input.config, ca); err != nil {
@@ -244,21 +248,24 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 		// The candidate is already in use. Recheck it before approval.
 		return s.verifyDeploymentCandidate(ctx, compose, config, p, checks, ca, report)
 	}
-	if d.FileDirectory != "" {
+	needsOverlap := d.ComposeFile != "" && p.needsOverlapTrust(input.config)
+	if len(d.fileOutputs()) != 0 && !needsOverlap {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.stageFileManifest(p, d, "staged"); err != nil {
+		if err := s.publishOutputs(p, d, "staged", false); err != nil {
 			return err
 		}
 	}
 	if d.ComposeFile != "" {
-		needsOverlap := p.needsOverlapTrust(input.config)
 		if needsOverlap {
 			if _, _, err := p.checkedCompose(ctx, compose.run); err != nil {
 				return err
 			}
 			if err := s.applyOverlapTrust(ctx, compose, config, p, input.config, checks, report); err != nil {
+				return err
+			}
+			if err := s.publishOutputs(p, d, "staged", false); err != nil {
 				return err
 			}
 			if _, _, err := p.checkedCompose(ctx, compose.run); err != nil {
@@ -377,13 +384,13 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 	}
 	restoreCtx, cancel := context.WithTimeout(ctx, p.Timeout)
 	defer cancel()
-	if p.Deployment.FileDirectory != "" && ctx.Err() != nil {
+	if len(p.Deployment.fileOutputs()) != 0 && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	previous := p.rollbackDeployment()
 	if previous == nil {
-		if p.Deployment.FileDirectory != "" {
-			return s.stageFileManifest(p, nil, "reverting")
+		if err := s.publishOutputs(p, nil, "reverting", false); err != nil {
+			return err
 		}
 		if p.ComposeFile == "" {
 			return nil
@@ -404,8 +411,8 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 	if err := s.verifyArtifact(old, config, ca); err != nil {
 		return err
 	}
-	if p.Deployment.FileDirectory != "" {
-		if err := s.stageFileManifest(p, previous, "reverting"); err != nil {
+	if len(p.Deployment.fileOutputs()) != 0 {
+		if err := s.publishOutputs(p, previous, "reverting", false); err != nil {
 			return err
 		}
 	}

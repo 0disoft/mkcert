@@ -32,6 +32,9 @@ func invokeManaged(t *testing.T, run composeCommand, args ...string) (managedRep
 
 func invokeManagedWithDocker(t *testing.T, run, docker composeCommand, args ...string) (managedReport, error) {
 	t.Helper()
+	if args[0] == "init" {
+		args = append(args, "--compat-v2")
+	}
 	command, err := parseCommand(append([]string{"managed"}, args...), &bytes.Buffer{})
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +45,11 @@ func invokeManagedWithDocker(t *testing.T, run, docker composeCommand, args ...s
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatalf("managed output %q: %v (%v)", out.Bytes(), err, runErr)
 	}
-	if result.Version != 2 || (result.Reason == "ok") != (runErr == nil) {
+	expectedVersion := 2
+	if result.State == nil {
+		expectedVersion = 3
+	}
+	if result.Version != expectedVersion || (result.Reason == "ok") != (runErr == nil) {
 		t.Fatalf("managed report disagreed with the exit status: %s, %v", out.Bytes(), runErr)
 	}
 	return result, runErr

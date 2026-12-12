@@ -8,14 +8,14 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"time"
 )
 
-const managedUsage = `Managed projects (v2):
-  mkcert managed init --state DIR --ca ID [--from-caroot DIR]
+const managedUsage = `Managed projects (v3):
+  mkcert managed upgrade --state DIR --ca ID (--check | --out DIR | --verify | --revert)
+  mkcert managed init --state DIR --ca ID [--from-caroot DIR] [--compat-v2]
   mkcert managed migrate-project --ca ID --project ID --config LEGACY --out FILE
   mkcert managed validate --config FILE [--ca ID] [--compose [--timeout DURATION]]
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
@@ -40,6 +40,7 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	compat, verifyUpgrade, revert                                 bool
 	action, root, authority, project, config, legacy, source, out string
 	operation, planID, stores, generation                         string
 	overlap, ecdsa, checkCompose                                  bool
@@ -79,7 +80,10 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent checks or deployment groups")
 	flags.BoolVar(&c.requireExternalTLS, "require-external-tls", false, "require signed external TLS checks before completing a deployment")
 	flags.StringVar(&c.group, "group", "", "deployment group ID")
-	if c.action == "renew" {
+	flags.BoolVar(&c.compat, "compat-v2", false, "create legacy v2 state")
+	flags.BoolVar(&c.verifyUpgrade, "verify", false, "verify migrated state")
+	flags.BoolVar(&c.revert, "revert", false, "restore the frozen v2 state before new writes")
+	if c.action == "renew" || c.action == "upgrade" {
 		flags.BoolVar(&c.renewCheck, "check", false, "report renewal decisions without applying them")
 		flags.BoolVar(&c.allProjects, "all", false, "select every registered project")
 	} else {
@@ -96,7 +100,8 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 
 func (c managedCommand) validate(flags *flag.FlagSet) error {
 	allowed := map[string][]string{
-		"init":            {"from-caroot", "ecdsa"},
+		"init":            {"from-caroot", "ecdsa", "compat-v2"},
+		"upgrade":         {"check", "out", "verify", "revert"},
 		"migrate-project": {"project", "config", "out"},
 		"validate":        {"config", "compose", "timeout"},
 		"register":        {"config", "legacy"},
@@ -143,6 +148,16 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return err
 	}
 	switch c.action {
+	case "upgrade":
+		modes := 0
+		for _, mode := range []bool{c.renewCheck, c.out != "", c.verifyUpgrade, c.revert} {
+			if mode {
+				modes++
+			}
+		}
+		if modes != 1 {
+			return fmt.Errorf("upgrade requires exactly one of --check, --out DIR, --verify or --revert")
+		}
 	case "validate":
 		if c.config == "" || c.timeout <= 0 {
 			return fmt.Errorf("validate requires --config FILE and a positive timeout")
@@ -257,7 +272,7 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 	report := managedReport{Version: 2, Action: c.action, CA: c.authority, Phase: "failed", Reason: "operation_failed"}
 	err := c.execute(ctx, compose, docker, &report)
 	if errors.Is(err, errProjectNeedsIssuance) {
-		if writeErr := writeIssuanceJSON(out, report); writeErr != nil {
+		if writeErr := writeIssuanceJSON(out, report.public()); writeErr != nil {
 			return writeErr
 		}
 		return err
@@ -273,7 +288,7 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 			report.Phase = "complete"
 		}
 	}
-	writeErr := writeIssuanceJSON(out, report)
+	writeErr := writeIssuanceJSON(out, report.public())
 	if writeErr != nil && errors.Is(err, errManagedExternalVerificationRequired) {
 		return writeErr
 	}
@@ -302,7 +317,10 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	if docker != nil {
 		store.docker = &managedDocker{run: docker}
 	}
-	unlock, err := lockCAStateContext(ctx, filepath.Join(store.dir, "lock"))
+	if c.action == "upgrade" {
+		return store.upgrade(ctx, c, report)
+	}
+	unlock, err := store.commandLock(ctx, c)
 	if err != nil {
 		if c.action == "renew" && ctx.Err() == nil {
 			// Authority state is replaced atomically. This read-only snapshot
@@ -317,12 +335,20 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	defer unlock()
 	state, err := store.load()
 	if c.action == "init" && errors.Is(err, os.ErrNotExist) {
-		return store.initialize(c.source, c.ecdsa, report)
+		return store.initialize(c.source, c.ecdsa, c.compat, report)
 	}
 	if err != nil {
 		return err
 	}
 	report.State = &state
+	if state.Migration != nil {
+		store.ownerDir = state.Migration.Source
+	}
+	if state.Version == 3 {
+		if err := store.checkScope(c, state); err != nil {
+			return err
+		}
+	}
 	if state.Project != nil {
 		report.Project = state.Project.ID
 	}

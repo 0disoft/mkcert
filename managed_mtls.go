@@ -150,6 +150,9 @@ func (s managedStore) applyOverlapTrust(ctx context.Context, compose projectComp
 	if err := s.verifyArtifact(d, config, old); err != nil {
 		return err
 	}
+	if err := s.publishOutputs(p, &d, "staged", false); err != nil {
+		return err
+	}
 	if err := s.convergeCompose(ctx, compose, d, config.Targets, d.Services, p.Timeout); err != nil {
 		return err
 	}

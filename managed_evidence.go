@@ -21,24 +21,27 @@ const managedChallengeLifetime = 15 * time.Minute
 var errManagedExternalVerificationRequired = errors.New("external TLS verification is required before deployment can complete")
 
 type managedChallenge struct {
-	Version    int       `json:"schema_version"`
-	Operation  string    `json:"operation,omitempty"`
-	Authority  string    `json:"ca_id"`
-	Plan       string    `json:"plan_id"`
-	Revision   uint64    `json:"authority_revision"`
-	Project    string    `json:"project_id"`
-	Digest     string    `json:"project_sha256"`
-	Artifact   string    `json:"artifact"`
-	Check      string    `json:"check_id"`
-	Nonce      string    `json:"nonce"`
-	Address    string    `json:"address"`
-	ServerName string    `json:"server_name"`
-	Key        string    `json:"verifier_key"`
-	CA         string    `json:"ca_sha256"`
-	Leaf       string    `json:"leaf_sha256"`
-	Root       string    `json:"root_pem"`
-	Issued     time.Time `json:"issued_at"`
-	Expires    time.Time `json:"expires_at"`
+	Epoch           uint64    `json:"ca_epoch,omitempty"`
+	ProjectRevision uint64    `json:"project_revision,omitempty"`
+	DeploymentID    string    `json:"deployment_id,omitempty"`
+	Version         int       `json:"schema_version"`
+	Operation       string    `json:"operation,omitempty"`
+	Authority       string    `json:"ca_id"`
+	Plan            string    `json:"plan_id"`
+	Revision        uint64    `json:"authority_revision"`
+	Project         string    `json:"project_id"`
+	Digest          string    `json:"project_sha256"`
+	Artifact        string    `json:"artifact"`
+	Check           string    `json:"check_id"`
+	Nonce           string    `json:"nonce"`
+	Address         string    `json:"address"`
+	ServerName      string    `json:"server_name"`
+	Key             string    `json:"verifier_key"`
+	CA              string    `json:"ca_sha256"`
+	Leaf            string    `json:"leaf_sha256"`
+	Root            string    `json:"root_pem"`
+	Issued          time.Time `json:"issued_at"`
+	Expires         time.Time `json:"expires_at"`
 }
 
 type managedObservation struct {
@@ -110,6 +113,9 @@ func writeManagedEvidenceFile(path string, value any, mode os.FileMode) error {
 
 func (c managedChallenge) validAt(now time.Time) bool {
 	validVersion := (c.Version == 1 && c.Operation == "") || (c.Version == 2 && c.Operation == "deploy")
+	if c.Version == 3 {
+		validVersion = (c.Operation == "deploy" || c.Operation == "retire") && c.Epoch > 0 && c.ProjectRevision > 0 && managedID.MatchString(c.DeploymentID)
+	}
 	return validVersion && managedID.MatchString(c.Authority) && managedID.MatchString(c.Project) &&
 		managedID.MatchString(c.Check) && operationID.MatchString(c.Plan) && operationID.MatchString(c.Nonce) &&
 		managedFingerprint(c.CA) && managedFingerprint(c.Leaf) && managedFingerprint(c.Digest) &&
@@ -125,6 +131,9 @@ func (o managedObservation) signingBytes() ([]byte, error) {
 	domain := "mkcert managed external TLS observation v1\x00"
 	if o.Challenge.Version == 2 {
 		domain = "mkcert managed external TLS observation v2\x00"
+	}
+	if o.Challenge.Version == 3 {
+		domain = "mkcert managed external TLS observation v3\x00"
 	}
 	return append([]byte(domain), data...), nil
 }
@@ -211,6 +220,9 @@ func (s managedStore) handleExternalEvidence(state managedAuthority, c managedCo
 		return fmt.Errorf("project %q is outside the %s plan", project, p.Kind)
 	}
 	scope := scopes[scopeIndex]
+	if p.Version == 3 && p.Kind == "retire" {
+		scope.ProjectRevision = state.project(project).Revision
+	}
 	input, err := s.checkedPlanProject(state, scope)
 	if err != nil {
 		return err
@@ -250,6 +262,11 @@ func (s managedStore) handleExternalEvidence(state managedAuthority, c managedCo
 			Leaf: deployment.Leaves[check.Certificate], Root: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})),
 			Issued: now, Expires: now.Add(managedChallengeLifetime),
 		}
+		if p.Version == 3 {
+			challenge.Epoch = p.Epoch
+			challenge.ProjectRevision = state.project(project).Revision
+			challenge.DeploymentID = check.deploymentID()
+		}
 		if err := writeManagedEvidenceFile(c.out, challenge, 0644); err != nil {
 			return err
 		}
@@ -269,20 +286,24 @@ func (s managedStore) handleExternalEvidence(state managedAuthority, c managedCo
 }
 
 func (p managedPlan) externalEvidenceScopes(state managedAuthority) ([]managedPlan, error) {
-	if p.Revision != state.Revision || p.Current != state.Current || p.OldCA != state.Previous ||
-		(state.Pending != "" && state.Pending != p.ID) {
+	pending, _ := p.reservation(state)
+	if !p.currentFor(state) || p.Current != state.Current || p.OldCA != state.Previous ||
+		(pending != "" && pending != p.ID) {
 		return nil, fmt.Errorf("external verification requires an unchanged plan")
 	}
 	if p.Kind == "retire" && (p.Phase == "planned" || p.Phase == "removing") {
 		return p.retirementScopes(state)
 	}
-	if p.requiresDeploymentEvidence() && state.Pending == p.ID && p.Phase == managedAwaitingExternal {
+	if p.requiresDeploymentEvidence() && pending == p.ID && p.Phase == managedAwaitingExternal {
 		return []managedPlan{p}, nil
 	}
 	return nil, fmt.Errorf("external verification requires a retirement plan or a deployment awaiting external verification")
 }
 
 func (p managedPlan) externalEvidencePurpose() (int, string) {
+	if p.Version == 3 {
+		return 3, p.Kind
+	}
 	if p.requiresDeploymentEvidence() {
 		return 2, p.Kind
 	}
@@ -292,6 +313,9 @@ func (p managedPlan) externalEvidencePurpose() (int, string) {
 func validateExternalEvidence(entry managedExternalEvidence, p, scope managedPlan, check managedCheck, deployment managedDeployment, authority string, now time.Time) error {
 	c := entry.Challenge
 	version, operation := p.externalEvidencePurpose()
+	if p.Version == 3 && entry.Proof != nil && (c.Epoch != p.Epoch || c.ProjectRevision != scope.ProjectRevision || c.DeploymentID != check.deploymentID()) {
+		return fmt.Errorf("external TLS proof for %s/%s is outside the current deployment scope", scope.Project, check.ID)
+	}
 	if entry.Proof == nil || !c.validAt(now) ||
 		c.Version != version || c.Operation != operation ||
 		c.Plan != p.ID || c.Revision != p.Revision || c.Authority != authority ||
@@ -346,6 +370,9 @@ func (s managedStore) requireExternalProofs(state managedAuthority, p managedPla
 	var earliest time.Time
 	var firstExpiring string
 	for _, scope := range scopes {
+		if p.Version == 3 {
+			scope.ProjectRevision = state.project(scope.Project).Revision
+		}
 		input, err := s.checkedPlanProject(state, scope)
 		if err != nil {
 			return err

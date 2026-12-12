@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"time"
 )
@@ -13,6 +14,12 @@ import (
 const managedAwaitingExternal = "awaiting_external"
 
 type managedPlan struct {
+	Outputs            []managedFileOutput                `json:"file_outputs,omitempty"`
+	Epoch              uint64                             `json:"ca_epoch,omitempty"`
+	ProjectRevision    uint64                             `json:"project_revision,omitempty"`
+	ActiveGeneration   string                             `json:"active_generation,omitempty"`
+	Resources          []string                           `json:"resources,omitempty"`
+	External           bool                               `json:"require_external_tls,omitempty"`
 	Version            int                                `json:"schema_version"`
 	ID                 string                             `json:"id"`
 	Kind               string                             `json:"operation"`
@@ -87,10 +94,18 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 }
 
 func (p managedPlan) requiresDeploymentEvidence() bool {
-	return p.Version == 2 && p.Kind == "deploy"
+	return p.Kind == "deploy" && (p.Version == 2 || (p.Version == 3 && p.External))
 }
 
 func validManagedPlanVersion(p managedPlan) bool {
+	if p.Version == 3 {
+		if p.Epoch == 0 || (p.Kind == "deploy" && (p.ProjectRevision == 0 || len(p.Resources) == 0)) || (p.Kind == "retire" && p.External) {
+			return false
+		}
+		if !p.External {
+			return p.ExternalApprovedAt == nil && p.Phase != managedAwaitingExternal
+		}
+	}
 	if p.Version == 1 {
 		return p.ExternalApprovedAt == nil && p.Phase != managedAwaitingExternal
 	}
@@ -179,6 +194,14 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 			p.Version = 2
 		}
 	}
+	if state.Version == 3 {
+		p.Version, p.Epoch, p.External = 3, state.Epoch, requireExternal
+		if kind == "deploy" {
+			p.ProjectRevision = state.project(p.Project).Revision
+			p.ActiveGeneration = artifactID(p.Previous)
+			p.Resources = managedResources(p)
+		}
+	}
 	if err := s.savePlan(&p); err != nil {
 		return err
 	}
@@ -205,8 +228,11 @@ func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand,
 	if err != nil {
 		return input, err
 	}
+	if state.Version == 3 && p.Kind == "deploy" {
+		p.Outputs = input.fileOutputs()
+	}
 	p.Project, p.Digest, p.Previous = input.config.ID, input.digest, state.project(project).Deployment
-	if err := s.checkManagedFileTarget(input.fileDir, p.Previous); err != nil {
+	if err := s.checkOutputs(input, p.Previous); err != nil {
 		return input, err
 	}
 	if input.composeFile != "" {
@@ -231,7 +257,8 @@ func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand,
 
 func (state managedAuthority) checkComposeProjectName(project, name string) error {
 	for _, id := range state.projectIDs() {
-		if other := state.project(id).Deployment; id != project && other != nil && other.ComposeName == name {
+		slot := state.project(id)
+		if id != project && ((slot.Deployment != nil && slot.Deployment.ComposeName == name) || slices.Contains(slot.Resources, "compose/"+name)) {
 			return fmt.Errorf("Compose project name %q already belongs to managed project %q", name, id)
 		}
 	}
@@ -284,14 +311,18 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	report.Project = p.Project
 	defer func() { report.Phase = p.Phase }()
 
-	if state.Pending != "" && state.Pending != p.ID {
-		return fmt.Errorf("plan %s must finish before running %s", state.Pending, p.ID)
+	if state.Version == 3 && p.Version != 3 && !(p.matchesActiveDeployment(*state) && (action == "rollback" || p.Phase == "reverting" || p.Phase == "reverted")) {
+		return fmt.Errorf("create a new v3 plan")
+	}
+	pending, lastPlan := p.reservation(*state)
+	if pending != "" && pending != p.ID {
+		return fmt.Errorf("plan %s must finish before running %s", pending, p.ID)
 	}
 	if p.Project != "" && state.project(p.Project).Registration.ID == "" {
 		return fmt.Errorf("the managed project for this plan is unavailable")
 	}
-	last := state.Pending == "" && state.Last == p.ID
-	active := state.Pending == "" && p.matchesActiveDeployment(*state)
+	last := pending == "" && lastPlan == p.ID
+	active := pending == "" && p.matchesActiveDeployment(*state)
 	if (p.Phase == "verified" && (last || active)) || (p.Phase == "reverted" && last) {
 		if err := s.finalizePlan(&p); err != nil {
 			return err
@@ -308,7 +339,7 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 			return s.beginRollback(ctx, run, state, &p, report)
 		}
 	}
-	if state.Pending == p.ID && (p.Phase == "reverting" || p.Phase == "reverted") {
+	if pending == p.ID && (p.Phase == "reverting" || p.Phase == "reverted") {
 		return s.beginRollback(ctx, run, state, &p, report)
 	}
 	if active && (p.Phase == "complete" || p.Phase == "reverting") {
@@ -317,16 +348,16 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		}
 		return nil
 	}
-	if state.Revision != p.Revision || p.Current != state.Current {
+	if !p.currentFor(*state) || p.Current != state.Current {
 		return fmt.Errorf("plan is stale; create a new plan")
 	}
 	if action == "rollback" || p.Phase == "reverting" || p.Phase == "reverted" {
-		if state.Pending == "" {
+		if pending == "" {
 			return fmt.Errorf("only an applied plan can be rolled back")
 		}
 		return s.beginRollback(ctx, run, state, &p, report)
 	}
-	if action == "resume" && state.Pending == "" {
+	if action == "resume" && pending == "" {
 		return fmt.Errorf("the plan has not been applied")
 	}
 	if p.Phase == "verified" {
@@ -354,10 +385,10 @@ func (s managedStore) applyPlan(ctx context.Context, run composeCommand, state *
 			return err
 		}
 	}
-	if state.Pending == "" && p.Phase == managedAwaitingExternal {
+	if pending, _ := p.reservation(*state); pending == "" && p.Phase == managedAwaitingExternal {
 		return fmt.Errorf("external verification requires the reserved deployment plan")
 	}
-	if err := s.reservePlan(state, p.ID); err != nil {
+	if err := s.reservePlan(state, p); err != nil {
 		return err
 	}
 
@@ -417,16 +448,23 @@ func (p managedPlan) matchesActiveDeployment(state managedAuthority) bool {
 func (s managedStore) checkedPlanProject(state managedAuthority, p managedPlan) (managedProjectInput, error) {
 	input, err := s.registeredProject(state, p.Project)
 	if err == nil {
+		if p.Version == 3 && p.Kind == "deploy" && !reflect.DeepEqual(p.Outputs, input.fileOutputs()) {
+			return input, fmt.Errorf("deployment output scope changed after planning")
+		}
 		if input.digest != p.Digest || input.composeFile != p.ComposeFile {
 			err = fmt.Errorf("project configuration changed after planning")
 		} else {
-			err = s.checkManagedFileTarget(input.fileDir, state.project(p.Project).Deployment)
+			err = s.checkOutputs(input, state.project(p.Project).Deployment)
 		}
 	}
 	return input, err
 }
 
-func (s managedStore) reservePlan(state *managedAuthority, id string) error {
+func (s managedStore) reservePlan(state *managedAuthority, p *managedPlan) error {
+	id := p.ID
+	if state.Version == 3 && p.Kind == "deploy" {
+		return s.updateReservation(state, p, false)
+	}
 	if state.Pending != "" {
 		return nil
 	}
@@ -435,7 +473,7 @@ func (s managedStore) reservePlan(state *managedAuthority, id string) error {
 }
 
 func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error {
-	if state.Pending != p.ID {
+	if pending, _ := p.reservation(*state); pending != p.ID {
 		return fmt.Errorf("planned operation is not reserved")
 	}
 	if p.requiresDeploymentEvidence() && p.Phase == "verified" {
@@ -452,14 +490,14 @@ func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error 
 			return err
 		}
 	}
-	if p.Kind == "deploy" && p.Deployment != nil && p.Deployment.FileDirectory != "" {
+	if p.Kind == "deploy" && p.Deployment != nil && len(p.Deployment.fileOutputs()) != 0 {
 		// The plan has already recorded verification. Resume can finish the
 		// authority update if interruption occurs after publishing the manifest.
 		target, phase := p.Deployment, "staged"
 		if p.Phase == "reverted" {
 			target, phase = p.rollbackDeployment(), "reverting"
 		}
-		if err := s.finalizeFileManifest(p, target, phase); err != nil {
+		if err := s.publishOutputs(p, target, phase, true); err != nil {
 			return err
 		}
 	}
@@ -480,6 +518,15 @@ func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error 
 	case p.Kind == "retire":
 		state.History = append(state.History, state.Previous)
 		state.Previous = ""
+	}
+	if state.Version == 3 && p.Kind == "deploy" {
+		if err := s.updateReservation(state, p, true); err != nil {
+			return err
+		}
+		return s.finalizePlan(p)
+	}
+	if state.Version == 3 {
+		state.Epoch++
 	}
 	state.Pending, state.Last = "", p.ID
 	state.Revision++
@@ -515,7 +562,7 @@ func (s managedStore) beginRollback(ctx context.Context, run composeCommand, sta
 			return err
 		}
 	}
-	if err := s.reservePlan(state, p.ID); err != nil {
+	if err := s.reservePlan(state, p); err != nil {
 		return err
 	}
 	var err error

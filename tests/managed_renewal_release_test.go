@@ -33,7 +33,10 @@ func testManagedRenewalRelease(t *testing.T, runExit func(int, string, string, .
 		Renewal     struct{ Projects []projectResult }
 		Authority   struct {
 			Pending  string `json:"pending_plan"`
-			Projects map[string]struct{ Deployment *deployment }
+			Projects map[string]struct {
+				Deployment *deployment
+				Pending    string `json:"pending_plan"`
+			}
 		}
 		Plan struct {
 			Deployment deployment `json:"staged_deployment"`
@@ -90,14 +93,14 @@ func testManagedRenewalRelease(t *testing.T, runExit func(int, string, string, .
 	wait := mk(4, "renew", "--all", "--apply", "--require-external-tls")
 	rows = wait.Renewal.Projects
 	if wait.Phase != "awaiting_external" || wait.Reason != "external_verification_required" || wait.PlanID == "" ||
-		wait.Authority.Pending != wait.PlanID || len(rows) != 2 || rows[0].Status != "awaiting_external" ||
+		wait.Authority.Projects["alpha"].Pending != wait.PlanID || len(rows) != 2 || rows[0].Status != "awaiting_external" ||
 		rows[0].PlanID != wait.PlanID || rows[1].Status != "not_run" || wait.Authority.Projects["alpha"].Deployment != nil {
 		t.Fatalf("batch crossed the approval boundary: %+v", wait)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "beta-files")); !os.IsNotExist(err) {
 		t.Fatalf("the waiting batch published a later project: %v", err)
 	}
-	if retry := mk(4, "renew", "--all", "--check"); retry.PlanID != wait.PlanID || retry.Authority.Pending != wait.PlanID {
+	if retry := mk(4, "renew", "--all", "--check"); retry.PlanID != wait.PlanID || retry.Authority.Projects["alpha"].Pending != wait.PlanID {
 		t.Fatalf("the waiting plan changed across invocations: %+v", retry)
 	}
 
@@ -141,7 +144,7 @@ func testManagedRenewalRelease(t *testing.T, runExit func(int, string, string, .
 	done := mk(0, "resume", "--plan", wait.PlanID)
 	active := readManifest()
 	alpha := done.Authority.Projects["alpha"].Deployment
-	if done.Phase != "complete" || done.Authority.Pending != "" || alpha == nil || alpha.ID != staged.Staged.ID ||
+	if done.Phase != "complete" || done.Authority.Projects["alpha"].Pending != "" || alpha == nil || alpha.ID != staged.Staged.ID ||
 		active.Phase != "active" || active.Active == nil || active.Active.ID != alpha.ID || active.Staged != nil {
 		t.Fatalf("approval did not publish the staged generation: %+v, %+v", done, active)
 	}
@@ -153,7 +156,7 @@ func testManagedRenewalRelease(t *testing.T, runExit func(int, string, string, .
 	}
 	reverted := mk(0, "rollback", "--plan", next.PlanID)
 	restored := reverted.Authority.Projects["alpha"].Deployment
-	if reverted.Phase != "rolled_back" || reverted.Authority.Pending != "" ||
+	if reverted.Phase != "rolled_back" || reverted.Authority.Projects["beta"].Pending != "" ||
 		restored == nil || restored.ID != alpha.ID || reverted.Authority.Projects["beta"].Deployment != nil {
 		t.Fatalf("rollback changed the approved deployment: %+v", reverted)
 	}

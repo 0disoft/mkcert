@@ -95,7 +95,7 @@ go build -mod=readonly -ldflags "-X main.Version=$tag" .
 | Live TLS & mTLS endpoint checks | [`-verify-tls` and `-verify-project`](#verifying-live-tls-and-mtls-endpoints) |
 | Docker Compose rollouts & Node readiness | [`-deploy-project` and `-check-project-ready`](#docker-compose-rollouts-and-node-readiness) |
 | Cross-machine public CA trust & CA rotation | [`-export-ca`, `-trust-ca`, `-rotate-ca`](#exporting-trusting-and-rotating-a-local-ca) |
-| Managed PEM deployments & resumable rotation | [`mkcert managed`](#managed-projects-v2) |
+| Managed PEM deployments & resumable rotation | [`mkcert managed`](#managed-projects-v3) |
 
 ## Supported root stores
 
@@ -240,9 +240,43 @@ mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.
   - Use `mkcert -rotate-ca rollback` before `retire` to revert issuance; use `mkcert -rotate-ca migrate` to upgrade v1 rotation state.
   - Add `-require-project-ready` (and `-mtls` if applicable) on `retire` after `-deploy-project apply` to gate retirement on Compose endpoints and Node trust probes.
 
-## Managed projects (v2)
+## Managed projects (v3)
 
-`mkcert managed` stores each deployment generation in an explicit state directory (`--state`, `--ca`, `--project`) and mounts it read-only into Compose containers at `/run/mkcert` (`tls.crt`, `tls.key`, and `ca.pem`). Uses [project schema v6](schema/mkcert-project-v6.schema.json).
+`mkcert managed` stores each deployment generation in an explicit state directory (`--state`, `--ca`, `--project`) and mounts it read-only into Compose containers at `/run/mkcert` (`tls.crt`, `tls.key`, and `ca.pem`). Existing [v6 manifests](schema/mkcert-project-v6.schema.json) still work. New authorities use v3 by default. Use [v7](schema/mkcert-project-v7.schema.json) for multiple file destinations and up to one Compose project sharing a generation.
+
+```json
+{
+  "schema_version": 7,
+  "project_id": "app",
+  "ca_id": "dev",
+  "certificates": [{ "id": "api", "names": ["localhost"] }],
+  "deployments": [
+    { "id": "local", "kind": "file", "directory": "local-tls", "certificates": ["api"] },
+    { "id": "gateway", "kind": "compose", "file": "compose.yaml",
+      "bindings": [{ "id": "proxy", "service": "nginx", "certificate": "api" }] }
+  ],
+  "checks": [
+    { "id": "live", "kind": "tls", "deployment_id": "gateway", "target": "proxy",
+      "certificate": "api", "address": "localhost:8443" }
+  ]
+}
+```
+
+Each file directory receives its selected certificates and a v1 `deployment.json`. Checks reference a deployment by ID. A Compose check's `target` selects a binding. Apply, resume and full rollback operate on the project. Unregister before removing or moving active file destinations.
+
+In [v3 reports](schema/mkcert-managed-report-v3.schema.json), read `operation` in place of `action` and use `authority.projects[ID]` even for one project. Each entry has its own `revision` and optional `pending_plan`. Independent deployments may run while another project awaits approval. Conflicting file directories and Compose projects are reserved. CA rotation waits for pending deployments. Plan validity depends on the CA epoch and the selected project's revision and active generation.
+
+### Migrate a managed v2 authority
+
+Stop writers, back up the original state and finish pending plans and CA rotation. Run once per CA with a separate, nonexistent destination root. Protect both copies of the private keys.
+
+```sh
+mkcert managed upgrade --state OLD --ca dev --check
+mkcert managed upgrade --state OLD --ca dev --out NEW
+mkcert managed upgrade --state NEW --ca dev --verify
+```
+
+Keep OLD at its original path for existing mounts and the migration record. The transfer freezes OLD and preserves CA identity and deployment history. Retry an interrupted transfer with the same `--out`. Recreate unapplied plans. To return before changing the migrated authority or starting a deployment, run `mkcert managed upgrade --state NEW --ca dev --revert`. After committing changes, continue with NEW. Existing v2 state stays in legacy mode until migration. Use `init --compat-v2` only to create legacy state.
 
 ### Validate before registering
 
@@ -362,7 +396,7 @@ mkcert managed submit --state STATE --ca dev --plan PLAN_ID --proof proof.json
 mkcert managed resume --state STATE --ca dev --plan PLAN_ID
 ```
 
-Submit a fresh proof for every external check. Each challenge is valid for 15 minutes and binds the deployment plan, staged generation and leaf fingerprint. Resume checks the proofs and rechecks local deployment health before marking the generation active. During the wait, `managed rollback --plan PLAN_ID` can restore the previous generation. Use mkcert v2.8.0 or later on the authority and verifier hosts for these deployment plans.
+Submit a fresh proof for every external check. Each challenge is valid for 15 minutes and binds the deployment plan, staged generation and leaf fingerprint. Resume checks the proofs and rechecks local deployment health before marking the generation active. During the wait, `managed rollback --plan PLAN_ID` can restore the previous generation. For v3 plans use v3 on both hosts. Signed challenges also bind the CA epoch, project revision and deployment ID.
 
 ### Managed CA rotation & external TLS attestation
 

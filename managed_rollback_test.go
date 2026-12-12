@@ -14,6 +14,12 @@ func TestManagedRollbackRestoresComposeAfterRemovingComposeConfiguration(t *test
 	state := filepath.Join(dir, "state")
 	path := filepath.Join(dir, "project.json")
 	composeFile := filepath.Join(dir, "compose.yaml")
+	runtime, run := rollbackComposeFixture(t, composeFile)
+	verifyRollbackCompose(t, state, path, composeFile, runtime, run)
+}
+
+func rollbackComposeFixture(t *testing.T, composeFile string) (*managedTLSTestService, composeCommand) {
+	t.Helper()
 	runtime := newManagedTLSTestService(t)
 	run := func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		if !slices.Contains(args, composeFile) {
@@ -36,6 +42,9 @@ func TestManagedRollbackRestoresComposeAfterRemovingComposeConfiguration(t *test
 		if slices.Contains(args, "config") {
 			return json.Marshal(result)
 		}
+		if slices.Contains(args, "ps") {
+			return json.Marshal([]composeContainerStatus{{Service: "web", State: "running"}})
+		}
 		if slices.Contains(args, "up") {
 			mounts := result.Services["web"].Volumes
 			if len(mounts) != 1 {
@@ -46,6 +55,11 @@ func TestManagedRollbackRestoresComposeAfterRemovingComposeConfiguration(t *test
 		}
 		return nil, fmt.Errorf("unexpected Compose command: %v", args)
 	}
+	return runtime, run
+}
+
+func verifyRollbackCompose(t *testing.T, state, path, composeFile string, runtime *managedTLSTestService, run composeCommand) {
+	t.Helper()
 	_, ok := managedTestCLI(t, state, run)
 	ok("init", "--ecdsa")
 	project := managedProject{Version: 6, ID: "app", CA: "dev", Compose: "compose.yaml",

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -17,11 +18,17 @@ import (
 const managedMarker = ".mkcert-managed-v2"
 
 type managedStore struct {
-	dir    string
-	docker *managedDocker
+	ownerDir string
+	dir      string
+	docker   *managedDocker
 }
 
 type managedAuthority struct {
+	ProjectRefs      map[string]string `json:"project_snapshots,omitempty"`
+	Migration        *managedMigration `json:"migration,omitempty"`
+	Epoch            uint64            `json:"ca_epoch,omitempty"`
+	RegistryRevision uint64            `json:"registry_revision,omitempty"`
+
 	Version    int                            `json:"schema_version"`
 	ID         string                         `json:"ca_id"`
 	Revision   uint64                         `json:"revision"`
@@ -38,6 +45,10 @@ type managedAuthority struct {
 }
 
 type managedProjectState struct {
+	Revision     uint64              `json:"revision,omitempty"`
+	Pending      string              `json:"pending_plan,omitempty"`
+	Last         string              `json:"last_completed_plan,omitempty"`
+	Resources    []string            `json:"reserved_resources,omitempty"`
 	Registration managedRegistration `json:"registration"`
 	Deployment   *managedDeployment  `json:"deployment,omitempty"`
 }
@@ -69,7 +80,7 @@ func (a *managedAuthority) setProject(p managedProjectState) {
 func (a *managedAuthority) setProjectRegistry(registry map[string]managedProjectState) {
 	// Keep the original wire formats for clients that read authority.json or status.
 	a.Project, a.Deployment, a.Projects = nil, nil, nil
-	if len(registry) > 1 {
+	if a.Version == 3 || len(registry) > 1 {
 		a.Projects = registry
 		return
 	}
@@ -85,18 +96,20 @@ type managedRegistration struct {
 }
 
 type managedDeployment struct {
-	Artifact             string            `json:"artifact"`
-	Issuer               string            `json:"issuer_sha256"`
-	ComposeFile          string            `json:"compose_file,omitempty"`
-	ComposeName          string            `json:"compose_name,omitempty"`
-	ComposeDigest        string            `json:"compose_sha256,omitempty"`
-	FileDirectory        string            `json:"file_directory,omitempty"`
-	Services             []string          `json:"services,omitempty"`
-	Leaves               map[string]string `json:"leaves"`
-	ProjectDigest        string            `json:"project_sha256"`
-	TrustRoots           []string          `json:"application_trust_roots,omitempty"`
-	Converged            bool              `json:"compose_converged,omitempty"`
-	CertificateArtifacts map[string]string `json:"certificate_artifacts,omitempty"`
+	ComposeID            string              `json:"compose_id,omitempty"`
+	Outputs              []managedFileOutput `json:"file_outputs,omitempty"`
+	Artifact             string              `json:"artifact"`
+	Issuer               string              `json:"issuer_sha256"`
+	ComposeFile          string              `json:"compose_file,omitempty"`
+	ComposeName          string              `json:"compose_name,omitempty"`
+	ComposeDigest        string              `json:"compose_sha256,omitempty"`
+	FileDirectory        string              `json:"file_directory,omitempty"`
+	Services             []string            `json:"services,omitempty"`
+	Leaves               map[string]string   `json:"leaves"`
+	ProjectDigest        string              `json:"project_sha256"`
+	TrustRoots           []string            `json:"application_trust_roots,omitempty"`
+	Converged            bool                `json:"compose_converged,omitempty"`
+	CertificateArtifacts map[string]string   `json:"certificate_artifacts,omitempty"`
 }
 
 func (d managedDeployment) certificateArtifact(id string) string {
@@ -145,7 +158,33 @@ func (s managedStore) load() (managedAuthority, error) {
 	if err := readCAState(filepath.Join(s.dir, "authority.json"), &state); err != nil {
 		return state, err
 	}
-	if state.Version != 1 || state.ID != filepath.Base(s.dir) || state.Revision == 0 || !managedFingerprint(state.Current) ||
+	if state.Version == 3 {
+		if state.Projects != nil {
+			return state, fmt.Errorf("unexpected inline v3 registry")
+		}
+		state.Projects = make(map[string]managedProjectState, len(state.ProjectRefs))
+		for id, hash := range state.ProjectRefs {
+			if !managedID.MatchString(id) || !managedFingerprint(hash) {
+				return state, fmt.Errorf("invalid project snapshot reference")
+			}
+			var slot managedProjectState
+			if err := readCAState(s.projectSnapshot(id, hash), &slot); err != nil {
+				return state, fmt.Errorf("project snapshot %q unavailable: %v", id, err)
+			}
+			data, err := json.Marshal(slot)
+			if err != nil || fingerprint(data) != hash {
+				return state, fmt.Errorf("project snapshot %q differs from its revision", id)
+			}
+			state.Projects[id] = slot
+		}
+	}
+	if state.Migration != nil && (state.Version != 3 || !filepath.IsAbs(state.Migration.Source) || !samePath(state.Migration.Destination, s.dir)) {
+		return state, fmt.Errorf("invalid migration record")
+	}
+	if state.Version == 3 && (state.Epoch == 0 || state.RegistryRevision == 0 || state.Project != nil || state.Deployment != nil) {
+		return state, fmt.Errorf("invalid v3 authority")
+	}
+	if (state.Version != 1 && state.Version != 3) || state.ID != filepath.Base(s.dir) || state.Revision == 0 || !managedFingerprint(state.Current) ||
 		(state.Next != "" && !managedFingerprint(state.Next)) || (state.Previous != "" && !managedFingerprint(state.Previous)) ||
 		(state.Pending != "" && !operationID.MatchString(state.Pending)) || (state.Last != "" && !operationID.MatchString(state.Last)) ||
 		(state.Previous != "" && state.Next != "") || state.Next == state.Current || state.Previous == state.Current {
@@ -157,10 +196,13 @@ func (s managedStore) load() (managedAuthority, error) {
 	if state.Deployment != nil && (state.Project == nil || !validManagedDeployment(state.Deployment)) {
 		return state, fmt.Errorf("invalid managed deployment")
 	}
-	if len(state.Projects) != 0 && (state.Project != nil || len(state.Projects) < 2) {
+	if len(state.Projects) != 0 && (state.Project != nil || (state.Version == 1 && len(state.Projects) < 2)) {
 		return state, fmt.Errorf("invalid managed project registry")
 	}
 	for id, project := range state.Projects {
+		if state.Version == 3 && (project.Revision == 0 || (project.Pending != "" && !operationID.MatchString(project.Pending)) || (project.Last != "" && !operationID.MatchString(project.Last))) {
+			return state, fmt.Errorf("invalid state for project %q", id)
+		}
 		entry := project.Registration
 		if !managedID.MatchString(id) || id != entry.ID || !filepath.IsAbs(entry.Config) || !managedFingerprint(entry.Digest) ||
 			(project.Deployment != nil && !validManagedDeployment(project.Deployment)) {
@@ -176,6 +218,16 @@ func managedFingerprint(value string) bool {
 }
 
 func validManagedDeployment(d *managedDeployment) bool {
+	for _, out := range d.Outputs {
+		if !managedID.MatchString(out.ID) || !filepath.IsAbs(out.Directory) || len(out.Certificates) == 0 {
+			return false
+		}
+		for _, id := range out.Certificates {
+			if !managedID.MatchString(id) || !managedFingerprint(d.Leaves[id]) {
+				return false
+			}
+		}
+	}
 	if d.FileDirectory != "" {
 		for id, leaf := range d.Leaves {
 			if !managedID.MatchString(id) || !managedFingerprint(leaf) {
@@ -193,8 +245,44 @@ func validManagedDeployment(d *managedDeployment) bool {
 		len(d.Leaves) > 0 && (d.ComposeFile == "" || (filepath.IsAbs(d.ComposeFile) && composeServiceName.MatchString(d.ComposeName) && managedFingerprint(d.ComposeDigest)))
 }
 
+func (s managedStore) projectSnapshot(id, hash string) string {
+	return filepath.Join(s.dir, "projects", id, hash+".json")
+}
+
+// Publish an immutable project snapshot before swapping the authority index.
+// Readers holding the prior index can finish without taking the publication lock.
 func (s managedStore) save(state *managedAuthority) error {
-	return writeCAState(filepath.Join(s.dir, "authority.json"), state)
+	index := *state
+	if state.Version == 3 {
+		index.Projects = nil
+		index.ProjectRefs = make(map[string]string, len(state.Projects))
+		for id, slot := range state.Projects {
+			if !managedID.MatchString(id) {
+				return fmt.Errorf("invalid project ID")
+			}
+			data, err := json.Marshal(slot)
+			if err != nil {
+				return err
+			}
+			hash := fingerprint(data)
+			index.ProjectRefs[id] = hash
+			if state.ProjectRefs[id] == hash {
+				continue
+			}
+			path := s.projectSnapshot(id, hash)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				return err
+			}
+			if err := writeCAState(path, &slot); err != nil {
+				return err
+			}
+		}
+	}
+	if err := writeCAState(filepath.Join(s.dir, "authority.json"), &index); err != nil {
+		return err
+	}
+	state.ProjectRefs = index.ProjectRefs
+	return nil
 }
 
 func (s managedStore) keyDir(sha string) string {
@@ -293,7 +381,7 @@ func readManagedFile(path string) ([]byte, error) {
 	return data, err
 }
 
-func (s managedStore) initialize(source string, ecdsa bool, report *managedReport) error {
+func (s managedStore) initialize(source string, ecdsa, legacy bool, report *managedReport) error {
 	for _, name := range []string{rootName, rootKeyName, rotationStateName} {
 		if _, err := os.Lstat(filepath.Join(s.dir, name)); err == nil {
 			return fmt.Errorf("managed authority directory already contains legacy CA files")
@@ -308,6 +396,9 @@ func (s managedStore) initialize(source string, ecdsa bool, report *managedRepor
 	}
 	state := managedAuthority{Version: 1, ID: filepath.Base(s.dir), Revision: 1, Location: make(map[string][]trustLocation)}
 	var err error
+	if !legacy {
+		state.Version, state.Epoch, state.RegistryRevision = 3, 1, 1
+	}
 	if source == "" {
 		state.Current, err = s.createRoot(ecdsa)
 	} else {
@@ -479,6 +570,9 @@ func (s managedStore) prepareCA(state *managedAuthority, ecdsa bool) error {
 	}
 	state.Next = sha
 	state.Revision++
+	if state.Version == 3 {
+		state.Epoch++
+	}
 	return s.save(state)
 }
 
@@ -491,6 +585,9 @@ func (s managedStore) activateCA(state *managedAuthority) error {
 	}
 	state.Previous, state.Current, state.Next = state.Current, state.Next, ""
 	state.Revision++
+	if state.Version == 3 {
+		state.Epoch++
+	}
 	return s.save(state)
 }
 
@@ -509,6 +606,9 @@ func (s managedStore) rollbackCA(state *managedAuthority) error {
 		return fmt.Errorf("there is no CA rotation to roll back")
 	}
 	state.Revision++
+	if state.Version == 3 {
+		state.Epoch++
+	}
 	return s.save(state)
 }
 
@@ -558,6 +658,9 @@ func (s managedStore) trustCA(state *managedAuthority, generation, stores string
 	}
 	state.Location[hash] = appendUniqueLocations(state.Location[hash], verified)
 	state.Revision++
+	if state.Version == 3 {
+		state.Epoch++
+	}
 	return errors.Join(err, s.save(state))
 }
 

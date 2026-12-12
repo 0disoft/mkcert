@@ -13,12 +13,15 @@ import (
 	"time"
 )
 
-func (s managedStore) unregister(ctx context.Context, state *managedAuthority, c managedCommand, report *managedReport) error {
+func (s managedStore) unregister(ctx context.Context, state *managedAuthority, c managedCommand, report *managedReport) (result error) {
 	report.Project = c.project
 	registry := maps.Clone(state.projectRegistry())
 	project, ok := registry[c.project]
 	if !ok {
 		return fmt.Errorf("managed project %q is not registered", c.project)
+	}
+	if project.Pending != "" {
+		return fmt.Errorf("resolve pending plan %s before unregistering", project.Pending)
 	}
 	if state.Pending != "" {
 		return fmt.Errorf("resolve pending plan %s with managed resume or rollback", state.Pending)
@@ -29,37 +32,49 @@ func (s managedStore) unregister(ctx context.Context, state *managedAuthority, c
 	if err := s.checkUnregisterConsumers(ctx, project, c.confirmInactive, c.timeout); err != nil {
 		return err
 	}
-	var before managedFileManifest
-	manifestUpdated := false
-	active := project.Deployment
-	if active != nil && active.FileDirectory != "" {
-		err := s.updateFileManifest(active.FileDirectory, c.project, false, func(m *managedFileManifest) error {
-			before = *m
-			m.Phase, m.Plan, m.Active, m.Staged = "inactive", "", nil, nil
-			return nil
-		})
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	backups := make(map[string]managedFileManifest)
+	defer func() {
+		if result == nil {
+			return
 		}
-		manifestUpdated = err == nil
-	}
-	delete(registry, c.project)
-	next := *state
-	next.setProjectRegistry(registry)
-	next.Revision++
-	if err := s.save(&next); err != nil {
-		if manifestUpdated {
-			restoreErr := s.updateFileManifest(active.FileDirectory, c.project, false, func(m *managedFileManifest) error {
+		for dir, before := range backups {
+			err := s.updateFileManifest(dir, c.project, false, func(m *managedFileManifest) error {
 				if m.Phase != "inactive" || m.Plan != "" || m.Active != nil || m.Staged != nil {
 					return fmt.Errorf("file deployment manifest changed after deactivation")
 				}
 				*m = before
 				return nil
 			})
-			if restoreErr != nil {
-				return errors.Join(err, fmt.Errorf("restore file manifest for project %q: %w", c.project, restoreErr))
+			if err != nil {
+				result = errors.Join(result, fmt.Errorf("restore file manifest for project %q: %w", c.project, err))
 			}
 		}
+	}()
+	active := project.Deployment
+	if active != nil {
+		for _, out := range active.fileOutputs() {
+			var before managedFileManifest
+			err := s.updateFileManifest(out.Directory, c.project, false, func(m *managedFileManifest) error {
+				before = *m
+				m.Phase, m.Plan, m.Active, m.Staged = "inactive", "", nil, nil
+				return nil
+			})
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err == nil {
+				backups[out.Directory] = before
+			}
+		}
+	}
+	delete(registry, c.project)
+	next := *state
+	next.setProjectRegistry(registry)
+	next.Revision++
+	if state.Version == 3 {
+		next.RegistryRevision++
+	}
+	if err := s.save(&next); err != nil {
 		return err
 	}
 	*state = next
@@ -68,7 +83,7 @@ func (s managedStore) unregister(ctx context.Context, state *managedAuthority, c
 
 func (s managedStore) checkUnregisterConsumers(ctx context.Context, project managedProjectState, confirm bool, timeout time.Duration) error {
 	active := project.Deployment
-	if active != nil && active.ComposeFile == "" && !confirm {
+	if active != nil && (active.ComposeFile == "" || len(active.Outputs) > 0) && !confirm {
 		return fmt.Errorf("retire the file consumers for project %q, then use --confirm-inactive", project.Registration.ID)
 	}
 	plans, err := s.maintenancePlans()
@@ -158,8 +173,17 @@ func (s managedStore) protectedArtifacts(state managedAuthority) (map[string]str
 		return nil, err
 	}
 	pendingFound := false
+	pendingProjects := make(map[string]string)
+	for id, slot := range state.Projects {
+		if slot.Pending != "" {
+			pendingProjects[slot.Pending] = id
+		}
+	}
 	rollbacks := make(map[deploymentRef][]managedPlan)
 	for _, p := range plans {
+		if pendingProjects[p.ID] == p.Project {
+			delete(pendingProjects, p.ID)
+		}
 		if p.ID == state.Pending {
 			pendingFound = true
 		}
@@ -179,6 +203,9 @@ func (s managedStore) protectedArtifacts(state managedAuthority) (map[string]str
 				protected[member.Artifact] = "recoverable_plan"
 			}
 		}
+	}
+	if len(pendingProjects) != 0 {
+		return nil, fmt.Errorf("pending project plan is unavailable")
 	}
 	if state.Pending != "" && !pendingFound {
 		return nil, fmt.Errorf("pending managed plan %q is unavailable", state.Pending)
@@ -218,13 +245,13 @@ func (s managedStore) maintenancePlans() ([]managedPlan, error) {
 }
 
 func (p managedPlan) protectsArtifacts(state managedAuthority) bool {
-	if p.ID == state.Pending {
+	if p.ID == state.Pending || p.ID == state.project(p.Project).Pending {
 		return true
 	}
 	if p.Project != "" && state.project(p.Project).Registration.ID == "" {
 		return false
 	}
-	return p.Revision == state.Revision && p.Current == state.Current && p.Phase != "rolled_back"
+	return p.currentFor(state) && p.Current == state.Current && p.Phase != "rolled_back"
 }
 
 func managedMaintenanceDir(path string) ([]os.DirEntry, error) {

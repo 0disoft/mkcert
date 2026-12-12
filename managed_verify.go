@@ -49,6 +49,7 @@ type managedVerification struct {
 	nodes        []nodeProbe
 	hosts        []nodeProbe
 	nodeClients  map[string]string
+	deployments  map[string]string
 }
 
 func prepareManagedVerification(project managedProject) (managedVerification, error) {
@@ -57,6 +58,7 @@ func prepareManagedVerification(project managedProject) (managedVerification, er
 		tls:          make(map[string]managedTLSChecks),
 		tlsIndices:   make(map[string]int),
 		nodeClients:  make(map[string]string),
+		deployments:  make(map[string]string),
 	}
 	endpoints := make(map[string]projectEndpointList)
 	targets := make(map[string]managedTarget, len(project.Targets))
@@ -64,6 +66,7 @@ func prepareManagedVerification(project managedProject) (managedVerification, er
 		targets[target.ID] = target
 	}
 	for _, check := range project.Checks {
+		prepared.deployments[check.ID] = check.Deployment
 		switch check.Kind {
 		case "tls":
 			tls := prepared.tls[check.Certificate]
@@ -110,7 +113,7 @@ func prepareManagedVerification(project managedProject) (managedVerification, er
 
 func (v managedVerification) forChecks(checks []managedCheck) managedVerification {
 	ids := make(map[string]bool, len(checks))
-	scoped := managedVerification{certificates: v.certificates, tls: make(map[string]managedTLSChecks), nodeClients: v.nodeClients}
+	scoped := managedVerification{certificates: v.certificates, tls: make(map[string]managedTLSChecks), nodeClients: v.nodeClients, deployments: v.deployments}
 	for _, check := range checks {
 		ids[check.ID] = true
 		if check.Kind != "tls" {
@@ -162,6 +165,9 @@ func (s managedStore) verifyManagedChecks(ctx context.Context, compose projectCo
 		check := checks.tls[row.ProjectID].checks[indices[row.ProjectID]]
 		indices[row.ProjectID]++
 		row.CheckID, row.TargetID = check.ID, check.Target
+		if check.Deployment != "" {
+			row.DeploymentID = check.Deployment
+		}
 	}
 	report.TLS = tls
 	if err != nil {
@@ -173,12 +179,16 @@ func (s managedStore) verifyManagedChecks(ctx context.Context, compose projectCo
 		defer cancel()
 		report.Node = newNodeProbeResults(checks.nodes, d.Leaves)
 		for i := range report.Node {
+			report.Node[i].DeploymentID = checks.deployments[report.Node[i].ID]
 			report.Node[i].ExpectedClient = d.Leaves[checks.nodeClients[report.Node[i].ID]]
 		}
 		nodeErr = verifyNodeProbeResults(probeCtx, compose, cfg, report.Node)
 	}
 	if len(checks.hosts) > 0 {
 		report.Host = newNodeProbeResults(checks.hosts, d.Leaves)
+		for i := range report.Host {
+			report.Host[i].DeploymentID = checks.deployments[report.Host[i].ID]
+		}
 		hostCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		hostErr = verifyHostProbes(hostCtx, report.Host)

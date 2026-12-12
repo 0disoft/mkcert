@@ -15,6 +15,7 @@ import (
 const managedProjectSchema = 6
 
 type managedProject struct {
+	Deployments  []managedDestination `json:"deployments,omitempty"`
 	Version      int                  `json:"schema_version"`
 	ID           string               `json:"project_id"`
 	CA           string               `json:"ca_id"`
@@ -40,6 +41,7 @@ type managedTarget struct {
 }
 
 type managedCheck struct {
+	Deployment        string              `json:"deployment_id,omitempty"`
 	ID                string              `json:"id"`
 	Kind              string              `json:"kind"`
 	Certificate       string              `json:"certificate"`
@@ -62,6 +64,8 @@ type managedClientProbe struct {
 }
 
 type managedProjectInput struct {
+	outputs     []managedFileOutput
+	composeID   string
 	config      managedProject
 	digest      string
 	composeFile string
@@ -77,6 +81,13 @@ func loadManagedProject(path, caID string) (managedProjectInput, error) {
 		caID = config.CA
 	}
 	input, err := prepareManagedProject(config, path, caID)
+	if err == nil {
+		for _, output := range input.outputs {
+			if err := checkFileDirectory(output.Directory); err != nil {
+				return managedProjectInput{}, managedManifestIssue("deployments.directory", output.ID, err)
+			}
+		}
+	}
 	if err == nil && input.fileDir != "" {
 		if fileErr := checkFileDirectory(input.fileDir); fileErr != nil {
 			return managedProjectInput{}, managedManifestIssue("file_target", "", fileErr)
@@ -86,6 +97,17 @@ func loadManagedProject(path, caID string) (managedProjectInput, error) {
 }
 
 func prepareManagedProject(config managedProject, path, caID string) (managedProjectInput, error) {
+	if config.Version == 7 {
+		return prepareV7(config, path, caID)
+	}
+	for _, check := range config.Checks {
+		if check.Deployment != "" {
+			return managedProjectInput{}, managedManifestIssue("checks.deployment_id", check.ID, fmt.Errorf("deployment_id requires schema_version 7"))
+		}
+	}
+	if config.Deployments != nil {
+		return managedProjectInput{}, managedManifestIssue("deployments", "", fmt.Errorf("deployments requires schema_version 7"))
+	}
 	var invalidField string
 	switch {
 	case config.Version != managedProjectSchema:
@@ -316,7 +338,17 @@ func (s managedStore) register(ctx context.Context, run composeCommand, state *m
 		return err
 	}
 	slot := state.project(input.config.ID)
-	if err := s.checkManagedFileTarget(input.fileDir, slot.Deployment); err != nil {
+	if slot.Pending != "" {
+		return fmt.Errorf("resolve pending plan %s before registration", slot.Pending)
+	}
+	if state.Version == 3 {
+		slot.Revision = state.Revision + 1
+		slot.Last = ""
+	}
+	if input.config.Version == 7 && (state.Version != 3 || legacy != "") {
+		return fmt.Errorf("schema 7 requires v3 state and a native registration")
+	}
+	if err := s.checkOutputs(input, slot.Deployment); err != nil {
 		return err
 	}
 	if state.Next != "" || state.Previous != "" {
@@ -339,6 +371,9 @@ func (s managedStore) register(ctx context.Context, run composeCommand, state *m
 	}
 	slot.Registration = managedRegistration{ID: input.config.ID, Config: path, Digest: input.digest}
 	state.setProject(slot)
+	if state.Version == 3 {
+		state.RegistryRevision++
+	}
 	state.Revision++
 	if err := s.save(state); err != nil {
 		return err

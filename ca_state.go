@@ -74,6 +74,10 @@ func lockCAState(path string) (func(), error) {
 }
 
 func lockCAStateContext(ctx context.Context, path string) (func(), error) {
+	return lockStateMode(ctx, path, false)
+}
+
+func lockStateMode(ctx context.Context, path string, shared bool) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -86,7 +90,11 @@ func lockCAStateContext(ctx context.Context, path string) (func(), error) {
 	lock := flock.New(path, flock.SetPermissions(0600))
 	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	locked, err := lock.TryLockContext(wait, 50*time.Millisecond)
+	acquire := lock.TryLockContext
+	if shared {
+		acquire = lock.TryRLockContext
+	}
+	locked, err := acquire(wait, 50*time.Millisecond)
 	if err != nil {
 		return nil, fmt.Errorf("lock %q: %w", path, err)
 	}
