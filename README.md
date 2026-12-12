@@ -338,7 +338,7 @@ mkcert managed inspect --state STATE --ca dev --plan PLAN_ID
 
 Replace `PLAN_ID` with the returned plan ID. `rollout` requires at least two destinations. Assign each destination exactly once. Stages and their destinations run in order, and every configured local check must pass. `observe` waits for a positive Go duration and checks the stage again at the end. `require_previous_healthy` rechecks the preceding stage before proceeding. A file destination exposes the candidate under `staged` until the whole plan commits. Compose stages converge every service bound to that destination.
 
-With `rollback_stage`, a failed stage restores its touched destinations in reverse order. Fix the cause and use `managed resume --state STATE --ca dev --plan PLAN_ID` to finish recovery and retry with the same candidate. `rollback_all` rolls back the whole plan. Use a new plan after full rollback. Manual `--deployment` selection cannot override policy order. For mTLS CA rotation that requires overlapping trust, register without `rollout` before preparing the new CA.
+With `rollback_stage`, a failed stage restores its touched destinations in reverse order. Fix the cause and use `managed resume --state STATE --ca dev --plan PLAN_ID` to finish recovery and retry with the same candidate. `rollback_all` rolls back the whole plan. Use a new plan after full rollback. Manual `--deployment` selection cannot override policy order. Starting with v3.13, keep `rollout` for managed mTLS CA rotation and check the order with `rotation-plan`.
 
 An `approval` policy automatically gates deployment, including `renew --apply` and `watch --apply`. Assign each external check to exactly one required entry or group. Each group counts valid signatures from distinct verifier keys. The example needs `primary` plus two different keys in `remote`. Exit 4 means the candidate awaits proof. Use the challenge, attest, submit and resume steps below. The signed project digest covers both policies. Changes to the project or candidate invalidate the old approval. CA retirement still needs live coverage for every certificate. Without an approval policy, `--require-external-tls` still requires all external checks.
 
@@ -402,7 +402,7 @@ mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment gateway
 
 Read `plan.rollout` by deployment ID. A successful step with phase `staged` leaves the project reserved. File consumers should already be serving the staged generation. Use `resume` without a selector to process all remaining targets. The last step rechecks the entire project before commit or external approval. Rolling back a target while awaiting approval clears prior evidence. Repeat an interrupted target rollback before advancing.
 
-After commit only whole-project rollback is available. Use whole-project apply for mTLS trust overlap or when changing the Compose destination. Keep all writers on v3.2 or newer once you create progressive plan journals.
+After commit only whole-project rollback is available. Use whole-project apply or a declared rollout policy for mTLS trust overlap. Changing the Compose destination requires whole-project apply. Keep all writers on v3.2 or newer once you create progressive plan journals.
 
 ### Migrate a managed v2 authority
 
@@ -615,6 +615,22 @@ mkcert managed resume --state STATE --ca dev --plan PLAN_ID
 ```
 
 Submit a fresh proof for every external check. Each challenge is valid for 15 minutes and binds the deployment plan, staged generation and leaf fingerprint. Resume checks the proofs and rechecks local deployment health before marking the generation active. During the wait, `managed rollback --plan PLAN_ID` can restore the previous generation. For v3 plans use v3 on both hosts. Signed challenges also bind the CA epoch, project revision and deployment ID.
+
+### Resumable CA rotation (v3.13)
+
+```sh
+mkcert managed rotation-plan --state STATE --ca dev --format table
+mkcert managed rotate --state STATE --ca dev --apply
+mkcert managed rotate --state STATE --ca dev --resume
+mkcert managed rotate --state STATE --ca dev --resume --confirm-retire ROTATION_ID
+```
+
+1. Use `rotation-plan` on v3 state to inspect coverage, dependencies, pending plans and recorded trust locations. Blockers return exit 1. Future endpoint health and external approvals are listed separately under `rotation_plan.unconfirmed`.
+2. Start once with `--apply`. The authority records the rotation ID and project plan IDs in `rotation-run.json`. The command prepares the next CA, checks trust, activates it and migrates projects in order. If it stops at `trust`, verify the new public root in the recorded locations. Use `managed trust --generation next` with the intended stores or distribute the public overlap bundle as described below. The workflow does not install OS trust automatically.
+3. After an interruption, fix the reported issue and use `--resume`. Exit 4 requires external proofs for the returned `plan_id`. Use the challenge, attest and submit commands above, then resume. Keep the registration set unchanged. Review `rotation.recovery` and use `managed diff --plan PLAN_ID --operation rollback` for deployment recovery. A full policy rollback needs a new plan, created on the next rotation resume.
+4. **Stop at `awaiting_confirmation` and verify all consumers have migrated.** Replace `ROTATION_ID` with `rotation.rotation_id` to authorize retirement. Confirmation persists across retries. The command redeploys managed mTLS bundles with the new root alone, then runs the existing retirement checks and removes owned old trust. A retirement plan may require fresh external proofs. Check for `rotation.phase` equal to `complete`.
+
+With a declared rollout, Compose first loads both roots with the previous leaves. The TLS and client probes must pass before the new leaves advance in policy order. Put any file destination exporting the same mTLS certificate after the Compose destination. Unrelated files keep their stage order. Trust overlap preserves certificate compatibility during the switch. Container restarts may still interrupt connections. Keep all writers on v3.13 or newer during this workflow. The individual CA commands below remain available for manual rotations.
 
 ### Managed CA rotation & external TLS attestation
 

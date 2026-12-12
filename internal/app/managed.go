@@ -21,6 +21,8 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	resumeRotation                                                bool
+	confirmRetire                                                 string
 	outstanding                                                   bool
 	proofDir, challengeDir, outDir                                string
 	persist, follow, dryRun                                       bool
@@ -88,6 +90,8 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert managed "+c.action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
+	flags.BoolVar(&c.resumeRotation, "resume", false, "continue the saved CA rotation")
+	flags.StringVar(&c.confirmRetire, "confirm-retire", "", "confirm old CA retirement with the rotation ID")
 	flags.BoolVar(&c.outstanding, "outstanding", false, "export only checks still needed by the approval policy")
 	flags.StringVar(&c.proofDir, "proof-dir", "", "directory of signed JSON proofs")
 	flags.StringVar(&c.challengeDir, "challenge-dir", "", "directory of JSON challenges")
@@ -225,6 +229,19 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return err
 	}
 	switch c.action {
+	case "rotate":
+		if c.apply == c.resumeRotation {
+			return fmt.Errorf("rotate requires exactly one of --apply and --resume")
+		}
+		if c.confirmRetire != "" && (!c.resumeRotation || !operationID.MatchString(c.confirmRetire)) {
+			return fmt.Errorf("--confirm-retire requires --resume and a rotation ID")
+		}
+		flags.Visit(func(f *flag.Flag) {
+			if c.resumeRotation && (f.Name == "parallel" || f.Name == "timeout" || f.Name == "ecdsa") {
+				err = fmt.Errorf("--resume uses the saved rotation settings")
+			}
+		})
+		return err
 	case "challenge":
 		if c.outstanding {
 			if c.outDir == "" || c.check != "" || c.out != "" {
@@ -348,7 +365,9 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 }
 
 type managedReport struct {
-	Batch *evidenceSummary `json:"batch,omitempty"`
+	Rotation     *managedRotationRun `json:"rotation,omitempty"`
+	RotationPlan *rotationInspection `json:"rotation_plan,omitempty"`
+	Batch        *evidenceSummary    `json:"batch,omitempty"`
 	executionResult
 	Audit       *auditReport `json:"audit,omitempty"`
 	destination string
@@ -506,6 +525,15 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	report.State = &state
 	if state.Migration != nil {
 		store.ownerDir = state.Migration.Source
+	}
+	if c.action == "rotation-plan" || c.action == "rotate" {
+		if state.Version != 3 {
+			return fmt.Errorf("CA rotation automation requires v3 state")
+		}
+		if c.action == "rotation-plan" {
+			return store.inspectRotation(ctx, state, report)
+		}
+		return store.rotate(ctx, compose, &state, c, report)
 	}
 	if state.Version == 3 {
 		if err := store.checkScope(c, state); err != nil {

@@ -101,6 +101,11 @@ func (s managedStore) verifyRetirementProject(ctx context.Context, run composeCo
 	if err := s.verifyArtifact(active, input.config, ca); err != nil {
 		return err
 	}
+	for _, out := range active.FileOutputs() {
+		if err := s.inspectPublishedFile(p.Project, out, &active); err != nil {
+			return err
+		}
+	}
 	compose, config, err := p.checkedCompose(ctx, run)
 	if err != nil {
 		return err

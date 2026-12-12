@@ -90,6 +90,29 @@ func (c managedCommand) writeReport(out io.Writer, r managedReport) error {
 		}
 	}
 	switch {
+	case v.Rotation != nil:
+		j := v.Rotation
+		fmt.Fprintf(w, "Rotation %s  %s\n", j.ID, j.Phase)
+		if recovery := j.Recovery; recovery != nil {
+			fmt.Fprintf(w, "Next: %s  CA rollback available: %t\n", recovery.Next, recovery.CanRollbackCA)
+			if len(recovery.Plans) > 0 {
+				fmt.Fprintln(w, "Review before CA rollback:", strings.Join(recovery.Plans, ", "))
+			}
+		}
+		if j.Phase == "awaiting_confirmation" {
+			fmt.Fprintf(w, "To retire the old CA: rotate --resume --confirm-retire %s\n", j.ID)
+		}
+		if table {
+			fmt.Fprintln(w, "PROJECT\tSTATUS\tDEPLOYMENT PLAN\tTRUST CLEANUP")
+			for _, row := range j.Projects {
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", row.ID, row.Status, row.Plan, row.Cleanup)
+			}
+		}
+		if j.Retirement != "" {
+			fmt.Fprintln(w, "Retirement plan:", j.Retirement)
+		}
+	case v.RotationPlan != nil:
+		v.RotationPlan.display(w, table)
 	case v.Diff != nil && v.Diff.Recovery != nil:
 		d := v.Diff
 		recovery := d.Recovery

@@ -78,6 +78,72 @@
         "approvals": {"type": "object"}
       }
     },
+    "rotation_plan": {
+      "type": "object",
+      "required": ["projects", "certificates", "mtls_dependencies", "external_checks", "trust_locations", "ready_projects", "blocked_projects", "unconfirmed"],
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["project_id", "status", "certificates", "external_checks"],
+            "properties": {
+              "project_id": {"type": "string"},
+              "status": {"enum": ["ready", "blocked"]},
+              "mtls_dependencies": {"type": "array", "items": {"type": "string"}},
+              "certificates": {"type": "integer", "minimum": 0},
+              "external_checks": {"type": "integer", "minimum": 0},
+              "blockers": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "certificates": {"type": "integer", "minimum": 0},
+        "mtls_dependencies": {"type": "integer", "minimum": 0},
+        "external_checks": {"type": "integer", "minimum": 0},
+        "trust_locations": {"type": "integer", "minimum": 0},
+        "ready_projects": {"type": "integer", "minimum": 0},
+        "blocked_projects": {"type": "integer", "minimum": 0},
+        "blockers": {"type": "array", "items": {"type": "string"}},
+        "unconfirmed": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "rotation": {
+      "type": "object",
+      "required": ["schema_version", "rotation_id", "ca_id", "phase", "old_ca_sha256", "registry_revision", "projects"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "rotation_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "ca_id": {"type": "string"},
+        "phase": {"enum": ["preparing", "trust", "migrating", "awaiting_confirmation", "single_trust", "retiring", "complete"]},
+        "old_ca_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "new_ca_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "registry_revision": {"type": "integer", "minimum": 1},
+        "retirement_plan": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "confirmed_rotation": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["project_id", "status"],
+            "properties": {
+              "project_id": {"type": "string"},
+              "status": {"type": "string"},
+              "plan_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+              "cleanup_plan": {"type": "string", "pattern": "^[a-f0-9]{32}$"}
+            }
+          }
+        },
+        "recovery": {
+          "type": "object",
+          "required": ["next_action", "can_rollback_ca"],
+          "properties": {
+            "next_action": {"enum": ["resume", "confirm_retirement", "verify_next_trust", "check_external_proofs"]},
+            "can_rollback_ca": {"type": "boolean"},
+            "review_plans": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      }
+    },
     "diff": { "$ref": "#/definitions/diff" },
     "doctor": { "$ref": "#/definitions/doctor" },
     "audit": {
@@ -447,6 +513,9 @@
         },
         "stage_runs": {"$ref": "#/definitions/stageRuns"},
         "rollout_policy": {"type": "object"},
+        "overlap_deployment": {"type": "object"},
+        "overlap_verified": {"type": "boolean"},
+        "single_trust": {"type": "boolean"},
         "approval_policy": {"type": "object"},
         "rollout": {
           "type": "object",

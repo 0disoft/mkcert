@@ -37,7 +37,12 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 		return fmt.Errorf("unknown deployment %q", id)
 	}
 	if p.needsOverlapTrust(cfg) {
-		return fmt.Errorf("mTLS overlap requires a whole-project deployment")
+		if cfg.Rollout == nil {
+			return fmt.Errorf("mTLS overlap requires a whole-project deployment or a declared rollout policy")
+		}
+		if err := checkRotationPolicy(input, p.Previous); err != nil {
+			return err
+		}
 	}
 	if p.Previous != nil && (p.Previous.ComposeFile != p.ComposeFile || p.Previous.ComposeID != input.composeID || p.Previous.ComposeName != p.ComposeName) {
 		return fmt.Errorf("changing Compose destinations requires a whole-project deployment")
@@ -76,6 +81,19 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 	}
 	if err := s.verifyArtifact(*d, cfg, ca); err != nil {
 		return err
+	}
+	if p.needsOverlapTrust(cfg) {
+		compose, rendered, err := p.checkedCompose(ctx, run)
+		if err != nil {
+			return err
+		}
+		checks, err := prepareManagedVerification(cfg.DestinationChecks(d.ComposeID))
+		if err != nil {
+			return err
+		}
+		if err := s.applyOverlapTrust(ctx, compose, rendered, p, cfg, checks, report); err != nil {
+			return err
+		}
 	}
 	apply := func(dest managed.Destination) error {
 		if p.Rollout[dest.ID] == "verified" {
@@ -171,6 +189,10 @@ func (s managedStore) restoreRollout(ctx context.Context, run composeCommand, p 
 			return err
 		}
 	}
+	// The old-only bundle is safe again once every switched leaf is restored.
+	if p.Overlap != nil {
+		return s.restoreComposeTrust(ctx, run, p, p.Previous, report)
+	}
 	return nil
 }
 
@@ -193,7 +215,12 @@ func (s managedStore) restoreDestination(ctx context.Context, run composeCommand
 		previous = *old
 		scoped.Previous = &previous
 	}
+	scoped.Overlap = nil
 	if id == d.ComposeID {
+		if p.Overlap != nil {
+			previous = *p.Overlap
+			scoped.Previous = &previous
+		}
 		candidate.Outputs = nil
 		previous.Outputs = nil
 	} else {
@@ -223,8 +250,23 @@ func (p managedPlan) validRollout() bool {
 	if p.Rollout == nil {
 		return true
 	}
-	if p.Version != 3 || p.Kind != "deploy" || p.Deployment == nil || p.Grouped || p.Overlap != nil || len(p.Rollout) < 2 {
+	if p.Version != 3 || p.Kind != "deploy" || p.Deployment == nil || p.Grouped || len(p.Rollout) < 2 {
 		return false
+	}
+	if p.Overlap != nil {
+		if p.Policy == nil || !slices.Equal(p.Deployment.TrustRoots, []string{p.Current, p.OldCA}) {
+			return false
+		}
+		if p.Previous == nil || p.OldCA == "" || p.Previous.Issuer != p.OldCA || p.Overlap.Issuer != p.OldCA || p.Overlap.ProjectDigest != p.Digest || p.Overlap.ComposeID == "" || p.Overlap.ComposeID != p.Deployment.ComposeID || !slices.Equal(p.Overlap.TrustRoots, []string{p.OldCA, p.Current}) || !reflect.DeepEqual(p.Overlap.Leaves, p.Previous.Leaves) {
+			return false
+		}
+		if !p.OverlapReady {
+			for _, phase := range p.Rollout {
+				if phase != "pending" {
+					return false
+				}
+			}
+		}
 	}
 	ids := p.Deployment.DestinationIDs()
 	if len(ids) != len(p.Rollout) {

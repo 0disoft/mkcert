@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"filippo.io/mkcert/internal/fileio"
 	"filippo.io/mkcert/internal/managed"
@@ -137,8 +138,11 @@ func (s managedStore) applyOverlapTrust(ctx context.Context, compose projectComp
 	if err := s.verifyArtifact(d, config, old); err != nil {
 		return err
 	}
-	if err := s.publishOutputs(p, &d, "staged", false); err != nil {
-		return err
+	// A progressive plan must not publish file destinations before their stage.
+	if p.Rollout == nil {
+		if err := s.publishOutputs(p, &d, "staged", false); err != nil {
+			return err
+		}
 	}
 	if err := s.convergeCompose(ctx, compose, d, config.Targets, d.Services, p.Timeout); err != nil {
 		return err
@@ -151,8 +155,45 @@ func (s managedStore) applyOverlapTrust(ctx context.Context, compose projectComp
 }
 
 func (p managedPlan) rollbackDeployment() *managed.Deployment {
-	if p.Overlap != nil {
+	if p.Overlap != nil && p.Rollout == nil {
 		return p.Overlap
 	}
 	return p.Previous
+}
+
+// A managed mTLS edge is contained in the single Compose destination.
+// A file export sharing either leaf must not move ahead of that edge.
+func checkRotationPolicy(input managedProjectInput, previous *managed.Deployment) error {
+	cfg := input.config
+	ids := cfg.MTLSCertificates()
+	if previous == nil || len(ids) == 0 {
+		return nil
+	}
+	if previous.ProjectDigest != input.digest || previous.ComposeFile != input.composeFile || previous.ComposeID != input.composeID {
+		return fmt.Errorf("deploy the registered mTLS configuration with the old CA before rotating its trust")
+	}
+	if cfg.Rollout == nil {
+		return nil
+	}
+	for _, stage := range cfg.Rollout.Stages {
+		for _, id := range stage.Deployments {
+			if id == input.composeID {
+				return nil
+			}
+			for _, out := range input.outputs {
+				if out.ID == id && slices.ContainsFunc(out.Certificates, func(cert string) bool { return slices.Contains(ids, cert) }) {
+					return fmt.Errorf("file deployment %q shares an mTLS certificate and must follow Compose deployment %q", id, input.composeID)
+				}
+			}
+		}
+	}
+	return fmt.Errorf("rollout does not include the mTLS Compose destination")
+}
+
+func (s managedStore) restoreComposeTrust(ctx context.Context, run composeCommand, p *managedPlan, previous *managed.Deployment, r *managedReport) error {
+	scoped := *p
+	candidate, prior := *p.Deployment, *previous
+	candidate.Outputs, prior.Outputs = nil, nil
+	scoped.Deployment, scoped.Previous, scoped.Overlap = &candidate, &prior, nil
+	return s.restoreManagedDeployment(ctx, run, &scoped, candidate.ComposeID, r)
 }

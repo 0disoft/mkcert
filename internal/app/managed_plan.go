@@ -19,6 +19,7 @@ import (
 const managedAwaitingExternal = transition.Awaiting
 
 type managedPlan struct {
+	SingleTrust        bool                               `json:"single_trust,omitempty"`
 	Quorums            []quorumResult                     `json:"approved_groups,omitempty"`
 	Stages             []stageRun                         `json:"stage_runs,omitempty"`
 	Policy             *managed.RolloutPolicy             `json:"rollout_policy,omitempty"`
@@ -107,6 +108,9 @@ func (p managedPlan) requiresDeploymentEvidence() bool {
 }
 
 func validManagedPlanVersion(p managedPlan) bool {
+	if p.SingleTrust && (p.Version != 3 || p.Kind != "deploy" || p.OldCA == "" || p.Previous == nil || p.Previous.Issuer != p.Current || p.Overlap != nil) {
+		return false
+	}
 	if p.Version == 3 {
 		if p.Epoch == 0 || (p.Kind == "deploy" && (p.ProjectRevision == 0 || len(p.Resources) == 0)) || (p.Kind == "retire" && p.External) {
 			return false
@@ -194,8 +198,10 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 		}
 		if kind == "deploy" {
 			p.Policy, p.Approval = input.config.Rollout, input.config.Approval
-			if p.Policy != nil && p.needsOverlapTrust(input.config) {
-				return fmt.Errorf("mTLS overlap requires a whole-project deployment")
+			if p.needsOverlapTrust(input.config) {
+				if err := checkRotationPolicy(input, p.Previous); err != nil {
+					return err
+				}
 			}
 		}
 		if kind == "retire" {

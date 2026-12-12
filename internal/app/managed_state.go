@@ -540,8 +540,8 @@ func (s managedStore) prepareCA(state *managed.Authority, ecdsa bool) error {
 		if err != nil {
 			return fmt.Errorf("project %q: %w", id, err)
 		}
-		if project.config.Rollout != nil && len(project.config.MTLSCertificates()) > 0 && state.LookupProject(id).Deployment != nil {
-			return fmt.Errorf("project %q requires whole-project mTLS overlap; register without rollout before rotating", id)
+		if err := checkRotationPolicy(project, state.LookupProject(id).Deployment); err != nil {
+			return fmt.Errorf("project %q: %w", id, err)
 		}
 		if err := project.retirementCoverage(); err != nil {
 			return fmt.Errorf("project %q: %w", id, err)

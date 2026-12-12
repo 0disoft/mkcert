@@ -72,7 +72,11 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 	}
 	var key crypto.Signer
 	mtls := input.config.MTLSCertificates()
-	trustRoots := applicationTrustRoots(p.Current, p.OldCA)
+	overlap := p.OldCA
+	if p.SingleTrust {
+		overlap = ""
+	}
+	trustRoots := applicationTrustRoots(p.Current, overlap)
 	for _, decision := range decisions {
 		spec := decision.spec
 		output := s.certificateOutput(artifact, spec.ID)
@@ -110,7 +114,7 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 			return nil, err
 		}
 	}
-	if err := s.writeApplicationTrust(d, input.config, p.Current, p.OldCA); err != nil {
+	if err := s.writeApplicationTrust(d, input.config, p.Current, overlap); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(s.artifact(artifact), 0700); err != nil {

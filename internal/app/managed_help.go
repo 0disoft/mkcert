@@ -42,6 +42,8 @@ var managedCommands = []managedSpec{
 	{"history", "state ca", "project limit since operation status cursor", "List retained managed plans, optionally scoped to a project."},
 	{"inspect", "state ca plan", "", "Inspect a retained plan and its deployment audit."},
 	{"status", "state ca", "plan project deployment format", "Show authority state and optionally a saved plan."},
+	{"rotation-plan", "state ca", "format", "Inspect CA rotation prerequisites without changing trust, certificates or plans."},
+	{"rotate", "state ca", "apply resume confirm-retire ecdsa timeout parallel format", "Start with --apply. Continue with --resume. To retire the old CA, use --resume --confirm-retire ROTATION_ID."},
 	{"prepare-ca", "state ca", "ecdsa", "Prepare a new root for CA rotation."},
 	{"activate-ca", "state ca", "", "Activate the prepared root after verifying trust."},
 	{"rollback-ca", "state ca", "", "Return to the previous root when safe."},
@@ -87,7 +89,7 @@ func (s managedSpec) synopsis() string {
 			label += " ID"
 		case "state", "from-caroot", "directory", "proof-dir", "challenge-dir", "out-dir":
 			label += " DIR"
-		case "ca", "project", "plan", "group", "deployment":
+		case "ca", "project", "plan", "group", "deployment", "confirm-retire":
 			label += " ID"
 		case "out":
 			if s.name == "upgrade" {

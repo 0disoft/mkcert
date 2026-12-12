@@ -338,7 +338,7 @@ mkcert managed inspect --state STATE --ca dev --plan PLAN_ID
 
 `PLAN_ID`는 계획 생성 결과의 ID로 바꾸세요. `rollout`에는 배포 대상이 두 개 이상 필요하며 각 대상을 정확히 한 번씩 배정해야 합니다. 단계와 대상은 선언 순으로 실행하며 설정된 로컬 검사를 모두 통과해야 합니다. `observe`는 양수인 Go 기간만큼 기다린 뒤 해당 단계를 다시 검사합니다. `require_previous_healthy`는 진행 전에 직전 단계를 재검사합니다. 파일 대상의 후보는 전체 배포 확정 전까지 `staged`에 표시됩니다. Compose 단계에서는 대상에 연결된 모든 서비스를 적용합니다.
 
-`rollback_stage`는 실패한 단계에서 변경을 시도한 대상을 역순으로 복귀합니다. 원인을 해결한 뒤 `managed resume --state STATE --ca dev --plan PLAN_ID`를 실행하면 남은 복구를 마치고 같은 후보로 재시도합니다. `rollback_all`은 전체 계획을 복귀하므로 완료 후 새 계획을 생성하세요. 수동 `--deployment`로 순서를 바꿀 수 없습니다. 신·구 CA를 함께 신뢰해야 하는 mTLS 교체는 새 CA를 준비하기 전에 `rollout`을 제외하고 재등록하세요.
+`rollback_stage`는 실패한 단계에서 변경을 시도한 대상을 역순으로 복귀합니다. 원인을 해결한 뒤 `managed resume --state STATE --ca dev --plan PLAN_ID`를 실행하면 남은 복구를 마치고 같은 후보로 재시도합니다. `rollback_all`은 전체 계획을 복귀하므로 완료 후 새 계획을 생성하세요. 수동 `--deployment`로 순서를 바꿀 수 없습니다. v3.13부터 관리형 mTLS 교체 시 `rollout`을 유지하고 `rotation-plan`으로 순서를 확인할 수 있습니다.
 
 `approval`을 선언하면 `renew --apply`와 `watch --apply`를 포함한 배포에 자동으로 승인 조건이 적용됩니다. 각 외부 검사는 필수 목록 또는 한 그룹에만 배정하세요. 그룹별로 서로 다른 검증자 키의 유효한 서명만 집계합니다. 예시에서는 `primary`와 `remote` 그룹 내 서로 다른 키 두 개가 필요합니다. 종료 코드 4는 외부 승인 대기 상태입니다. 아래의 챌린지 발급·검증·제출·재개 절차를 따르세요. 서명 대상인 프로젝트 해시에 두 정책이 포함되며 설정 또는 후보 세대가 바뀌면 기존 승인을 사용할 수 없습니다. CA 폐기 시에는 인증서별 실시간 검증도 필요합니다. 승인 정책이 없을 때 `--require-external-tls`는 기존대로 모든 외부 검사를 요구합니다.
 
@@ -402,7 +402,7 @@ mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment gateway
 
 `plan.rollout`에서 대상 ID별 진행 상태를 확인하세요. 단계가 성공해도 `staged`라면 프로젝트는 아직 예약 상태이며 파일 소비자는 이미 후보 세대를 사용합니다. 대상 ID 없이 `resume`을 실행하면 남은 대상을 모두 처리합니다. 마지막 단계에서 프로젝트 전체를 재검사한 후 확정하거나 외부 승인을 기다립니다. 승인 대기 중 특정 대상을 되돌리면 기존 증거가 무효화됩니다. 대상 롤백 도중 중단되면 같은 롤백 명령으로 복구를 마치세요.
 
-확정 후에는 프로젝트 전체를 롤백할 수 있습니다. mTLS 신뢰 번들을 중첩하거나 Compose 대상을 변경할 때는 프로젝트 전체를 적용하세요. 단계적 배포 기록을 만든 뒤에는 상태를 변경하는 모든 호스트에 v3.2 이상을 사용하세요.
+확정 후에는 프로젝트 전체를 롤백할 수 있습니다. mTLS 신뢰 중첩에는 프로젝트 전체 적용 또는 선언한 배포 정책을 사용하세요. Compose 대상 변경은 프로젝트 전체 적용이 필요합니다. 단계적 배포 기록을 만든 뒤에는 상태를 변경하는 모든 호스트에 v3.2 이상을 사용하세요.
 
 ### 관리형 v2 CA 이전
 
@@ -601,6 +601,22 @@ mkcert managed resume --state STATE --ca dev --plan PLAN_ID
 ```
 
 외부 검사마다 유효한 증거를 제출합니다. 챌린지는 15분 동안 유효하며 배포 계획, 스테이징된 세대, 리프 인증서 지문에 연결됩니다. `resume`은 증거와 로컬 배포 상태를 다시 확인한 뒤 활성 세대를 확정합니다. 대기 중에는 `managed rollback --plan PLAN_ID`로 이전 세대를 복원할 수 있습니다. v3 계획에는 관리 호스트와 검증 호스트 모두 v3를 사용하세요. 서명에는 CA 세대 번호, 프로젝트 리비전과 배포 대상 ID도 포함됩니다.
+
+### 중단 후 재개할 수 있는 CA 교체 (v3.13)
+
+```sh
+mkcert managed rotation-plan --state STATE --ca dev --format table
+mkcert managed rotate --state STATE --ca dev --apply
+mkcert managed rotate --state STATE --ca dev --resume
+mkcert managed rotate --state STATE --ca dev --resume --confirm-retire ROTATION_ID
+```
+
+1. v3 상태에서 `rotation-plan`으로 인증서별 검증 범위, 의존 관계, 미완료 계획과 신뢰 저장소를 확인하세요. 차단 사유가 있으면 종료 코드 1을 반환합니다. 향후 서비스 연결과 외부 승인처럼 아직 판단할 수 없는 항목은 `rotation_plan.unconfirmed`에 표시합니다.
+2. `--apply`로 한 번 시작하세요. CA 디렉터리의 `rotation-run.json`에 교체 ID와 프로젝트별 계획 ID를 기록합니다. 다음 CA를 준비하고 신뢰를 확인한 뒤 활성화하여 프로젝트를 순서대로 이전합니다. `trust`에서 멈추면 기록된 저장소에서 새 공개 루트를 확인하세요. 필요한 저장소를 지정해 `managed trust --generation next`를 실행하거나 아래 절차에 따라 두 공개 루트가 포함된 번들을 배포하세요. OS 신뢰 저장소에 자동으로 등록하지 않습니다.
+3. 중단되면 원인을 해결하고 `--resume`으로 재개하세요. 종료 코드 4는 응답의 `plan_id`에 대한 외부 증거가 필요하다는 뜻입니다. 위의 챌린지 발급·검증·제출 후 재개하세요. 교체 중에는 프로젝트 등록 목록을 유지하세요. `rotation.recovery`에서 복구 범위를 확인하고 배포 계획은 `managed diff --plan PLAN_ID --operation rollback`으로 복귀 작업을 미리 볼 수 있습니다. 정책에 따라 전체 롤백된 경우 다음 교체 재개 시 새 계획을 생성합니다.
+4. **`awaiting_confirmation`에서 모든 소비자의 이전을 확인하세요.** `ROTATION_ID`에 `rotation.rotation_id`를 넣어 폐기를 승인합니다. 승인 후 재시도할 때도 이 확인은 유지됩니다. 관리형 mTLS 번들을 새 루트만 포함하도록 재배포하고 기존 폐기 검증을 통과한 뒤 mkcert가 소유한 이전 신뢰 항목을 제거합니다. 폐기 계획에는 새 외부 증거가 필요할 수 있습니다. `rotation.phase`가 `complete`인지 확인하세요.
+
+배포 정책이 있으면 먼저 Compose에 이전 인증서를 유지한 채 두 루트를 배포합니다. TLS 및 클라이언트 검사가 통과하면 정책 순서에 따라 새 인증서를 적용합니다. 같은 mTLS 인증서를 내보내는 파일 대상은 Compose 대상보다 뒤에 배치하세요. 관련 없는 파일의 단계 순서는 유지됩니다. 중첩 신뢰로 교체 중 인증서 호환성을 유지하지만 컨테이너 재시작으로 연결이 끊길 수 있습니다. 작업 중 상태를 쓰는 모든 호스트에는 v3.13 이상을 사용하세요. 아래 개별 CA 명령을 이용한 수동 교체도 지원합니다.
 
 ### 관리형 CA 교체 및 외부 TLS 증명
 
