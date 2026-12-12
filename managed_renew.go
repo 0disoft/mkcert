@@ -88,6 +88,13 @@ func (s managedStore) beginRenewalReport(c managedCommand, state managedAuthorit
 		}
 		return fmt.Errorf("resolve pending plan %s with managed resume or rollback", pending)
 	}
+	if c.rotation {
+		if state.Previous == "" || state.Next != "" {
+			return fmt.Errorf("--rotation requires an activated CA with a previous issuer")
+		}
+		renewal.RotationCA = state.Current
+		return nil
+	}
 	if state.Next != "" || state.Previous != "" {
 		renewal.Status, renewal.RotationCA = "blocked", state.Next
 		if renewal.RotationCA == "" {
@@ -193,6 +200,16 @@ func (s managedStore) renewProject(ctx context.Context, run composeCommand, stat
 	if err != nil {
 		return err
 	}
+	if c.rotation && previous != nil && previous.Issuer == state.Current {
+		if previous.ProjectDigest != input.digest {
+			return fmt.Errorf("deploy the changed project configuration before retirement")
+		}
+		if err := s.verifyArtifact(*previous, input.config, ca); err != nil {
+			return err
+		}
+		renewal.Status = "up_to_date"
+		return nil
+	}
 	assessment := &managedPlan{Current: state.Current, Previous: previous}
 	decisions, err := s.prepareManagedIssuance(assessment, input.config, ca, time.Now())
 	if err != nil {
@@ -219,7 +236,7 @@ func (s managedStore) renewProject(ctx context.Context, run composeCommand, stat
 	if err := s.plan(ctx, run, *state, "deploy", project, c.timeout, c.parallel, c.requireExternalTLS, report); err != nil {
 		return err
 	}
-	if err := s.runPlan(ctx, run, state, report.PlanID, "apply", report); err != nil {
+	if err := s.runPlan(ctx, run, state, report.PlanID, "apply", "", report); err != nil {
 		if errors.Is(err, errManagedExternalVerificationRequired) {
 			renewal.Status = managedAwaitingExternal
 		}

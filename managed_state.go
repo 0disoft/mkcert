@@ -580,7 +580,7 @@ func (s managedStore) activateCA(state *managedAuthority) error {
 	if state.Next == "" {
 		return fmt.Errorf("prepare a next CA before activation")
 	}
-	if err := s.verifyNextTrust(state.Next, state.Location[state.Current]); err != nil {
+	if _, err := s.verifyNextTrust(state.Next, state.Location[state.Current]); err != nil {
 		return err
 	}
 	state.Previous, state.Current, state.Next = state.Current, state.Next, ""
@@ -612,10 +612,10 @@ func (s managedStore) rollbackCA(state *managedAuthority) error {
 	return s.save(state)
 }
 
-func (s managedStore) verifyNextTrust(sha string, required []trustLocation) error {
+func (s managedStore) verifyNextTrust(sha string, required []trustLocation) (*x509.Certificate, error) {
 	ca, err := s.certificate(sha, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	selection := make(trustSelection)
 	for _, loc := range required {
@@ -623,10 +623,10 @@ func (s managedStore) verifyNextTrust(sha string, required []trustLocation) erro
 	}
 	for _, result := range inspectRotationLocations(ca, selection, required) {
 		if slices.Contains(required, trustLocation{Store: result.Store, Path: result.Path}) && (result.Trusted == nil || !*result.Trusted) {
-			return fmt.Errorf("next CA is not trusted in %s %q", result.Store, result.Path)
+			return nil, fmt.Errorf("next CA is not trusted in %s %q", result.Store, result.Path)
 		}
 	}
-	return nil
+	return ca, nil
 }
 
 func (s managedStore) trustCA(state *managedAuthority, generation, stores string, report *managedReport) error {

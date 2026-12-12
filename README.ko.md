@@ -262,9 +262,25 @@ mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.
 }
 ```
 
-각 파일 디렉터리에는 선택한 인증서와 v1 `deployment.json`을 게시합니다. 검사할 배포 대상은 `deployment_id`로, Compose 바인딩은 `target`으로 지정합니다. 적용·재개·전체 롤백은 프로젝트 단위입니다. 활성 파일 디렉터리를 제거하거나 옮기려면 먼저 등록을 해제하세요.
+각 파일 디렉터리에는 선택한 인증서와 v1 `deployment.json`을 게시합니다. 검사할 배포 대상은 `deployment_id`로, Compose 바인딩은 `target`으로 지정합니다. 기본 적용·재개·롤백은 프로젝트 단위입니다. 활성 파일 디렉터리를 제거하거나 옮기려면 먼저 등록을 해제하세요.
 
 [v3 응답](schema/mkcert-managed-report-v3.schema.json)에서는 `action`이 `operation`으로 바뀝니다. 프로젝트가 하나여도 `authority.projects[ID]`에서 `revision`과 승인 대기 중인 `pending_plan`을 확인하세요. 승인 대기 중에도 다른 프로젝트를 배포할 수 있습니다. 파일 디렉터리와 Compose 프로젝트가 겹치면 실행을 막고, 대기 중인 배포가 있으면 CA 교체를 차단합니다. 계획은 CA 세대 번호와 해당 프로젝트의 리비전 및 활성 배포 세대를 기준으로 검증합니다.
+
+### 대상별 단계적 배포 (v3.2)
+
+배포 대상이 두 개 이상인 v7 프로젝트에서 일반 배포 계획을 생성하세요. 아래 예시는 파일 대상에 먼저 적용했다가 되돌린 뒤, 같은 후보 세대로 파일과 Compose에 차례로 배포합니다.
+
+```sh
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed status --state STATE --ca dev --plan PLAN_ID
+mkcert managed rollback --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment gateway
+```
+
+`plan.rollout`에서 대상 ID별 진행 상태를 확인하세요. 단계가 성공해도 `staged`라면 프로젝트는 아직 예약 상태이며 파일 소비자는 이미 후보 세대를 사용합니다. 대상 ID 없이 `resume`을 실행하면 남은 대상을 모두 처리합니다. 마지막 단계에서 프로젝트 전체를 재검사한 후 확정하거나 외부 승인을 기다립니다. 승인 대기 중 특정 대상을 되돌리면 기존 증거가 무효화됩니다. 대상 롤백 도중 중단되면 같은 롤백 명령으로 복구를 마치세요.
+
+확정 후에는 프로젝트 전체를 롤백할 수 있습니다. mTLS 신뢰 번들을 중첩하거나 Compose 대상을 변경할 때는 프로젝트 전체를 적용하세요. 단계적 배포 기록을 만든 뒤에는 상태를 변경하는 모든 호스트에 v3.2 이상을 사용하세요.
 
 ### 관리형 v2 CA 이전
 
@@ -413,6 +429,15 @@ mk apply --plan DEPLOY_PLAN_ID
 mk plan --operation retire --parallel 2
 mk apply --plan RETIRE_PLAN_ID
 ```
+
+v3.2에서는 `activate-ca` 후 위 예시의 프로젝트별 배포 단계를 다음 일괄 명령으로 대체할 수 있습니다. 기존 CA 폐기 계획을 만들기 전에 실행하세요.
+
+```bash
+mk renew --all --independent --rotation --check
+mk renew --all --independent --rotation --apply --parallel 2
+```
+
+발급이 필요하면 확인 명령은 종료 코드 3을 반환합니다. 적용을 반복해도 새 CA로 이전한 프로젝트는 기존 산출물만 확인하고 다시 배포하지 않습니다. 각 배포에 외부 승인을 요구하려면 적용 명령에 `--require-external-tls`를 추가하세요. 증거 제출 후 `mk renew --all --independent --rotation --resume-ready`로 재개할 수 있습니다. 기존 CA 폐기는 별도 계획과 증거로 진행합니다.
 
 공유 CA를 폐기할 때는 최대 `--parallel`개 프로젝트를 동시에 확인합니다. 허용 범위는 1~4이며 기본값은 2입니다. `project_checks`에는 프로젝트 ID 순으로 결과가 표시됩니다. 실제 서비스 검사 후 구성과 증거를 다시 확인하고 신뢰 항목을 순차 제거합니다.
 

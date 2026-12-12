@@ -14,6 +14,7 @@ import (
 const managedAwaitingExternal = "awaiting_external"
 
 type managedPlan struct {
+	Rollout            map[string]string                  `json:"rollout,omitempty"`
 	Outputs            []managedFileOutput                `json:"file_outputs,omitempty"`
 	Epoch              uint64                             `json:"ca_epoch,omitempty"`
 	ProjectRevision    uint64                             `json:"project_revision,omitempty"`
@@ -78,7 +79,7 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 		return p, err
 	}
 	if !validManagedPlanVersion(p) || p.ID != id || (p.Kind != "deploy" && p.Kind != "retire") || p.Revision == 0 ||
-		!validManagedPlanScope(p) || !validManagedGroups(p) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
+		!validManagedPlanScope(p) || !p.validRollout() || !validManagedGroups(p) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
 		(p.OldCA != "" && !managedFingerprint(p.OldCA)) || (p.Kind == "retire" && p.OldCA == "") ||
 		(p.Previous != nil && !validManagedDeployment(p.Previous)) || (p.Deployment != nil && !validManagedDeployment(p.Deployment)) ||
 		(p.Overlap != nil && !validManagedDeployment(p.Overlap)) || (p.OverlapReady && p.Overlap == nil) ||
@@ -302,7 +303,7 @@ func (p managedPlan) retirementScopes(state managedAuthority) ([]managedPlan, er
 	return scopes, nil
 }
 
-func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *managedAuthority, id, action string, report *managedReport) error {
+func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *managedAuthority, id, action, deployment string, report *managedReport) error {
 	p, err := s.loadPlan(id)
 	if err != nil {
 		return err
@@ -320,6 +321,19 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	}
 	if p.Project != "" && state.project(p.Project).Registration.ID == "" {
 		return fmt.Errorf("the managed project for this plan is unavailable")
+	}
+	if deployment != "" {
+		canChange := p.Phase == "planned" || p.Phase == "staged" || (action == "rollback" && p.Phase == managedAwaitingExternal)
+		if p.Version != 3 || p.Kind != "deploy" || !canChange {
+			return fmt.Errorf("--deployment requires a current v3 deployment plan before confirmation")
+		}
+		start := action == "apply" || (action == "resume" && pending == p.ID)
+		if p.Rollout == nil && (!start || p.Phase != "planned") {
+			return fmt.Errorf("start a progressive rollout with apply --deployment")
+		}
+	}
+	if deployment != "" || (p.Rollout != nil && p.Phase == "staged" && action != "rollback") {
+		return s.advanceRollout(ctx, run, state, &p, action, deployment, report)
 	}
 	last := pending == "" && lastPlan == p.ID
 	active := pending == "" && p.matchesActiveDeployment(*state)
@@ -490,7 +504,7 @@ func (s managedStore) commitPlan(state *managedAuthority, p *managedPlan) error 
 			return err
 		}
 	}
-	if p.Kind == "deploy" && p.Deployment != nil && len(p.Deployment.fileOutputs()) != 0 {
+	if p.Kind == "deploy" && p.Deployment != nil && len(p.Deployment.fileOutputs()) != 0 && !(p.Rollout != nil && p.Phase == "reverted") {
 		// The plan has already recorded verification. Resume can finish the
 		// authority update if interruption occurs after publishing the manifest.
 		target, phase := p.Deployment, "staged"
@@ -567,7 +581,11 @@ func (s managedStore) beginRollback(ctx context.Context, run composeCommand, sta
 	}
 	var err error
 	if p.Kind == "deploy" {
-		err = s.restoreManagedDeployment(ctx, run, p, report)
+		if p.Rollout != nil {
+			err = s.restoreRollout(ctx, run, p, report)
+		} else {
+			err = s.restoreManagedDeployment(ctx, run, p, "", report)
+		}
 	} else {
 		err = s.restoreManagedTrust(p, report)
 	}

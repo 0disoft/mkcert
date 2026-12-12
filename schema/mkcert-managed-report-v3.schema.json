@@ -244,6 +244,13 @@
         "groups": {
           "type": "array"
         },
+        "rollout": {
+          "type": "object",
+          "minProperties": 2,
+          "additionalProperties": {
+            "enum": ["pending", "applying", "verified", "restoring", "restored"]
+          }
+        },
         "staged_deployment": {
           "$ref": "#/definitions/deployment"
         },

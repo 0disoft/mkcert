@@ -244,7 +244,7 @@ func (s managedStore) applyDeploymentPlan(ctx context.Context, compose projectCo
 	if err != nil {
 		return err
 	}
-	if p.Phase == managedAwaitingExternal {
+	if p.Phase == managedAwaitingExternal || p.Rollout != nil {
 		// The candidate is already in use. Recheck it before approval.
 		return s.verifyDeploymentCandidate(ctx, compose, config, p, checks, ca, report)
 	}
@@ -374,7 +374,7 @@ func (s managedStore) validateComposeMounts(d managedDeployment, targets []manag
 	return nil
 }
 
-func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeCommand, p *managedPlan, report *managedReport) error {
+func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeCommand, p *managedPlan, deployment string, report *managedReport) error {
 	if p.Deployment == nil {
 		return nil
 	}
@@ -437,6 +437,12 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 		if err := s.convergeCompose(ctx, compose, old, config.Targets, old.Services, p.Timeout); err != nil {
 			return err
 		}
+	}
+	if deployment != "" {
+		if config.Version == 6 {
+			deployment = "default"
+		}
+		config = config.destinationChecks(deployment)
 	}
 	return s.verifyManagedDeployment(ctx, compose, cfg, old, config, ca, p.Timeout, report)
 }

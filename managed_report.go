@@ -23,6 +23,7 @@ type authorityView struct {
 	Projects         map[string]projectView `json:"projects"`
 }
 type planView struct {
+	Rollout   map[string]string    `json:"rollout,omitempty"`
 	Version   int                  `json:"schema_version"`
 	ID        string               `json:"id"`
 	Operation string               `json:"operation"`
@@ -74,17 +75,23 @@ func viewDeployment(d *managedDeployment) *deploymentView {
 		return nil
 	}
 	v := &deploymentView{Artifact: d.Artifact, Issuer: d.Issuer, Leaves: d.Leaves}
+	v.Destinations = d.destinationIDs()
+	return v
+}
+
+func (d managedDeployment) destinationIDs() []string {
+	var ids []string
 	for _, out := range d.fileOutputs() {
-		v.Destinations = append(v.Destinations, out.ID)
+		ids = append(ids, out.ID)
 	}
 	if d.ComposeFile != "" {
 		id := d.ComposeID
 		if id == "" {
 			id = "default"
 		}
-		v.Destinations = append(v.Destinations, id)
+		ids = append(ids, id)
 	}
-	return v
+	return ids
 }
 func (r managedReport) public() any {
 	if r.State != nil && r.State.Version == 1 && r.Action != "upgrade" {
@@ -99,7 +106,7 @@ func (r managedReport) public() any {
 		v.Authority = av
 	}
 	if p := r.Plan; p != nil {
-		pv := &planView{Version: p.Version, ID: p.ID, Operation: p.Kind, Project: p.Project, Phase: p.Phase, Epoch: p.Epoch, Revision: p.ProjectRevision, Resources: p.Resources, Groups: p.Groups, Staged: viewDeployment(p.Deployment), Required: p.requiresDeploymentEvidence(), Evidence: map[string]string{}}
+		pv := &planView{Rollout: p.Rollout, Version: p.Version, ID: p.ID, Operation: p.Kind, Project: p.Project, Phase: p.Phase, Epoch: p.Epoch, Revision: p.ProjectRevision, Resources: p.Resources, Groups: p.Groups, Staged: viewDeployment(p.Deployment), Required: p.requiresDeploymentEvidence(), Evidence: map[string]string{}}
 		for key, e := range p.Evidence {
 			pv.Evidence[key] = "issued"
 			if e.Proof != nil {

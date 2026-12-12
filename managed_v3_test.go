@@ -184,6 +184,26 @@ func TestManagedV3MixedDeployment(t *testing.T) {
 	if restored.Authority.Projects["app"].Deployment.Artifact != first.Authority.Projects["app"].Deployment.Artifact {
 		t.Fatal("original generation not restored")
 	}
+	plan := cmd("plan").PlanID
+	before := runtime.updates.Load()
+	fileOnly := cmd("apply", "--plan", plan, "--deployment", "local")
+	if runtime.updates.Load() != before || fileOnly.Plan.Rollout["gateway"] != "pending" {
+		t.Fatal("file stage touched Compose")
+	}
+	cmd("rollback", "--plan", plan, "--deployment", "local")
+	if runtime.updates.Load() != before {
+		t.Fatal("file rollback touched Compose")
+	}
+	cmd("resume", "--plan", plan, "--deployment", "gateway")
+	cmd("rollback", "--plan", plan, "--deployment", "gateway")
+	if runtime.updates.Load() != before+2 {
+		t.Fatal("Compose target not applied and restored")
+	}
+	verify(cmd("resume", "--plan", plan))
+	rollback := cmd("rollback", "--plan", plan)
+	if rollback.Authority.Projects["app"].Deployment.Artifact != first.Authority.Projects["app"].Deployment.Artifact {
+		t.Fatal("wrong rollout baseline")
+	}
 }
 
 func TestManagedV3ConcurrentPublish(t *testing.T) {

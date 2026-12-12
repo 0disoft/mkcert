@@ -262,9 +262,25 @@ mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.
 }
 ```
 
-Each file directory receives its selected certificates and a v1 `deployment.json`. Checks reference a deployment by ID. A Compose check's `target` selects a binding. Apply, resume and full rollback operate on the project. Unregister before removing or moving active file destinations.
+Each file directory receives its selected certificates and a v1 `deployment.json`. Checks reference a deployment by ID. A Compose check's `target` selects a binding. By default, apply, resume and rollback operate on the project. Unregister before removing or moving active file destinations.
 
 In [v3 reports](schema/mkcert-managed-report-v3.schema.json), read `operation` in place of `action` and use `authority.projects[ID]` even for one project. Each entry has its own `revision` and optional `pending_plan`. Independent deployments may run while another project awaits approval. Conflicting file directories and Compose projects are reserved. CA rotation waits for pending deployments. Plan validity depends on the CA epoch and the selected project's revision and active generation.
+
+### Progressive deployments (v3.2)
+
+For a v7 project with at least two destinations, start with a normal deploy plan. The example below stages the file consumer, rolls it back, then deploys both destinations from the same candidate.
+
+```sh
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed status --state STATE --ca dev --plan PLAN_ID
+mkcert managed rollback --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment gateway
+```
+
+Read `plan.rollout` by deployment ID. A successful step with phase `staged` leaves the project reserved. File consumers should already be serving the staged generation. Use `resume` without a selector to process all remaining targets. The last step rechecks the entire project before commit or external approval. Rolling back a target while awaiting approval clears prior evidence. Repeat an interrupted target rollback before advancing.
+
+After commit only whole-project rollback is available. Use whole-project apply for mTLS trust overlap or when changing the Compose destination. Keep all writers on v3.2 or newer once you create progressive plan journals.
 
 ### Migrate a managed v2 authority
 
@@ -427,6 +443,15 @@ mk apply --plan DEPLOY_PLAN_ID
 mk plan --operation retire --parallel 2
 mk apply --plan RETIRE_PLAN_ID
 ```
+
+After `activate-ca`, v3.2 can replace the per-project deployment steps above with a rotation batch. Run these before planning retirement.
+
+```bash
+mk renew --all --independent --rotation --check
+mk renew --all --independent --rotation --apply --parallel 2
+```
+
+Check exits with code 3 when issuance is needed. Repeating apply verifies already migrated artifacts without deploying them again. Add `--require-external-tls` to apply to gate each new deployment. After submitting proofs, use `mk renew --all --independent --rotation --resume-ready`. Retirement remains a separate plan with its own proofs.
 
 With a shared CA, retirement checks up to `--parallel` projects at a time (1–4, default 2) and reports the results in project ID order under `project_checks`. It rechecks configuration and evidence after the live checks and removes trust entries sequentially.
 

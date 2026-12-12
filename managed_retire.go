@@ -17,10 +17,7 @@ func (s managedStore) applyRetirementPlan(ctx context.Context, run composeComman
 	if err := s.requireExternalProofs(*state, *p, scopes); err != nil {
 		return err
 	}
-	if err := s.verifyNextTrust(p.Current, appendUniqueLocations(slices.Clone(state.Location[p.OldCA]), state.Location[p.Current])); err != nil {
-		return err
-	}
-	ca, err := s.certificate(p.Current, true)
+	ca, err := s.verifyNextTrust(p.Current, appendUniqueLocations(slices.Clone(state.Location[p.OldCA]), state.Location[p.Current]))
 	if err != nil {
 		return err
 	}

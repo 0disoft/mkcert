@@ -21,9 +21,9 @@ const managedUsage = `Managed projects (v3):
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
   mkcert managed unregister --state DIR --ca ID --project ID [--confirm-inactive] [--timeout DURATION]
   mkcert managed prune --state DIR --ca ID [--apply] [--timeout DURATION]
-  mkcert managed renew --state DIR --ca ID [--project ID | --all [--independent]] (--check | --apply | --resume-ready) [--timeout DURATION] [--parallel N] [--require-external-tls]
+  mkcert managed renew --state DIR --ca ID [--project ID | --all [--independent [--rotation]]] (--check | --apply | --resume-ready) [--timeout DURATION] [--parallel N] [--require-external-tls]
   mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N] [--require-external-tls]
-  mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
+  mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID [--deployment ID]
   mkcert managed rollback --state DIR --ca ID --plan ID --group ID
   mkcert managed verifier-keygen --out FILE
   mkcert managed challenge --state DIR --ca ID --plan ID --project ID --check ID --out FILE
@@ -40,6 +40,8 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	deployment                                                    string
+	rotation                                                      bool
 	compat, verifyUpgrade, revert                                 bool
 	action, root, authority, project, config, legacy, source, out string
 	operation, planID, stores, generation                         string
@@ -68,6 +70,8 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.StringVar(&c.source, "from-caroot", "", "legacy CA directory")
 	flags.StringVar(&c.out, "out", "", "new output file")
 	flags.StringVar(&c.operation, "operation", "deploy", "deploy or retire")
+	flags.StringVar(&c.deployment, "deployment", "", "v7 deployment ID for a progressive rollout")
+	flags.BoolVar(&c.rotation, "rotation", false, "migrate projects after activating a new CA")
 	flags.StringVar(&c.planID, "plan", "", "saved plan ID")
 	flags.StringVar(&c.stores, "stores", "", "trust stores")
 	flags.StringVar(&c.generation, "generation", "current", "current or next")
@@ -109,9 +113,9 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"register":        {"config", "legacy"},
 		"unregister":      {"project", "confirm-inactive", "timeout"},
 		"prune":           {"apply", "timeout"},
-		"renew":           {"project", "all", "independent", "resume-ready", "check", "apply", "timeout", "parallel", "require-external-tls"},
+		"renew":           {"project", "all", "independent", "rotation", "resume-ready", "check", "apply", "timeout", "parallel", "require-external-tls"},
 		"plan":            {"project", "operation", "timeout", "parallel", "require-external-tls"},
-		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
+		"apply":           {"plan", "deployment"}, "resume": {"plan", "deployment"}, "rollback": {"plan", "group", "deployment"},
 		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
 		"challenge": {"plan", "project", "check", "out"}, "submit": {"plan", "proof"},
 		"status": {"plan"}, "prepare-ca": {"ecdsa"}, "activate-ca": {}, "rollback-ca": {},
@@ -142,6 +146,8 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			err = fmt.Errorf("--resume-ready uses the timeout saved in each plan")
 		case f.Name == "timeout" && c.action == "validate" && !c.checkCompose:
 			err = fmt.Errorf("managed validate --timeout requires --compose")
+		case f.Name == "deployment" && (!managedID.MatchString(c.deployment) || c.group != ""):
+			err = fmt.Errorf("expected a valid --deployment ID without --group")
 		case f.Name == "group" && !managedID.MatchString(c.group):
 			err = fmt.Errorf("invalid deploy group ID")
 		case f.Name == "project" && c.action == "renew" && c.allProjects:
@@ -183,6 +189,9 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			return fmt.Errorf("prune requires a positive timeout")
 		}
 	case "renew":
+		if c.rotation && !c.independent {
+			return fmt.Errorf("--rotation requires renew --all --independent")
+		}
 		if c.independent && !c.allProjects {
 			return fmt.Errorf("--independent requires renew --all")
 		}
@@ -379,7 +388,7 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 		if c.group != "" {
 			return store.rollbackGroup(ctx, compose, &state, c.planID, c.group, report)
 		}
-		return store.runPlan(ctx, compose, &state, c.planID, c.action, report)
+		return store.runPlan(ctx, compose, &state, c.planID, c.action, c.deployment, report)
 	case "challenge", "submit":
 		return store.handleExternalEvidence(state, c, report)
 	case "export-ca":

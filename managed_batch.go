@@ -115,7 +115,7 @@ func (s managedStore) renewIndependentProject(ctx context.Context, run composeCo
 			return fmt.Errorf("pending plan changed during batch")
 		}
 		var item managedReport
-		err = s.runPlan(ctx, run, &current, p.ID, "resume", &item)
+		err = s.runPlan(ctx, run, &current, p.ID, "resume", "", &item)
 		row.Phase = item.Phase
 		if err == nil {
 			row.Status = "resumed"
