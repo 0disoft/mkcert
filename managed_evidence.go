@@ -345,8 +345,19 @@ func validateExternalEvidence(entry managedExternalEvidence, p, scope managedPla
 }
 
 func requireDeploymentProofs(p managedPlan, config managedProject, authority string, now time.Time) error {
+	_, err := deploymentApproval(p, config, authority, now)
+	return err
+}
+
+type batchApproval struct {
+	Ready       bool     `json:"ready"`
+	Outstanding []string `json:"outstanding_checks,omitempty"`
+}
+
+func deploymentApproval(p managedPlan, config managedProject, authority string, now time.Time) (batchApproval, error) {
+	var approval batchApproval
 	if p.Deployment == nil {
-		return fmt.Errorf("the deployment plan has no candidate artifact")
+		return approval, fmt.Errorf("the deployment plan has no candidate artifact")
 	}
 	var failures []error
 	count := 0
@@ -356,13 +367,15 @@ func requireDeploymentProofs(p managedPlan, config managedProject, authority str
 		}
 		count++
 		if err := validateExternalEvidence(p.Evidence[p.Project+"/"+check.ID], p, p, check, *p.Deployment, authority, now); err != nil {
+			approval.Outstanding = append(approval.Outstanding, check.ID)
 			failures = append(failures, err)
 		}
 	}
 	if count == 0 {
-		return fmt.Errorf("the deployment plan has no required external TLS checks")
+		return approval, fmt.Errorf("the deployment plan has no required external TLS checks")
 	}
-	return errors.Join(failures...)
+	approval.Ready = len(failures) == 0
+	return approval, errors.Join(failures...)
 }
 
 func (s managedStore) requireExternalProofs(state managedAuthority, p managedPlan, scopes []managedPlan) error {

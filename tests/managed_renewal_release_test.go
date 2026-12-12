@@ -160,4 +160,15 @@ func testManagedRenewalRelease(t *testing.T, runExit func(int, string, string, .
 		restored == nil || restored.ID != alpha.ID || reverted.Authority.Projects["beta"].Deployment != nil {
 		t.Fatalf("rollback changed the approved deployment: %+v", reverted)
 	}
+	batch := mk(4, "renew", "--all", "--independent", "--apply", "--require-external-tls")
+	pending := batch.Authority.Projects["beta"].Pending
+	if pending == "" || batch.PlanID != "" || len(batch.Renewal.Projects) != 2 || batch.Renewal.Projects[1].PlanID != pending {
+		t.Fatalf("wrong independent batch: %+v", batch)
+	}
+	if retry := mk(4, "renew", "--all", "--independent", "--resume-ready"); retry.Authority.Projects["beta"].Pending != pending || retry.Authority.Projects["beta"].Deployment != nil {
+		t.Fatal("unapproved deployment advanced")
+	}
+	mk(0, "rollback", "--plan", pending)
+	mk(0, "renew", "--all", "--independent", "--apply")
+	mk(0, "renew", "--all", "--independent", "--check")
 }

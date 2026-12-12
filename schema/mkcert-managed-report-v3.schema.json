@@ -71,7 +71,37 @@
       "type": "object"
     },
     "renewal": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "independent": { "type": "boolean" },
+        "mode": { "enum": ["check", "apply", "resume_ready"] },
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["project_id", "status"],
+            "properties": {
+              "project_id": { "type": "string" },
+              "status": { "type": "string" },
+              "phase": { "type": "string" },
+              "plan_id": { "type": "string" },
+              "detail": { "type": "string" },
+              "approval": {
+                "type": "object",
+                "required": ["ready"],
+                "properties": {
+                  "ready": { "type": "boolean" },
+                  "outstanding_checks": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "uniqueItems": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "definitions": {
@@ -257,6 +287,8 @@
           "type": "integer",
           "minimum": 0
         },
+        "ready_to_resume": { "type": "integer", "minimum": 0 },
+        "skipped": { "type": "integer", "minimum": 0 },
         "renewal_needed": {
           "type": "integer",
           "minimum": 0

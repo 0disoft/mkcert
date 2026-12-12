@@ -9,9 +9,8 @@ import (
 	"time"
 )
 
-// managedParallelChecks runs read-only work and waits for every started check.
-// Callers keep results by input index and handle cancellation before mutating state.
-func managedParallelChecks(ctx context.Context, count, parallel int, check func(int)) {
+// Workers own distinct result indices. Wait for started jobs even on cancellation.
+func managedParallelJobs(ctx context.Context, count, parallel int, check func(int)) {
 	jobs := make(chan int)
 	var workers sync.WaitGroup
 	for range min(count, max(parallel, 1)) {

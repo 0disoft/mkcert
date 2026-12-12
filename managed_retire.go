@@ -66,7 +66,7 @@ func (s managedStore) applyRetirementPlan(ctx context.Context, run composeComman
 func verifyRetirementScopes(ctx context.Context, scopes []managedPlan, parallel int, proofs []managedProjectProof, check func(int) error) error {
 	results := make([]error, len(scopes))
 	finished := make([]bool, len(scopes))
-	managedParallelChecks(ctx, len(scopes), parallel, func(i int) {
+	managedParallelJobs(ctx, len(scopes), parallel, func(i int) {
 		results[i] = check(i)
 		finished[i] = true
 	})

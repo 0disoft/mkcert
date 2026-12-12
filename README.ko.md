@@ -343,6 +343,22 @@ mkcert managed renew --state STATE --ca dev --all --apply
 
 갱신 적용에 `--require-external-tls`를 추가하면 실행 중 생성되는 각 배포에 외부 승인이 필요합니다. 이 모드에서 갱신이 필요한 프로젝트에는 `external_tls` 검사가 있어야 합니다. 승인 대기 시 종료 코드 `4`와 계획 ID를 반환합니다.
 
+### 독립 프로젝트 병렬 갱신 (v3.1)
+
+v3 상태에서 `--all --independent`를 지정하면 개별 프로젝트가 실패하거나 승인 대기 중이어도 나머지 갱신을 계속합니다. 프로젝트별로 적용을 확정하며 `--parallel`은 동시에 처리할 프로젝트 수를 제한합니다(기본 2, 범위 1~4). CA 교체 중에는 갱신할 수 없습니다.
+
+```sh
+mkcert managed renew --state STATE --ca dev --all --independent --apply --parallel 2 --require-external-tls
+mkcert managed renew --state STATE --ca dev --all --independent --check
+mkcert managed renew --state STATE --ca dev --all --independent --resume-ready
+```
+
+`renewal.projects[]`에서 각 프로젝트의 `project_id`, `plan_id`, `approval.outstanding_checks`를 확인하고, 남은 검사마다 아래의 challenge, attest, submit 단계를 수행하세요. 적용을 반복해도 대기 계획은 유지됩니다. `--check`는 배포를 확정하지 않고 `approval.ready`로 재개 가능 여부를 표시합니다.
+
+`--resume-ready`는 **개별 실행으로 시작한 계획을 포함해** 해당 CA에서 이미 외부 승인 대기 중인 모든 배포를 대상으로 합니다. 새 계획을 만들지 않으며 저장된 계획의 설정으로 서명 증거와 로컬 검사를 다시 확인합니다. 한 건만 처리할 때는 `resume --plan ID`를 사용하세요. 승인 대기 이외의 중단된 배포는 개별 재개하거나 롤백하세요.
+
+`summary`에서 `ready_to_resume`은 `awaiting_external`에 포함됩니다. 종료 코드는 실패(1), 승인 대기(4), 확인 시 발급 필요(3), 성공(0) 순으로 우선합니다. 일부 실패해도 다른 프로젝트의 완료된 배포는 유지됩니다.
+
 ### 프로젝트 등록 해제와 배포 산출물 정리
 
 등록을 해제하기 전에 프로젝트의 Compose 컨테이너를 제거하거나 인증서 파일을 사용하는 앱을 종료합니다. 파일로만 배포한 프로젝트나 Docker 엔진 기록이 없는 기존 Compose 배포는 소비자 종료를 확인한 후 `--confirm-inactive`를 사용합니다. 실행 중이거나 중지된 Compose 컨테이너, 검사한 엔진의 바인드 마운트, 진행 중인 계획이나 CA 교체가 등록 해제를 막을 수 있습니다.

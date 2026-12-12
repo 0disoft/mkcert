@@ -357,6 +357,22 @@ mkcert managed renew --state STATE --ca dev --all --apply
 
 Add `--require-external-tls` to renewal apply to require approval on each deployment created by that run. A project that needs renewal must have an `external_tls` check for this mode. Exit code `4` identifies the waiting plan.
 
+### Renew independent projects in parallel (v3.1)
+
+Use `--all --independent` on v3 state to continue past individual failures and approval waits. Each project commits separately. `--parallel` limits concurrent projects (default 2, range 1–4). CA rotation still blocks renewal.
+
+```sh
+mkcert managed renew --state STATE --ca dev --all --independent --apply --parallel 2 --require-external-tls
+mkcert managed renew --state STATE --ca dev --all --independent --check
+mkcert managed renew --state STATE --ca dev --all --independent --resume-ready
+```
+
+Read each `renewal.projects[]` row for its `project_id`, `plan_id` and `approval.outstanding_checks`. For each outstanding check, run the challenge, attest and submit steps below. Repeating apply keeps pending plans. Check reports `approval.ready` without promoting staged certificates.
+
+`--resume-ready` considers **all** deployments already awaiting external verification under the CA, including individually started plans. It starts no new plans, revalidates proofs and local checks, and uses each saved plan's options. Use `resume --plan ID` to limit the scope to one plan. Resolve interrupted deployments separately via resume or rollback.
+
+Use `summary` for counts. `ready_to_resume` is a subset of `awaiting_external`. Exit precedence is failure (1), approval pending (4), issuance needed on check (3), then success (0). Partial success never undoes other projects.
+
 ### Unregister a project and prune deployments
 
 Remove the project's Compose containers or retire its file consumers before unregistering it. For a deployed file-only project or an older Compose deployment without Docker engine records, use `--confirm-inactive` after retiring its consumers. Running and stopped Compose containers, bind mounts on the inspected engine, pending plans, and CA rotation can block unregistering.

@@ -37,6 +37,8 @@ type planView struct {
 	Evidence  map[string]string    `json:"evidence,omitempty"`
 }
 type managedSummary struct {
+	Ready     int `json:"ready_to_resume,omitempty"`
+	Skipped   int `json:"skipped,omitempty"`
 	Completed int `json:"completed"`
 	Awaiting  int `json:"awaiting_external"`
 	Failed    int `json:"failed"`
@@ -114,16 +116,21 @@ func (r managedReport) public() any {
 				summary.NotRun++
 			case managedAwaitingExternal:
 				summary.Awaiting++
+				if row.Approval != nil && row.Approval.Ready {
+					summary.Ready++
+				}
+			case "skipped":
+				summary.Skipped++
 			case "renewal_needed":
 				summary.Needed++
-			case "up_to_date", "applied":
+			case "up_to_date", "applied", "resumed":
 				summary.Completed++
 			default:
 				summary.Failed++
 			}
 		}
 		v.Summary = summary
-		if summary.Completed > 0 && summary.Failed+summary.Awaiting+summary.NotRun > 0 {
+		if summary.Completed > 0 && summary.Failed+summary.Awaiting+summary.NotRun > 0 || (r.Renewal.Independent && summary.Failed > 0 && summary.Awaiting+summary.Needed > 0) {
 			v.Status = "partial"
 		}
 	}

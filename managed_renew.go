@@ -8,6 +8,7 @@ import (
 )
 
 type managedRenewalReport struct {
+	Independent  bool                        `json:"independent,omitempty"`
 	Mode         string                      `json:"mode"`
 	Status       string                      `json:"status"`
 	RotationCA   string                      `json:"rotation_ca_sha256,omitempty"`
@@ -16,6 +17,7 @@ type managedRenewalReport struct {
 }
 
 type managedRenewalProject struct {
+	Approval     *batchApproval              `json:"approval,omitempty"`
 	Project      string                      `json:"project_id"`
 	Status       string                      `json:"status"`
 	PlanID       string                      `json:"plan_id,omitempty"`
@@ -39,6 +41,15 @@ func (s managedStore) beginRenewalReport(c managedCommand, state managedAuthorit
 		renewal.Mode = "apply"
 	}
 	report.Renewal = renewal
+	if c.independent {
+		if state.Version != 3 {
+			return fmt.Errorf("--independent requires v3 state")
+		}
+		renewal.Independent = true
+		if c.resumeReady {
+			renewal.Mode = "resume_ready"
+		}
+	}
 	if c.allProjects {
 		report.Project = ""
 		for _, project := range state.projectIDs() {
@@ -48,7 +59,7 @@ func (s managedStore) beginRenewalReport(c managedCommand, state managedAuthorit
 		report.Project = c.project
 	}
 	pending := state.Pending
-	if pending == "" {
+	if pending == "" && !c.independent {
 		pending = state.pendingFor(c.project)
 	}
 	if pending != "" {
@@ -91,6 +102,9 @@ func (s managedStore) beginRenewalReport(c managedCommand, state managedAuthorit
 func (s managedStore) renew(ctx context.Context, run composeCommand, state *managedAuthority, c managedCommand, report *managedReport) error {
 	if err := s.beginRenewalReport(c, *state, report); err != nil {
 		return err
+	}
+	if c.independent {
+		return s.renewIndependent(ctx, run, state, c, report)
 	}
 	if c.allProjects {
 		return s.renewProjects(ctx, run, state, c, report)
@@ -140,7 +154,7 @@ func (s managedStore) renewProjects(ctx context.Context, run composeCommand, sta
 			}
 		}
 	} else {
-		managedParallelChecks(ctx, len(renewal.Projects), c.parallel, runProject)
+		managedParallelJobs(ctx, len(renewal.Projects), c.parallel, runProject)
 		var failures []error
 		needed := false
 		for i, err := range results {

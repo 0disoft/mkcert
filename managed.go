@@ -21,7 +21,7 @@ const managedUsage = `Managed projects (v3):
   mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
   mkcert managed unregister --state DIR --ca ID --project ID [--confirm-inactive] [--timeout DURATION]
   mkcert managed prune --state DIR --ca ID [--apply] [--timeout DURATION]
-  mkcert managed renew --state DIR --ca ID [--project ID | --all] (--check | --apply) [--timeout DURATION] [--parallel N] [--require-external-tls]
+  mkcert managed renew --state DIR --ca ID [--project ID | --all [--independent]] (--check | --apply | --resume-ready) [--timeout DURATION] [--parallel N] [--require-external-tls]
   mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N] [--require-external-tls]
   mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID
   mkcert managed rollback --state DIR --ca ID --plan ID --group ID
@@ -45,7 +45,7 @@ type managedCommand struct {
 	operation, planID, stores, generation                         string
 	overlap, ecdsa, checkCompose                                  bool
 	confirmInactive, apply, renewCheck                            bool
-	allProjects                                                   bool
+	allProjects, independent, resumeReady                         bool
 	requireExternalTLS                                            bool
 	timeout                                                       time.Duration
 	parallel                                                      int
@@ -75,6 +75,8 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.BoolVar(&c.ecdsa, "ecdsa", false, "create an ECDSA CA")
 	flags.BoolVar(&c.checkCompose, "compose", false, "validate resolved Docker Compose services")
 	flags.BoolVar(&c.confirmInactive, "confirm-inactive", false, "confirm consumers outside the observed Docker engine have been retired")
+	flags.BoolVar(&c.independent, "independent", false, "process independent v3 projects concurrently with renew --all")
+	flags.BoolVar(&c.resumeReady, "resume-ready", false, "resume only pending deployments with complete external proofs")
 	flags.BoolVar(&c.apply, "apply", false, "apply the requested changes")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
 	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent checks or deployment groups")
@@ -107,7 +109,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		"register":        {"config", "legacy"},
 		"unregister":      {"project", "confirm-inactive", "timeout"},
 		"prune":           {"apply", "timeout"},
-		"renew":           {"project", "all", "check", "apply", "timeout", "parallel", "require-external-tls"},
+		"renew":           {"project", "all", "independent", "resume-ready", "check", "apply", "timeout", "parallel", "require-external-tls"},
 		"plan":            {"project", "operation", "timeout", "parallel", "require-external-tls"},
 		"apply":           {"plan"}, "resume": {"plan"}, "rollback": {"plan", "group"},
 		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
@@ -136,6 +138,8 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			err = fmt.Errorf("--%s is unavailable for managed %s", f.Name, c.action)
 		case f.Name == "ca" && !managedID.MatchString(c.authority):
 			err = fmt.Errorf("--ca must be a lowercase identifier")
+		case f.Name == "timeout" && c.resumeReady:
+			err = fmt.Errorf("--resume-ready uses the timeout saved in each plan")
 		case f.Name == "timeout" && c.action == "validate" && !c.checkCompose:
 			err = fmt.Errorf("managed validate --timeout requires --compose")
 		case f.Name == "group" && !managedID.MatchString(c.group):
@@ -179,7 +183,14 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			return fmt.Errorf("prune requires a positive timeout")
 		}
 	case "renew":
-		if c.renewCheck == c.apply {
+		if c.independent && !c.allProjects {
+			return fmt.Errorf("--independent requires renew --all")
+		}
+		if c.resumeReady {
+			if !c.independent || c.apply || c.renewCheck || c.requireExternalTLS {
+				return fmt.Errorf("--resume-ready requires renew --all --independent and uses the saved plan options")
+			}
+		} else if c.renewCheck == c.apply {
 			return fmt.Errorf("renew requires exactly one of --check and --apply")
 		}
 		if c.requireExternalTLS && !c.apply {

@@ -86,6 +86,9 @@ func (s managedStore) commandLock(ctx context.Context, c managedCommand) (func()
 	default:
 		return exclusive()
 	}
+	if c.independent {
+		return lockStateMode(ctx, path, true)
+	}
 	if c.allProjects || c.operation == "retire" {
 		return exclusive()
 	}
@@ -120,12 +123,16 @@ func (s managedStore) commandLock(ctx context.Context, c managedCommand) (func()
 		release()
 		return exclusive()
 	}
-	unlock, err := lockCAStateContext(ctx, filepath.Join(s.dir, "projects", project, "lock"))
+	unlock, err := s.lockProject(ctx, project)
 	if err != nil {
 		release()
 		return nil, err
 	}
 	return func() { unlock(); release() }, nil
+}
+
+func (s managedStore) lockProject(ctx context.Context, id string) (func(), error) {
+	return lockCAStateContext(ctx, filepath.Join(s.dir, "projects", id, "lock"))
 }
 
 func (s managedStore) checkScope(c managedCommand, a managedAuthority) error {
