@@ -8,14 +8,20 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/gofrs/flock"
+
+	"filippo.io/mkcert/internal/fileio"
 	"filippo.io/mkcert/internal/managed"
 )
 
 // Keep the wire type independent of reports: no raw errors, paths, PEMs or endpoint names.
 type watchEvent struct {
+	Sequence uint64 `json:"sequence,omitempty"`
+	ID       string `json:"event_id,omitempty"`
 	executionResult
 	Version     int       `json:"schema_version"`
 	At          time.Time `json:"timestamp"`
@@ -32,6 +38,7 @@ type watchEvent struct {
 }
 
 type watchResult struct {
+	ref                     string
 	events                  []watchEvent
 	failed, waiting, needed bool
 	due                     time.Time
@@ -49,6 +56,8 @@ func (r *watchResult) fail(reason string) {
 }
 
 type watchSchedule struct {
+	id, ref  string
+	pos      int
 	next     time.Time
 	failures int
 	seen     map[watchEvent]bool
@@ -81,15 +90,36 @@ func (c managedCommand) watch(ctx context.Context, out io.Writer, compose, docke
 	if err != nil {
 		return err
 	}
+	var q watchScheduler
+	if !c.once || c.persist {
+		path := filepath.Join(s.dir, "watch.lock")
+		if err := fileio.ValidateOutput(path); err != nil {
+			return err
+		}
+		lock := flock.New(path, flock.SetPermissions(0600))
+		ok, err := lock.TryLock()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("a watcher is already running for this authority")
+		}
+		defer lock.Unlock()
+	}
+	if c.persist {
+		q.journal, err = s.loadWatchJournal()
+		if err != nil {
+			return err
+		}
+	}
 	encoder := json.NewEncoder(out)
-	schedule := map[string]*watchSchedule{}
 	failures := 0
 	for ctx.Err() == nil {
 		if docker != nil {
 			s.docker = &managedDocker{run: docker}
 		}
 		now := time.Now().UTC()
-		results, err := s.watchPass(ctx, compose, c, now, schedule)
+		results, removed, err := s.watchPass(ctx, compose, &c, now, &q)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -99,7 +129,7 @@ func (c managedCommand) watch(ctx context.Context, out io.Writer, compose, docke
 			}
 			failures++
 			if failures == 1 {
-				if writeErr := encoder.Encode(watchEvent{Version: 1, At: now, CA: c.authority, Event: "authority.failed", Status: "failed", Reason: "state_unavailable"}); writeErr != nil {
+				if writeErr := q.emit(encoder, []watchEvent{{Version: 1, At: now, CA: c.authority, Event: "authority.failed", Status: "failed", Reason: "state_unavailable"}}); writeErr != nil {
 					return writeErr
 				}
 			}
@@ -111,26 +141,22 @@ func (c managedCommand) watch(ctx context.Context, out io.Writer, compose, docke
 			}
 			continue
 		}
-		// An implicit single-project selection must not follow a different project after unregister.
-		if !c.allProjects && c.project == "" {
-			for id := range results {
-				c.project = id
-			}
-		}
+		var events []watchEvent
 		if failures != 0 {
-			if err := encoder.Encode(watchEvent{Version: 1, At: now, CA: c.authority, Event: "authority.recovered", Status: "ready"}); err != nil {
-				return err
-			}
+			events = append(events, watchEvent{Version: 1, At: now, CA: c.authority, Event: "authority.recovered", Status: "ready"})
 			failures = 0
 		}
-		next, err := c.publishWatch(encoder, schedule, results, time.Now().UTC())
-		if err != nil {
+		slices.Sort(removed)
+		for _, id := range removed {
+			events = append(events, watchEvent{Version: 1, At: now, CA: c.authority, Project: id, Event: "project.removed", Status: "removed"})
+			if q.journal != nil {
+				delete(q.journal.Projects, id)
+			}
+		}
+		if err := c.publishWatch(encoder, &q, results, events, time.Now().UTC()); err != nil {
 			return err
 		}
-		if c.once {
-			return nil
-		}
-		if waitForWatch(ctx, next) != nil {
+		if c.once || waitForWatch(ctx, q.deadline()) != nil {
 			return nil
 		}
 	}
@@ -139,119 +165,85 @@ func (c managedCommand) watch(ctx context.Context, out io.Writer, compose, docke
 
 var errWatchScope = errors.New("invalid watch scope")
 
-// A nil result means the project is still scheduled. Missing IDs were unregistered.
 // Release all authority and project locks before writing to a potentially slow pipe.
-func (s managedStore) watchPass(ctx context.Context, run composeCommand, c managedCommand, now time.Time, schedule map[string]*watchSchedule) (map[string]*watchResult, error) {
-	release, err := s.commandLock(ctx, c)
+func (s managedStore) watchPass(ctx context.Context, run composeCommand, c *managedCommand, now time.Time, q *watchScheduler) (map[string]*watchResult, []string, error) {
+	release, err := s.commandLock(ctx, *c)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer release()
-	a, err := s.loadIndex()
+	a, err := q.index.load(s, !now.Before(q.syncAt))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: authority is not initialized", errWatchScope)
+		return nil, nil, fmt.Errorf("%w: authority is not initialized", errWatchScope)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if a.Version != 3 {
-		return nil, fmt.Errorf("%w: watch requires v3 state", errWatchScope)
+		return nil, nil, fmt.Errorf("%w: watch requires v3 state", errWatchScope)
 	}
 	if a.Migration != nil {
 		s.ownerDir = a.Migration.Source
 	}
-	ids := slices.Sorted(maps.Keys(a.ProjectRefs))
-	if !c.allProjects {
-		id, err := selectManagedDeploymentProject(ids, c.project)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errWatchScope, err)
-		}
-		if a.ProjectRefs[id] == "" {
-			return nil, fmt.Errorf("%w: project %q is not registered", errWatchScope, id)
-		}
-		ids = []string{id}
+	removed, err := q.sync(a, c, now)
+	if err != nil {
+		return nil, nil, err
 	}
-	results := make(map[string]*watchResult, len(ids))
-	var due []string
-	for _, id := range ids {
-		results[id] = nil
-		if slot := schedule[id]; slot == nil || !now.Before(slot.next) {
-			due = append(due, id)
-		}
-	}
+	due := q.due(now)
 	if len(due) == 0 {
-		return results, nil
+		return nil, removed, nil
 	}
-	s.batch = newResourceIndex(a)
+	s.batch = q.claims
 	workers := min(c.parallel, len(due))
-	c.parallel /= workers
+	job := *c
+	job.parallel /= workers
 	rows := make([]watchResult, len(due))
-	managed.ParallelJobs(ctx, len(due), workers, func(i int) {
-		rows[i] = s.watchProject(ctx, run, c, due[i])
-	})
+	managed.ParallelJobs(ctx, len(due), workers, func(i int) { rows[i] = s.watchProject(ctx, run, job, due[i], &q.index) })
+	results := make(map[string]*watchResult, len(due))
 	for i, id := range due {
 		results[id] = &rows[i]
 	}
-	return results, ctx.Err()
+	return results, removed, ctx.Err()
 }
 
-func (c managedCommand) publishWatch(out *json.Encoder, schedule map[string]*watchSchedule, results map[string]*watchResult, now time.Time) (time.Time, error) {
-	next := now.Add(c.interval)
+func (c managedCommand) publishWatch(out *json.Encoder, q *watchScheduler, results map[string]*watchResult, events []watchEvent, now time.Time) error {
 	var failed, waiting, needed bool
-	for id := range schedule {
-		if _, ok := results[id]; !ok {
-			delete(schedule, id)
-			if err := out.Encode(watchEvent{Version: 1, At: now, CA: c.authority, Project: id, Event: "project.removed", Status: "removed"}); err != nil {
-				return next, err
-			}
-		}
-	}
 	for _, id := range slices.Sorted(maps.Keys(results)) {
-		slot := schedule[id]
-		if slot == nil {
-			slot = &watchSchedule{}
-			schedule[id] = slot
-		}
-		if row := results[id]; row != nil {
-			seen := map[watchEvent]bool{}
-			for _, event := range row.events {
-				if !slot.seen[event] && !seen[event] {
-					record := event
-					record.Version, record.At, record.CA, record.Project = 1, now, c.authority, id
-					if err := out.Encode(record); err != nil {
-						return next, err
-					}
-				}
-				seen[event] = true
+		row, slot := results[id], q.slots[id]
+		seen := map[watchEvent]bool{}
+		for _, event := range row.events {
+			if !slot.seen[event] && !seen[event] {
+				record := event
+				record.Version, record.At, record.CA, record.Project = 1, now, c.authority, id
+				events = append(events, record)
 			}
-			slot.seen = seen
-			slot.next = now.Add(c.interval)
-			if row.failed {
-				slot.failures++
-				slot.next = now.Add(min(c.interval, retryDelay(slot.failures)))
-			} else {
-				slot.failures = 0
-				if !row.due.IsZero() && row.due.Before(slot.next) {
-					slot.next = row.due
-				}
-			}
-			failed = failed || row.failed
-			waiting = waiting || row.waiting
-			needed = needed || row.needed
+			seen[event] = true
 		}
-		if slot.next.Before(next) {
-			next = slot.next
+		changed := !maps.Equal(slot.seen, seen)
+		slot.seen = seen
+		slot.reschedule(row, now, c.interval)
+		q.enqueue(slot)
+		if q.journal != nil {
+			q.journal.checkpoint(slot, c, changed)
+		}
+		failed = failed || row.failed
+		waiting = waiting || row.waiting
+		needed = needed || row.needed
+	}
+	if len(results) > 0 || len(events) > 0 {
+		if err := q.emit(out, events); err != nil {
+			return err
 		}
 	}
 	if c.once {
 		switch {
 		case failed:
-			return next, errors.New("watch detected a failure or deployment drift")
+			return errors.New("watch detected a failure or deployment drift")
 		case waiting:
-			return next, errManagedExternalVerificationRequired
+			return errManagedExternalVerificationRequired
 		case needed:
-			return next, errProjectNeedsIssuance
+			return errProjectNeedsIssuance
 		}
 	}
-	return next, nil
+	return nil
 }

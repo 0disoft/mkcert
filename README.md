@@ -479,6 +479,27 @@ mkcert managed watch --state STATE --ca dev --all --parallel 2 --apply
 - Add `--require-external-tls` to `--apply` to require external proof for new deployments. Watch never approves or resumes pending plans. `approval.overdue` flags unresolved checks after `--approval-timeout` (default 24h since the last plan file update). Inspect with `managed doctor` and use the normal challenge, submit and resume workflow.
 - Standard output follows the [JSON Lines event schema](schema/mkcert-managed-watch-v1.schema.json). Unchanged observations are suppressed within each process. Use `--once` for CI. Exit precedence is failure or drift (1), pending approval including ready to resume (4), issuance needed or expiring (3), then success (0).
 
+### Persistent watch and user services (v3.11)
+
+```sh
+mkcert managed watch --state STATE --ca dev --all --persist --once
+mkcert managed events --state STATE --ca dev --project app --since 24h
+mkcert managed events --state STATE --ca dev --cursor 42 --follow
+```
+
+- `--persist` commits the project checkpoints and JSONL event history to `watch.json` under the authority before printing. Each event has an `event_id` and an increasing `sequence` within that authority. Restarting rechecks current certificates and state immediately. Matching checkpoints restore duplicate suppression and the failure count used for retries. An unchanged `--once` check may print nothing while retaining its exit code.
+- Each consumer saves its last processed sequence and passes it as an exclusive `--cursor` (replace 42 above). `--follow` polls every second. Retention is seven days, at most 4,096 events and 8 MiB including checkpoints. Older records are trimmed on writes. An expired cursor returns an error. Omit it to replay available history. Project filters exclude authority-wide events.
+- The scheduler spreads periodic checks by up to 5% (maximum 30s) before their deadlines. It refreshes the registry at least every five minutes or at the configured interval if shorter. Publication still checks current revisions and resource claims. Only one continuous or persistent watcher runs per authority.
+
+```sh
+mkcert managed service install --state STATE --ca dev --all --dry-run
+mkcert managed service install --state STATE --ca dev --all
+mkcert managed service status --state STATE --ca dev
+mkcert managed service uninstall --state STATE --ca dev
+```
+
+Install from a stable binary location. The user service starts immediately and on login via Windows Task Scheduler, a macOS LaunchAgent or Linux systemd with a user manager. It pins absolute paths, ignores saved context at runtime and always persists events. Use `--project ID` instead of `--all` to watch one project. Preview with `--dry-run` before installing. **Only adding `--apply` to install enables automatic issuance and deployment.** Stop foreground watchers first. To change settings or move the binary, uninstall and reinstall. Removal leaves the CA, certificates and event history intact.
+
 ### Renew independent projects in parallel (v3.1)
 
 Use `--all --independent` on v3 state to continue past individual failures and approval waits. Each project commits separately. `--parallel` limits concurrent projects (default 2, range 1–4). CA rotation still blocks renewal.

@@ -139,6 +139,10 @@ func (s managedStore) loadProjects(project string) (managed.Authority, error) {
 	if err != nil {
 		return state, err
 	}
+	return s.materialize(state, project)
+}
+
+func (s managedStore) materialize(state managed.Authority, project string) (managed.Authority, error) {
 	if state.Version != 3 {
 		if project != "" {
 			return state, fmt.Errorf("project snapshots require v3 state")

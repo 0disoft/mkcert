@@ -25,7 +25,9 @@ var managedCommands = []managedSpec{
 	{"register", "state ca config", "legacy", "Register the current project configuration."},
 	{"unregister", "state ca project", "confirm-inactive timeout", "Remove a project after retiring its consumers."},
 	{"prune", "state ca", "apply timeout history keep-generations older-than", "Preview removable artifacts. History options select snapshots and plans only. Use --apply to delete eligible entries."},
-	{"watch", "state ca", "project all apply live interval once events timeout approval-timeout parallel require-external-tls", "Monitor v3 renewal windows. Only --apply issues and deploys certificates. --live checks active deployments without repairing drift."},
+	{"events", "state ca", "project since cursor follow", "Replay retained JSONL events after --cursor SEQUENCE. --follow waits for new records."},
+	{"service", "state ca", "project all apply live interval timeout approval-timeout parallel require-external-tls dry-run", "Install, query or uninstall a user-login watcher. Preview with install --dry-run. Only --apply enables issuance."},
+	{"watch", "state ca", "project all apply live interval once events persist timeout approval-timeout parallel require-external-tls", "Monitor v3 renewal windows. Only --apply issues and deploys certificates. --live checks active deployments without repairing drift."},
 	{"renew", "state ca", "project all independent rotation check apply resume-ready timeout parallel require-external-tls", "Choose --check, --apply or --resume-ready. Select --project ID or --all.\nUse --all --independent for --rotation or --resume-ready.\n--require-external-tls requires --apply."},
 	{"plan", "state ca", "project operation timeout parallel require-external-tls", "Plan a deployment or retirement. --project and --require-external-tls apply only to deploy."},
 	{"apply", "state ca plan", "deployment", "Apply a plan. Select a deployment for manual rollouts only. Schema 8 rollout policies run in declared order."},
@@ -67,6 +69,9 @@ func (s managedSpec) options() []string {
 func (s managedSpec) synopsis() string {
 	var line strings.Builder
 	line.WriteString("mkcert managed " + s.name)
+	if s.name == "service" {
+		line.WriteString(" install|status|uninstall")
+	}
 	if s.name == "context" {
 		line.WriteString(" set|show|clear")
 	}
@@ -146,6 +151,12 @@ func (s managedSpec) help(flags *flag.FlagSet) string {
 	for _, name := range s.options() {
 		f := flags.Lookup(name)
 		usage := f.Usage
+		if s.name == "events" && name == "cursor" {
+			usage = "last consumed sequence (exclusive)"
+		}
+		if s.name == "events" && name == "since" {
+			usage = "replay events within a duration such as 24h"
+		}
 		if s.name == "resolve" && name == "format" {
 			usage = "output format: json"
 		}

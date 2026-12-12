@@ -91,9 +91,22 @@ func TestWatchIndependentSchedule(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	c := managedCommand{interval: time.Hour, authority: "dev"}
 	state := map[string]*watchSchedule{}
+	q := watchScheduler{slots: state}
 	var buf bytes.Buffer
 	send := func(results map[string]*watchResult) time.Time {
-		next, err := c.publishWatch(json.NewEncoder(&buf), state, results, now)
+		due := map[string]*watchResult{}
+		for id, r := range results {
+			if r == nil {
+				continue
+			}
+			if state[id] == nil {
+				state[id] = &watchSchedule{id: id, pos: -1}
+			}
+			due[id] = r
+		}
+		q.syncAt = now.Add(c.interval)
+		err := c.publishWatch(json.NewEncoder(&buf), &q, due, nil, now)
+		next := q.deadline()
 		if err != nil {
 			t.Fatal(err)
 		}

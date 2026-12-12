@@ -10,7 +10,7 @@ import (
 	"filippo.io/mkcert/internal/managed"
 )
 
-func (s managedStore) watchProject(ctx context.Context, run composeCommand, c managedCommand, id string) watchResult {
+func (s managedStore) watchProject(ctx context.Context, run composeCommand, c managedCommand, id string, idx *watchIndex) watchResult {
 	var result watchResult
 	release, err := s.lockProject(ctx, id)
 	if err != nil {
@@ -18,7 +18,10 @@ func (s managedStore) watchProject(ctx context.Context, run composeCommand, c ma
 		return result
 	}
 	defer release()
-	current, err := s.loadProjects(id)
+	current, err := idx.load(s, false)
+	if err == nil {
+		current, err = s.materialize(current, id)
+	}
 	if err != nil {
 		result.fail("snapshot_unavailable")
 		return result
@@ -30,6 +33,7 @@ func (s managedStore) watchProject(ctx context.Context, run composeCommand, c ma
 	}
 	row := managedRenewalProject{Project: id}
 	err = s.renewLockedProject(ctx, run, c, &row, current.LookupProject(id).Pending, &current)
+	result.ref = current.ProjectRefs[id]
 	slot := current.LookupProject(id)
 	if row.AuditStatus == "failed" {
 		result.failed = true

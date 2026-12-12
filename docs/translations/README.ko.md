@@ -465,6 +465,27 @@ mkcert managed watch --state STATE --ca dev --all --parallel 2 --apply
 - 새 배포에 외부 승인 증거를 요구하려면 `--apply`와 `--require-external-tls`를 함께 사용하세요. 대기 계획은 자동 승인하거나 재개하지 않습니다. 마지막 계획 파일 갱신 이후 `--approval-timeout`(기본 24시간)이 지나도 미해결 상태면 `approval.overdue`를 출력합니다. `managed doctor`로 확인하고 기존 외부 승인 및 재개 절차를 진행하세요.
 - 표준 출력은 [JSON Lines 이벤트 스키마](../../schema/mkcert-managed-watch-v1.schema.json)를 따릅니다. 같은 프로세스에서 관찰한 상태가 유지되면 중복 출력을 억제합니다. CI에서는 `--once`로 한 번 실행하세요. 종료 코드는 실패·불일치(1), 재개 준비를 포함한 승인 대기(4), 발급 필요·만료 임박(3), 정상(0) 순으로 우선합니다.
 
+### 감시 상태 저장과 사용자 서비스 (v3.11)
+
+```sh
+mkcert managed watch --state STATE --ca dev --all --persist --once
+mkcert managed events --state STATE --ca dev --project app --since 24h
+mkcert managed events --state STATE --ca dev --cursor 42 --follow
+```
+
+- `--persist`는 출력 전에 CA 디렉터리의 `watch.json`에 프로젝트별 체크포인트와 이벤트 이력을 함께 저장합니다. 각 이벤트에는 고유한 `event_id`와 CA별로 증가하는 `sequence`가 붙습니다. 재시작하면 실제 인증서와 상태를 즉시 다시 확인합니다. 체크포인트가 일치하면 중복 억제 상태와 재시도에 쓰는 실패 횟수를 복원합니다. 변화가 없으면 `--once`가 출력 없이 기존 종료 코드만 반환할 수 있습니다.
+- 소비자마다 마지막으로 처리한 순번을 저장하고 예시의 42 대신 `--cursor`로 전달하세요. 해당 순번 다음부터 재생하며 `--follow`는 1초마다 확인합니다. 보존 기간은 7일이며 최대 4,096건, 체크포인트 포함 8MiB입니다. 저장할 때 오래된 기록부터 정리합니다. 커서가 만료되면 오류가 발생합니다. 커서를 생략하면 남은 이력을 재생합니다. 프로젝트 필터를 지정하면 CA 전체 이벤트는 제외합니다.
+- 주기 검사는 예정 시각보다 최대 5%(상한 30초) 앞당겨 분산합니다. 전체 등록 목록은 5분과 설정한 검사 간격 중 짧은 주기로 동기화합니다. 배포 직전에는 최신 리비전과 리소스 충돌을 다시 확인합니다. CA마다 지속 감시 또는 저장형 감시를 한 번에 하나만 실행할 수 있습니다.
+
+```sh
+mkcert managed service install --state STATE --ca dev --all --dry-run
+mkcert managed service install --state STATE --ca dev --all
+mkcert managed service status --state STATE --ca dev
+mkcert managed service uninstall --state STATE --ca dev
+```
+
+바이너리를 계속 사용할 경로에 둔 후 설치하세요. 사용자 서비스는 Windows 작업 스케줄러, macOS LaunchAgent, Linux systemd 사용자 관리자를 통해 설치 직후와 로그인 시 실행됩니다. 절대 경로를 고정하고 실행 시 저장된 컨텍스트를 무시하며 이벤트를 항상 저장합니다. 하나만 감시하려면 `--all` 대신 `--project ID`를 사용하세요. 포그라운드 감시를 먼저 종료하고 `--dry-run`으로 설정을 확인하세요. **설치할 때 `--apply`를 추가해야 자동 발급과 배포가 활성화됩니다.** 설정이나 바이너리 경로를 바꿀 때는 제거 후 다시 설치하세요. 제거해도 CA, 인증서, 이벤트 이력은 남습니다.
+
 ### 독립 프로젝트 병렬 갱신 (v3.1)
 
 v3 상태에서 `--all --independent`를 지정하면 개별 프로젝트가 실패하거나 승인 대기 중이어도 나머지 갱신을 계속합니다. 프로젝트별로 적용을 확정하며 `--parallel`은 동시에 처리할 프로젝트 수를 제한합니다(기본 2, 범위 1~4). CA 교체 중에는 갱신할 수 없습니다.

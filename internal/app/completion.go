@@ -28,6 +28,9 @@ func completionSets() []completionSet {
 	for _, spec := range managedCommands {
 		names = append(names, spec.name)
 		options := []string{"--help"}
+		if spec.name == "service" {
+			options = append(options, "install", "status", "uninstall")
+		}
 		if spec.name == "context" {
 			options = append(options, "set", "show", "clear")
 		}

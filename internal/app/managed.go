@@ -21,6 +21,7 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	persist, follow, dryRun                                       bool
 	limit                                                         int
 	since                                                         time.Duration
 	status, cursor                                                string
@@ -57,7 +58,7 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	if _, ok := lookupManaged(c.action); !ok {
 		return c, fmt.Errorf("unknown managed command %q\n%s", c.action, managedUsage())
 	}
-	if c.action == "context" && len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+	if (c.action == "context" || c.action == "service") && len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 		c.verb = args[1]
 		args = args[1:]
 	}
@@ -85,6 +86,9 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert managed "+c.action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
+	flags.BoolVar(&c.persist, "persist", false, "save checkpoints and replayable events")
+	flags.BoolVar(&c.follow, "follow", false, "wait for new events after replay")
+	flags.BoolVar(&c.dryRun, "dry-run", false, "preview the user service without installing it")
 	flags.BoolVar(&c.noContext, "no-context", false, "ignore saved state, CA and project")
 	flags.StringVar(&c.preset, "preset", "file", "file, compose, mtls or multi")
 	flags.Func("name", "certificate name (repeatable, default localhost)", func(name string) error { c.names = append(c.names, name); return nil })
@@ -145,7 +149,7 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags.BoolVar(&c.compat, "compat-v2", false, "create legacy v2 state")
 	flags.BoolVar(&c.verifyUpgrade, "verify", false, "verify migrated state")
 	flags.BoolVar(&c.revert, "revert", false, "restore the frozen v2 state before new writes")
-	if c.action == "renew" || c.action == "upgrade" || c.action == "doctor" || c.action == "watch" {
+	if c.action == "renew" || c.action == "upgrade" || c.action == "doctor" || c.action == "watch" || c.action == "service" {
 		flags.BoolVar(&c.renewCheck, "check", false, "report renewal decisions without applying them")
 		flags.BoolVar(&c.allProjects, "all", false, "select every registered project")
 	} else {
@@ -230,6 +234,23 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		if c.format != "json" || c.interval < 100*time.Millisecond {
 			return fmt.Errorf("resolve requires JSON and an interval of at least 100ms")
 		}
+	case "service":
+		switch c.verb {
+		case "install":
+			if c.allProjects == (c.project != "") {
+				return fmt.Errorf("service install requires --all or --project ID")
+			}
+		case "status", "uninstall":
+			flags.Visit(func(f *flag.Flag) {
+				if f.Name != "state" && f.Name != "ca" && f.Name != "no-context" {
+					err = fmt.Errorf("--%s requires service install", f.Name)
+				}
+			})
+			return err
+		default:
+			return fmt.Errorf("expected service install, status or uninstall")
+		}
+		fallthrough
 	case "watch":
 		if c.events != "jsonl" || c.interval < time.Second || c.approvalTimeout <= 0 {
 			return fmt.Errorf("watch requires --events jsonl, --interval at least 1s and a positive --approval-timeout")
@@ -337,6 +358,10 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 			c.interval = 0
 		}
 		return consumer.Stream(ctx, out, c.directory, c.certificateID, c.interval)
+	case "events":
+		return c.replay(ctx, out)
+	case "service":
+		return c.service(ctx, out)
 	case "watch":
 		return c.watch(ctx, out, compose, docker)
 	}

@@ -6,6 +6,11 @@
   "required": ["schema_version", "timestamp", "ca_id", "event", "status"],
   "properties": {
     "schema_version": { "const": 1 },
+    "event_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "execution_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+    "deployment_status": { "type": "string" },
+    "audit_status": { "enum": ["failed", "recorded"] },
     "timestamp": { "type": "string", "format": "date-time" },
     "ca_id": { "$ref": "#/definitions/id" },
     "project_id": { "$ref": "#/definitions/id" },
@@ -15,7 +20,7 @@
     "plan_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
     "event": {
       "enum": [
-        "authority.failed", "authority.recovered", "project.removed", "project.failed", "project.blocked",
+        "audit.failed", "authority.failed", "authority.recovered", "project.removed", "project.failed", "project.blocked",
         "certificate.checked", "certificate.due", "certificate.expiring", "certificate.created", "certificate.renewed",
         "deployment.applied", "file.checked", "compose.checked", "tls.checked",
         "approval.pending", "approval.overdue", "approval.ready"
