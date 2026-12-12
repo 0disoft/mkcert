@@ -407,6 +407,20 @@ mkcert managed prune --state STATE --ca dev --apply
 
 `prune`은 산출물별 정리 여부와 사유를 미리 보여줍니다. `--apply`는 Docker 마운트를 다시 확인한 뒤 정리 가능한 Compose 산출물을 제거합니다. 활성 배포, 재사용 중인 PEM 경로, 재개와 롤백에 필요한 파일은 보존합니다. 파일로만 배포했거나 현재 Docker 엔진과 일치하는 기록이 없는 산출물도 보존합니다. 수동 컨테이너 작업은 정리 전에 마치고, 관리형 Compose 파일은 기록된 Docker 엔진에서 사용하세요. 과거 계획은 `status --plan`으로 조회할 수 있습니다.
 
+### 배포 미리보기와 관리형 프로젝트 진단 (v3.6)
+
+```sh
+mkcert managed diff --state STATE --ca dev --project app --format table
+mkcert managed doctor --state STATE --ca dev --all --format summary
+mkcert managed status --state STATE --ca dev --project app --deployment local --format json
+```
+
+v3 상태에서 `diff`, `doctor`, `status`는 `--format json|table|summary`를 지원합니다. 기본값은 JSON입니다. 자동화에는 [v3 보고서 스키마](../../schema/mkcert-managed-report-v3.schema.json)를 참고하세요. 점검 중에는 인증서를 발급하거나 계획을 저장하거나 서비스를 시작하지 않습니다. CA 잠금을 사용하므로 점검이 길어지면 쓰기 작업이 대기할 수 있습니다.
+
+- `diff`는 등록된 설정으로 전체 배포를 실행할 때의 영향을 예측합니다. 프로젝트가 하나면 ID를 생략할 수 있습니다. 외부 승인 조건을 확인하려면 `--require-external-tls`를 추가하세요. `--deployment ID`는 배포 대상 행과 집계만 필터링하며 인증서 판단과 승인 범위는 프로젝트 전체에 적용됩니다. 파일 배포는 인증서를 모두 재사용해도 새 세대를 게시합니다. Compose의 `converge`는 실행 대상 서비스이며 실제 컨테이너 교체 여부는 Docker가 결정합니다. `detach`는 기존 서비스를 중지하지 않습니다. Compose 정보를 읽지 못하면 종료 코드가 0이어도 `diff.unknown`을 확인하세요.
+- `doctor`는 공개 CA, 기록된 신뢰 저장소, 등록 설정, 인증서 발급 판단, 저장된 산출물, 게시된 파일, Compose 설정과 컨테이너 준비 상태, 대기 계획과 외부 승인 증거를 점검합니다. `--all` 또는 `--project ID`로 범위를 선택합니다. 대기 중인 배포는 복구 및 승인 상태를 별도로 표시합니다. 각 문제의 `next_command`는 검토할 명령과 인자 배열입니다. 문제가 없으면 종료 코드 0, 조치가 필요하면 1과 `action_required`를 반환합니다. 실제 TLS 엔드포인트 접속과 CA 서명 키 사용 가능 여부는 검사하지 않습니다.
+- `status`는 `--project ID`와 `--deployment ID`로 활성 배포를 필터링합니다. 저장된 계획은 `--plan ID`로 별도 조회하세요. v6 설정의 기본 배포 대상 ID는 `default`입니다.
+
 ### 관리형 상태와 이력 정리 (v3.5)
 
 독립 갱신은 프로젝트 잠금을 획득한 뒤 해당 프로젝트의 스냅샷을 읽습니다. 저장할 때 최신 인덱스를 다시 확인하고 변경된 스냅샷만 쓴 뒤 인덱스를 원자적으로 교체합니다. 기존 v3 상태를 그대로 사용하며 전체 보고서에는 모든 프로젝트가 표시됩니다.

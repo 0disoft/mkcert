@@ -78,12 +78,7 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 		output := s.certificateOutput(artifact, spec.ID)
 		if decision.action == "reuse" {
 			previous := p.Previous
-			_, bundleErr := os.Lstat(filepath.Join(filepath.Dir(decision.prior.file), "ca.pem"))
-			reuseDir := errors.Is(bundleErr, os.ErrNotExist)
-			if slices.Contains(mtls, spec.ID) {
-				reuseDir = bundleErr == nil && slices.Equal(previous.TrustRoots, trustRoots)
-			}
-			if p.Parallel != 0 && previous.Converged && d.ComposeFile != "" && reuseDir {
+			if p.reusesDirectory(decision, mtls, trustRoots) {
 				if d.CertificateArtifacts == nil {
 					d.CertificateArtifacts = make(map[string]string)
 				}
@@ -445,4 +440,15 @@ func (s managedStore) restoreManagedDeployment(ctx context.Context, run composeC
 		config = config.DestinationChecks(deployment)
 	}
 	return s.verifyManagedDeployment(ctx, compose, cfg, old, config, ca, p.Timeout, report)
+}
+
+func (p managedPlan) reusesDirectory(decision managedIssuanceDecision, mtls, trustRoots []string) bool {
+	spec := decision.spec
+	previous := p.Previous
+	_, bundleErr := os.Lstat(filepath.Join(filepath.Dir(decision.prior.file), "ca.pem"))
+	reuseDir := errors.Is(bundleErr, os.ErrNotExist)
+	if slices.Contains(mtls, spec.ID) {
+		reuseDir = bundleErr == nil && slices.Equal(previous.TrustRoots, trustRoots)
+	}
+	return p.Parallel != 0 && previous.Converged && p.ComposeFile != "" && reuseDir
 }

@@ -91,11 +91,7 @@ func (s managedStore) updateFileManifest(dir, project string, create bool, updat
 		return err
 	}
 	defer unlock()
-	ownerDir := s.ownerDir
-	if ownerDir == "" {
-		ownerDir = s.dir
-	}
-	owner := certificate.Fingerprint([]byte(ownerDir + "\x00" + project))
+	owner := s.fileOwner(project)
 	path := filepath.Join(dir, managedFileManifestName)
 	var manifest managedFileManifest
 	if err := readCAState(path, &manifest); err != nil {
@@ -123,6 +119,13 @@ func (s managedStore) updateFileManifest(dir, project string, create bool, updat
 	return writeCAState(path, &manifest)
 }
 
+func (s managedStore) fileOwner(project string) string {
+	ownerDir := s.ownerDir
+	if ownerDir == "" {
+		ownerDir = s.dir
+	}
+	return certificate.Fingerprint([]byte(ownerDir + "\x00" + project))
+}
 func checkUnclaimedFileTarget(dir string) error {
 	if _, err := os.Lstat(filepath.Join(dir, managedFileManifestName)); !errors.Is(err, os.ErrNotExist) {
 		return err

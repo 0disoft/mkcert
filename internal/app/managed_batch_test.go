@@ -49,6 +49,10 @@ func TestManagedIndependentApprovals(t *testing.T) {
 		return r
 	}
 	wait := errManagedExternalVerificationRequired
+	preview := v3OK(t, root, "diff", "--project", "alpha", "--require-external-tls").Diff
+	if !preview.Required || len(preview.ExternalChecks) != 2 {
+		t.Fatalf("missing approval scope: %+v", preview)
+	}
 	initial := batch(wait, "--apply", "--require-external-tls")
 	if initial.Summary.Awaiting != 2 {
 		t.Fatalf("missing plans: %+v", initial.Renewal)
@@ -83,6 +87,14 @@ func TestManagedIndependentApprovals(t *testing.T) {
 	prove("alpha", "east")
 	prove("alpha", "west")
 	prove("beta", "west")
+	inspection, err := v3Command(t, root, nil, "doctor", "--all")
+	if !errors.Is(err, errDoctorAttention) || inspection.Doctor == nil || len(inspection.Doctor.Projects) != 2 {
+		t.Fatalf("unexpected doctor result: %+v %v", inspection, err)
+	}
+	projects := inspection.Doctor.Projects
+	if !projects[0].Approval.Ready || projects[0].Issues[0].Next[2] != "resume" || !slices.Equal(projects[1].Approval.Outstanding, []string{"east"}) || projects[1].Issues[0].Next[2] != "challenge" {
+		t.Fatalf("wrong recovery actions: %+v", projects)
+	}
 	checked := batch(wait, "--check")
 	if checked.Summary.Ready != 1 || checked.Authority.Projects["alpha"].Deployment != nil || !slices.Equal(checked.Renewal.Projects[1].Approval.Outstanding, []string{"east"}) {
 		t.Fatal("wrong approval state")

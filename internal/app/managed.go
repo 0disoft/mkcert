@@ -20,6 +20,7 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	format                                                        string
 	history                                                       bool
 	keepGenerations                                               int
 	olderThan                                                     time.Duration
@@ -64,6 +65,7 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert managed "+c.action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
+	flags.StringVar(&c.format, "format", "json", "output format: json, table or summary")
 	flags.StringVar(&c.root, "state", "", "managed state directory")
 	flags.StringVar(&c.authority, "ca", "", "CA ID")
 	flags.StringVar(&c.project, "project", "", "project ID")
@@ -100,7 +102,7 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags.BoolVar(&c.compat, "compat-v2", false, "create legacy v2 state")
 	flags.BoolVar(&c.verifyUpgrade, "verify", false, "verify migrated state")
 	flags.BoolVar(&c.revert, "revert", false, "restore the frozen v2 state before new writes")
-	if c.action == "renew" || c.action == "upgrade" {
+	if c.action == "renew" || c.action == "upgrade" || c.action == "doctor" {
 		flags.BoolVar(&c.renewCheck, "check", false, "report renewal decisions without applying them")
 		flags.BoolVar(&c.allProjects, "all", false, "select every registered project")
 	} else {
@@ -128,6 +130,8 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		switch {
 		case !slices.Contains(options, f.Name):
 			err = fmt.Errorf("--%s is unavailable for managed %s", f.Name, c.action)
+		case f.Name == "format" && c.format != "table" && c.format != "summary" && c.format != "json":
+			err = fmt.Errorf("--format must be json, table or summary")
 		case f.Name == "ca" && !managedID.MatchString(c.authority):
 			err = fmt.Errorf("--ca must be a lowercase identifier")
 		case f.Name == "timeout" && c.timeout <= 0:
@@ -158,6 +162,14 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return err
 	}
 	switch c.action {
+	case "doctor":
+		if c.allProjects && c.project != "" {
+			return fmt.Errorf("choose --all or --project")
+		}
+	case "status":
+		if c.planID != "" && (c.project != "" || c.deployment != "") {
+			return fmt.Errorf("--plan cannot be combined with project or deployment filters")
+		}
 	case "upgrade":
 		modes := 0
 		for _, mode := range []bool{c.renewCheck, c.out != "", c.verifyUpgrade, c.revert} {
@@ -205,6 +217,10 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 }
 
 type managedReport struct {
+	destination string
+	Diff        *deploymentDiff `json:"diff,omitempty"`
+	Doctor      *doctorReport   `json:"doctor,omitempty"`
+
 	Version     int                   `json:"schema_version"`
 	Action      string                `json:"action"`
 	CA          string                `json:"ca_id"`
@@ -236,13 +252,16 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 	report := managedReport{Version: 2, Action: c.action, CA: c.authority, Phase: "failed", Reason: "operation_failed"}
 	err := c.execute(ctx, compose, docker, &report)
 	if errors.Is(err, errProjectNeedsIssuance) {
-		if writeErr := writeIssuanceJSON(out, report.public()); writeErr != nil {
+		if writeErr := c.writeReport(out, report); writeErr != nil {
 			return writeErr
 		}
 		return err
 	}
 	if err != nil {
 		report.Detail = err.Error()
+		if errors.Is(err, errDoctorAttention) {
+			report.Reason = "action_required"
+		}
 		if errors.Is(err, errManagedExternalVerificationRequired) {
 			report.Reason = "external_verification_required"
 		}
@@ -252,7 +271,7 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 			report.Phase = "complete"
 		}
 	}
-	writeErr := writeIssuanceJSON(out, report.public())
+	writeErr := c.writeReport(out, report)
 	if writeErr != nil && errors.Is(err, errManagedExternalVerificationRequired) {
 		return writeErr
 	}
@@ -297,12 +316,28 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 		return err
 	}
 	defer unlock()
+	if c.action == "doctor" {
+		state, err := store.loadIndex()
+		if err != nil {
+			return err
+		}
+		if state.Version != 3 {
+			return fmt.Errorf("doctor requires v3 state")
+		}
+		if state.Migration != nil {
+			store.ownerDir = state.Migration.Source
+		}
+		return store.doctor(ctx, compose, state, c, report)
+	}
 	state, err := store.load()
 	if c.action == "init" && errors.Is(err, os.ErrNotExist) {
 		return store.initialize(c.source, c.ecdsa, c.compat, report)
 	}
 	if err != nil {
 		return err
+	}
+	if state.Version != 3 && (c.action == "diff" || c.action == "status" && (c.project != "" || c.deployment != "" || c.format == "table" || c.format == "summary")) {
+		return fmt.Errorf("inspection options require v3 state")
 	}
 	report.State = &state
 	if state.Migration != nil {
@@ -317,7 +352,12 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 		report.Project = state.Project.ID
 	}
 	switch c.action {
+	case "diff":
+		return store.diff(ctx, compose, state, c, report)
 	case "status":
+		if c.project != "" || c.deployment != "" {
+			return store.filterStatus(state, c, report)
+		}
 		if c.planID != "" {
 			plan, err := store.loadPlan(c.planID)
 			if err != nil {

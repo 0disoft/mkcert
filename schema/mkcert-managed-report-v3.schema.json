@@ -67,6 +67,8 @@
     "validation": {
       "type": "object"
     },
+    "diff": { "$ref": "#/definitions/diff" },
+    "doctor": { "$ref": "#/definitions/doctor" },
     "prune": {
       "type": "object"
     },
@@ -105,6 +107,91 @@
     }
   },
   "definitions": {
+    "inspectionCertificate": {
+      "type": "object",
+      "required": ["id", "action", "reason_code", "not_after"],
+      "properties": {
+        "id": {"type": "string"},
+        "action": {"enum": ["reuse", "renew", "create"]},
+        "reason_code": {"type": "string"},
+        "not_after": {"type": "string"},
+        "current_not_after": {"type": "string"},
+        "renewal_window_start": {"type": "string"}
+      }
+    },
+    "diff": {
+      "type": "object",
+      "required": ["certificates", "deployments", "require_external_tls", "create", "renew", "reuse", "affected", "unknown"],
+      "properties": {
+        "certificates": {"type": "array", "items": {"$ref": "#/definitions/inspectionCertificate"}},
+        "deployments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["deployment_id", "kind", "action"],
+            "properties": {
+              "deployment_id": {"type": "string"},
+              "kind": {"enum": ["file", "compose"]},
+              "action": {"enum": ["create", "update", "converge", "unchanged", "unknown", "detach"]},
+              "services": {"type": "array", "items": {"type": "string"}},
+              "detail": {"type": "string"}
+            }
+          }
+        },
+        "configuration_changed": {"type": "boolean"},
+        "removed_certificates": {"type": "array", "items": {"type": "string"}},
+        "external_checks": {"type": "array", "items": {"type": "string"}},
+        "require_external_tls": {"type": "boolean"},
+        "create": {"type": "integer", "minimum": 0},
+        "renew": {"type": "integer", "minimum": 0},
+        "reuse": {"type": "integer", "minimum": 0},
+        "affected": {"type": "integer", "minimum": 0},
+        "unknown": {"type": "integer", "minimum": 0}
+      }
+    },
+    "doctorIssue": {
+      "type": "object",
+      "required": ["reason_code", "detail", "next_command"],
+      "properties": {
+        "reason_code": {"type": "string"},
+        "detail": {"type": "string"},
+        "next_command": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "doctor": {
+      "type": "object",
+      "required": ["ca_status", "trusted", "healthy_projects", "projects"],
+      "properties": {
+        "ca_status": {"enum": ["healthy", "unavailable"]},
+        "trusted": {"type": "integer", "minimum": 0},
+        "stores": {"type": "array", "items": {"type": "object"}},
+        "reusable": {"type": "integer", "minimum": 0},
+        "renew": {"type": "integer", "minimum": 0},
+        "create": {"type": "integer", "minimum": 0},
+        "pending_deployments": {"type": "integer", "minimum": 0},
+        "outstanding_checks": {"type": "integer", "minimum": 0},
+        "healthy_projects": {"type": "integer", "minimum": 0},
+        "issues": {"type": "array", "items": {"$ref": "#/definitions/doctorIssue"}},
+        "projects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["project_id", "status"],
+            "properties": {
+              "project_id": {"type": "string"},
+              "status": {"enum": ["healthy", "attention"]},
+              "certificates": {"type": "array", "items": {"$ref": "#/definitions/inspectionCertificate"}},
+              "approval": {
+                "type": "object",
+                "required": ["ready"],
+                "properties": {"ready": {"type": "boolean"},"outstanding_checks": {"type": "array", "items": {"type": "string"}}}
+              },
+              "issues": {"type": "array", "items": {"$ref": "#/definitions/doctorIssue"}}
+            }
+          }
+        }
+      }
+    },
     "authority": {
       "type": "object",
       "required": [

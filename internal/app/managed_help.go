@@ -31,7 +31,9 @@ var managedCommands = []managedSpec{
 	{"challenge", "state ca plan project check out", "", "Create a challenge for an external TLS check."},
 	{"attest", "challenge key out", "timeout", "Observe a TLS server and sign a proof offline."},
 	{"submit", "state ca plan proof", "", "Validate and record a signed TLS proof."},
-	{"status", "state ca", "plan", "Show authority state and optionally a saved plan."},
+	{"diff", "state ca", "project deployment timeout require-external-tls format", "Preview a full deployment without saving a plan. Compose uses config and ps only."},
+	{"doctor", "state ca", "all project format timeout", "Inspect recorded trust, projects, deployments and approvals. Select --all or --project ID."},
+	{"status", "state ca", "plan project deployment format", "Show authority state and optionally a saved plan."},
 	{"prepare-ca", "state ca", "ecdsa", "Prepare a new root for CA rotation."},
 	{"activate-ca", "state ca", "", "Activate the prepared root after verifying trust."},
 	{"rollback-ca", "state ca", "", "Return to the previous root when safe."},
@@ -72,6 +74,8 @@ func (s managedSpec) synopsis() string {
 			label += " N"
 		case "timeout", "older-than":
 			label += " DURATION"
+		case "format":
+			label += " json|table|summary"
 		case "generation":
 			label += " current|next"
 		case "operation":
@@ -107,6 +111,12 @@ func (s managedSpec) help(flags *flag.FlagSet) string {
 	for _, name := range s.options() {
 		f := flags.Lookup(name)
 		usage := f.Usage
+		if name == "deployment" && (s.name == "status" || s.name == "diff") {
+			usage = "filter by deployment ID"
+		}
+		if name == "all" && s.name == "doctor" {
+			usage = "inspect all registered projects"
+		}
 		if name == "check" && s.name == "upgrade" {
 			usage = "check whether v2 state can be migrated"
 		}

@@ -180,6 +180,21 @@ func TestManagedV3MixedDeployment(t *testing.T) {
 		}
 	}
 	verify(first)
+	updates := runtime.updates.Load()
+	offline, err := v3Command(t, root, func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("docker offline") }, "diff")
+	if err != nil || offline.Diff.Unknown != 1 || offline.Diff.Deployments[1].Detail == "" {
+		t.Fatalf("uncertain impact: %+v %v", offline.Diff, err)
+	}
+	preview := cmd("diff", "--deployment", "gateway").Diff
+	if preview.Reuse != 1 || len(preview.Deployments) != 1 || preview.Deployments[0].Action != "unchanged" || runtime.updates.Load() != updates {
+		t.Fatalf("unexpected compose impact: %+v", preview)
+	}
+	if cmd("doctor", "--all").Doctor.Healthy != 1 {
+		t.Fatal("healthy deployment not recognized")
+	}
+	if ids := cmd("status", "--project", "app", "--deployment", "local").Authority.Projects["app"].Deployment.Destinations; len(ids) != 1 || ids[0] != "local" {
+		t.Fatal(ids)
+	}
 	second := deploy()
 	verify(second)
 	restored := cmd("rollback", "--plan", second.PlanID)

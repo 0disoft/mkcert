@@ -421,6 +421,20 @@ mkcert managed prune --state STATE --ca dev --apply
 
 `prune` previews each artifact's disposition. `--apply` removes eligible Compose artifacts after refreshing the mount inventory. Active deployments, reused PEM directories, resumable plans and rollback artifacts stay available. File-only deployments and artifacts without a matching recorded Docker engine stay in place. Keep managed Compose files within the recorded engine's lifecycle and finish any manual container changes before cleanup. Historical plans remain available through `status --plan`.
 
+### Preview and diagnose managed projects (v3.6)
+
+```sh
+mkcert managed diff --state STATE --ca dev --project app --format table
+mkcert managed doctor --state STATE --ca dev --all --format summary
+mkcert managed status --state STATE --ca dev --project app --deployment local --format json
+```
+
+On v3 state, `diff`, `doctor` and `status` accept `--format json|table|summary`. JSON remains the default. Use the [v3 report schema](schema/mkcert-managed-report-v3.schema.json) for automation. These inspections do not issue certificates, save plans or start services. They take authority locks, so a long inspection can delay writes.
+
+- `diff` previews a full apply of the registered configuration. Select one project, or omit the ID for a single-project CA. Add `--require-external-tls` to preview a gated plan. `--deployment ID` filters destination rows and counts. Certificate decisions and approval scope remain project-wide. A full apply publishes a new file generation even when all certificates are reusable. Compose `converge` lists services selected for Compose up. Docker decides which containers to replace. `detach` leaves old services running. When Compose information is unavailable, check `diff.unknown` before proceeding, even on exit 0.
+- `doctor` checks the public CA, recorded trust locations, registration, certificate decisions, saved artifacts, published file generations, Compose configuration and container readiness, and pending plans including external proofs. Use `--all` or `--project ID`. Pending deployments report recovery or approval status separately from normal renewal decisions. Each issue has a `next_command` argument array for review. Exit 0 means no issues detected. Exit 1 with `action_required` means review the findings. This does not test live TLS endpoints or signing-key availability.
+- `status` accepts `--project ID` and/or `--deployment ID` to filter active destinations. Query a saved plan separately with `--plan ID`. For v6 manifests the default destination ID is `default`.
+
 ### Managed state and history (v3.5)
 
 Independent renewal reads each project's snapshot under its project lock. Publication rechecks the latest index, writes only changed snapshots and atomically replaces the index. Existing v3 state works without migration. Full reports still include every project.

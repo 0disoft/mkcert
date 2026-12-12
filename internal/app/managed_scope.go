@@ -128,7 +128,7 @@ func (s managedStore) lockProject(ctx context.Context, id string) (func(), error
 
 func (s managedStore) checkScope(c managedCommand, a managed.Authority) error {
 	switch c.action {
-	case "status", "export-ca", "prune", "init":
+	case "diff", "status", "export-ca", "prune", "init":
 		return nil
 	case "register", "unregister":
 		return nil

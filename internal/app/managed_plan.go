@@ -241,23 +241,28 @@ func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand,
 		return input, err
 	}
 	if input.composeFile != "" {
-		name := ""
-		if p.Previous != nil {
-			name = p.Previous.ComposeName
-		}
-		compose, config, err := managedComposeConfig(ctx, run, input.composeFile, name, p.Timeout)
-		if err != nil {
-			return input, err
-		}
-		if err := validateManagedServices(input, config); err != nil {
-			return input, err
-		}
-		if err := s.checkComposeName(state, project, compose.name); err != nil {
-			return input, err
-		}
-		p.ComposeFile, p.ComposeName, p.ComposeDigest = input.composeFile, compose.name, compose.revision
+		_, _, err = s.bindCompose(ctx, run, state, p, input)
 	}
-	return input, nil
+	return input, err
+}
+
+func (s managedStore) bindCompose(ctx context.Context, run composeCommand, state managed.Authority, p *managedPlan, input managedProjectInput) (projectCompose, managed.ComposeConfiguration, error) {
+	name := ""
+	if p.Previous != nil {
+		name = p.Previous.ComposeName
+	}
+	compose, config, err := managedComposeConfig(ctx, run, input.composeFile, name, p.Timeout)
+	if err != nil {
+		return compose, config, err
+	}
+	if err := validateManagedServices(input, config); err != nil {
+		return compose, config, err
+	}
+	if err := s.checkComposeName(state, p.Project, compose.name); err != nil {
+		return compose, config, err
+	}
+	p.ComposeFile, p.ComposeName, p.ComposeDigest = input.composeFile, compose.name, compose.revision
+	return compose, config, nil
 }
 
 func (p managedPlan) validateRetirement(state managed.Authority, input managedProjectInput) error {

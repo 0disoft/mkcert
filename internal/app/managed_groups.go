@@ -67,37 +67,49 @@ func (s managedStore) deploymentManifest(d managed.Deployment) (managed.Project,
 	return input.config, nil
 }
 
+func readyServices(containers []composeContainerStatus) map[string]bool {
+	ready := make(map[string]bool, len(containers))
+	for _, container := range containers {
+		wasReady, seen := ready[container.Service]
+		ready[container.Service] = (!seen || wasReady) && container.State == "running" && (container.Health == "" || container.Health == "healthy")
+	}
+	return ready
+}
+
 func (s managedStore) planComposeGroups(ctx context.Context, compose projectCompose, p *managedPlan, project managed.Project, cfg managed.ComposeConfiguration) error {
+	updated, err := s.assessComposeGroups(ctx, compose, p, project, cfg)
+	if err != nil || !updated {
+		return err
+	}
+	return s.savePlan(p)
+}
+
+func (s managedStore) assessComposeGroups(ctx context.Context, compose projectCompose, p *managedPlan, project managed.Project, cfg managed.ComposeConfiguration) (bool, error) {
 	d, previous := p.Deployment, p.rollbackDeployment()
 	if p.Parallel == 0 || previous == nil || (!previous.Converged && !p.OverlapReady) || previous.ComposeFile != d.ComposeFile ||
 		previous.ComposeName != d.ComposeName || previous.ComposeDigest != d.ComposeDigest {
-		return nil
+		return false, nil
 	}
 	oldProject, err := s.deploymentManifest(*previous)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !reflect.DeepEqual(project.Targets, oldProject.Targets) {
-		return nil
+		return false, nil
 	}
 	topology := project
 	topology.Checks = slices.Concat(project.Checks, oldProject.Checks)
 	components, ok := managed.ComposeComponents(topology, cfg)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, p.Timeout)
 	defer cancel()
 	containers, err := compose.containerStatuses(probeCtx, d.Services)
 	if err != nil {
-		return err
+		return false, err
 	}
-	ready := make(map[string]bool, len(d.Services))
-	for _, container := range containers {
-		wasReady, seen := ready[container.Service]
-		ready[container.Service] = (!seen || wasReady) && container.State == "running" &&
-			(container.Health == "" || container.Health == "healthy")
-	}
+	ready := readyServices(containers)
 	updated := !p.Grouped
 	groups := make(map[string]int, len(p.Groups))
 	for i, group := range p.Groups {
@@ -122,10 +134,7 @@ func (s managedStore) planComposeGroups(ctx context.Context, compose projectComp
 		}
 	}
 	p.Grouped = true
-	if updated {
-		return s.savePlan(p)
-	}
-	return nil
+	return updated, nil
 }
 
 func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCompose, cfg managed.ComposeConfiguration, p *managedPlan, project managed.Project, checks managedVerification, ca *x509.Certificate, report *managedReport) error {
