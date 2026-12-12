@@ -13,7 +13,7 @@ import (
 
 func rotationOutputs(t *testing.T, dirs ...string) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := canonicalManagedTestDir(t, t.TempDir())
 	root := filepath.Join(dir, "state")
 	v3OK(t, root, "init", "--ecdsa")
 	pub, err := generateManagedVerifier(filepath.Join(dir, "key"))
