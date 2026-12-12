@@ -108,6 +108,21 @@ func (s managedStore) fileOwner(project string) string {
 	}
 	return certificate.Fingerprint([]byte(ownerDir + "\x00" + project))
 }
+func (s managedStore) inspectNewFileTarget(dir, project string) error {
+	var m managedFileManifest
+	err := readCAState(filepath.Join(dir, managedFileManifestName), &m)
+	if errors.Is(err, os.ErrNotExist) {
+		return checkUnclaimedFileTarget(dir)
+	}
+	if err != nil {
+		return err
+	}
+	if m.Version != 1 || m.Project != project || m.Owner != s.fileOwner(project) {
+		return fmt.Errorf("file_target %q belongs to another project or managed authority", dir)
+	}
+	return nil
+}
+
 func checkUnclaimedFileTarget(dir string) error {
 	if _, err := os.Lstat(filepath.Join(dir, managedFileManifestName)); !errors.Is(err, os.ErrNotExist) {
 		return err

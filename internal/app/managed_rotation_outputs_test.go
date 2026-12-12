@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -64,4 +65,38 @@ func TestRotationConflictingOutputs(t *testing.T) {
 	if ready := v3OK(t, root, "rotation-plan").RotationPlan.Ready; ready != 2 {
 		t.Fatal(ready)
 	}
+}
+
+func TestRotationOccupiedOutput(t *testing.T) {
+	root := rotationOutputs(t, "local")
+	dir := filepath.Join(filepath.Dir(root), "local")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if ready := v3OK(t, root, "rotation-plan").RotationPlan.Ready; ready != 1 {
+		t.Fatal(ready)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "existing.txt"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertRotationBlocked(t, root, 1, "must be empty")
+}
+
+func TestRotationExistingManifest(t *testing.T) {
+	root := rotationOutputs(t, "local")
+	dir := filepath.Join(filepath.Dir(root), "local")
+	s, err := openManagedStore(root, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.updateFileManifest(dir, "alpha", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ready := v3OK(t, root, "rotation-plan").RotationPlan.Ready; ready != 1 {
+		t.Fatal(ready)
+	}
+	if err := writeCAState(filepath.Join(dir, managedFileManifestName), managedFileManifest{Version: 1, Project: "other", Owner: s.fileOwner("other"), Phase: "inactive"}); err != nil {
+		t.Fatal(err)
+	}
+	assertRotationBlocked(t, root, 1, "belongs to another")
 }

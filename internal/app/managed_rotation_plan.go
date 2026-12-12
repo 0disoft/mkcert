@@ -96,6 +96,15 @@ func (s managedStore) inspectRotation(ctx context.Context, a managed.Authority, 
 					row.Blockers = append(row.Blockers, check.Error())
 				}
 			}
+			if slot.Pending == "" {
+				for _, out := range input.fileOutputs() {
+					if fileView(slot.Deployment, out) == nil {
+						if err := s.inspectNewFileTarget(out.Directory, id); err != nil {
+							row.Blockers = append(row.Blockers, err.Error())
+						}
+					}
+				}
+			}
 			if d := slot.Deployment; d != nil && slot.Pending == "" {
 				if err := s.recoveryArtifact(d); err != nil {
 					row.Blockers = append(row.Blockers, err.Error())
