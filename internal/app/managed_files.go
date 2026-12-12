@@ -73,7 +73,6 @@ func (s managedStore) updateFileManifest(dir, project string, create bool, updat
 		return err
 	}
 	defer unlock()
-	owner := s.fileOwner(project)
 	path := filepath.Join(dir, managedFileManifestName)
 	var manifest managedFileManifest
 	if err := readCAState(path, &manifest); err != nil {
@@ -87,8 +86,8 @@ func (s managedStore) updateFileManifest(dir, project string, create bool, updat
 		if len(entries) != 1 || entries[0].Name() != ".mkcert.lock" {
 			return fmt.Errorf("file_target %q must be empty when first claimed", dir)
 		}
-		manifest = managedFileManifest{Version: 1, Project: project, Owner: owner, Phase: "inactive"}
-	} else if manifest.Version != 1 || manifest.Project != project || manifest.Owner != owner {
+		manifest = managedFileManifest{Version: 1, Project: project, Owner: s.fileOwner(project), Phase: "inactive"}
+	} else if !s.ownsFileManifest(&manifest, project) {
 		return fmt.Errorf("file_target %q belongs to another project or managed authority", dir)
 	} else if update == nil {
 		return nil
@@ -108,6 +107,37 @@ func (s managedStore) fileOwner(project string) string {
 	}
 	return certificate.Fingerprint([]byte(ownerDir + "\x00" + project))
 }
+
+func (s managedStore) ownsFileManifest(m *managedFileManifest, project string) bool {
+	return m.Version == 1 && m.Project == project && m.Owner == s.fileOwner(project)
+}
+
+func (s managedStore) matchesActiveFileManifest(m *managedFileManifest, project string, g *managedFileGeneration) bool {
+	return s.ownsFileManifest(m, project) && m.Phase == "active" && m.Staged == nil && reflect.DeepEqual(m.Active, g)
+}
+
+func matchesPendingGeneration(m *managedFileManifest, plan, phase string, g *managedFileGeneration) bool {
+	return m.Plan == plan && m.Phase == phase && reflect.DeepEqual(m.Staged, g)
+}
+
+func (s managedStore) inspectPublishedFile(id string, out managed.FileOutput, d *managed.Deployment) error {
+	if err := checkFileDirectory(out.Directory); err != nil {
+		return err
+	}
+	var m managedFileManifest
+	if err := readCAState(filepath.Join(out.Directory, managedFileManifestName), &m); err != nil {
+		return err
+	}
+	g, err := s.publishFileGeneration(out.Directory, fileView(d, out), false)
+	if err != nil {
+		return err
+	}
+	if !s.matchesActiveFileManifest(&m, id, g) {
+		return fmt.Errorf("active file manifest differs from deployment")
+	}
+	return nil
+}
+
 func (s managedStore) inspectNewFileTarget(dir, project string) error {
 	var m managedFileManifest
 	err := readCAState(filepath.Join(dir, managedFileManifestName), &m)
@@ -117,7 +147,7 @@ func (s managedStore) inspectNewFileTarget(dir, project string) error {
 	if err != nil {
 		return err
 	}
-	if m.Version != 1 || m.Project != project || m.Owner != s.fileOwner(project) {
+	if !s.ownsFileManifest(&m, project) {
 		return fmt.Errorf("file_target %q belongs to another project or managed authority", dir)
 	}
 	return nil
@@ -238,7 +268,7 @@ func (s managedStore) finalizeFileManifest(p *managedPlan, target *managed.Deplo
 		if m.Plan == p.ID && m.Phase == final && reflect.DeepEqual(m.Active, g) && m.Staged == nil {
 			return nil
 		}
-		if m.Plan != p.ID || m.Phase != phase || !reflect.DeepEqual(m.Staged, g) {
+		if !matchesPendingGeneration(m, p.ID, phase, g) {
 			return fmt.Errorf("file deployment manifest no longer matches plan %s", p.ID)
 		}
 		m.Phase, m.Active, m.Staged = final, g, nil

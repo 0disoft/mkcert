@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strings"
 
-	"filippo.io/mkcert/internal/certificate"
 	"filippo.io/mkcert/internal/fileio"
 	"filippo.io/mkcert/internal/managed"
 )
@@ -85,12 +84,8 @@ func (s managedStore) verifyMigration(a managed.Authority) error {
 			if err != nil {
 				return err
 			}
-			owner := s.ownerDir
-			if owner == "" {
-				owner = s.dir
-			}
 			view := fileView(d, out)
-			if m.Version != 1 || m.Project != id || m.Owner != certificate.Fingerprint([]byte(owner+"\x00"+id)) || m.Phase != "active" || m.Staged != nil || !reflect.DeepEqual(m.Active, fileGeneration(view)) {
+			if !s.matchesActiveFileManifest(&m, id, fileGeneration(view)) {
 				return fmt.Errorf("file manifest for %q does not match its active deployment", id)
 			}
 			if _, err := s.publishFileGeneration(out.Directory, view, false); err != nil {

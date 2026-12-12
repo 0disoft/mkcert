@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
-	"reflect"
 	"slices"
 	"time"
 
@@ -241,24 +239,6 @@ func (s managedStore) inspectProject(ctx context.Context, run composeCommand, a 
 		}
 	}
 	return row
-}
-
-func (s managedStore) inspectPublishedFile(id string, out managed.FileOutput, d *managed.Deployment) error {
-	if err := checkFileDirectory(out.Directory); err != nil {
-		return err
-	}
-	var m managedFileManifest
-	if err := readCAState(filepath.Join(out.Directory, managedFileManifestName), &m); err != nil {
-		return err
-	}
-	g, err := s.publishFileGeneration(out.Directory, fileView(d, out), false)
-	if err != nil {
-		return err
-	}
-	if m.Version != 1 || m.Project != id || m.Owner != s.fileOwner(id) || m.Phase != "active" || m.Staged != nil || !reflect.DeepEqual(m.Active, g) {
-		return fmt.Errorf("active file manifest differs from deployment")
-	}
-	return nil
 }
 
 var errComposeChanged = errors.New("Compose configuration changed")

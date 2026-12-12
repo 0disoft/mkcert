@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"time"
 
@@ -143,7 +142,7 @@ func (s managedStore) verifyStageDestination(ctx context.Context, run composeCom
 		if err != nil {
 			return err
 		}
-		if m.Version != 1 || m.Project != p.Project || m.Owner != s.fileOwner(p.Project) || m.Plan != p.ID || m.Phase != "staged" || !reflect.DeepEqual(m.Staged, generation) {
+		if !s.ownsFileManifest(&m, p.Project) || !matchesPendingGeneration(&m, p.ID, "staged", generation) {
 			return fmt.Errorf("staged file generation changed")
 		}
 	} else {
