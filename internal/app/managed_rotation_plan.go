@@ -63,6 +63,8 @@ func (s managedStore) inspectRotation(ctx context.Context, a managed.Authority, 
 	} else if a.Previous == "" && len(locations) > 0 {
 		result.Unconfirmed = append(result.Unconfirmed, "next_ca_trust")
 	}
+	claims := newResourceIndex(a)
+	proposed := make(map[string][]string)
 	for _, id := range a.ProjectIDs() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -76,6 +78,10 @@ func (s managedStore) inspectRotation(ctx context.Context, a managed.Authority, 
 		if err != nil {
 			row.Blockers = append(row.Blockers, err.Error())
 		} else {
+			proposed[id] = managedResources(managedPlan{Version: 3, Project: id, Outputs: input.fileOutputs()})
+			claim := claims.entries[id]
+			claim.resources = append(claim.resources, proposed[id]...)
+			claims.entries[id] = claim
 			row.Certificates = len(input.config.Certificates)
 			for _, check := range input.config.Checks {
 				if check.ClientTarget != "" {
@@ -107,13 +113,19 @@ func (s managedStore) inspectRotation(ctx context.Context, a managed.Authority, 
 		result.Certificates += row.Certificates
 		result.Dependencies += len(row.Dependencies)
 		result.External += row.External
+		result.Projects = append(result.Projects, row)
+	}
+	for i := range result.Projects {
+		row := &result.Projects[i]
+		if err := claims.checkClaims(row.ID, proposed[row.ID]); err != nil {
+			row.Blockers = append(row.Blockers, err.Error())
+		}
 		if len(row.Blockers) > 0 {
 			row.Status = "blocked"
 			result.Blocked++
 		} else {
 			result.Ready++
 		}
-		result.Projects = append(result.Projects, row)
 	}
 	if result.External > 0 {
 		result.Unconfirmed = append(result.Unconfirmed, "external_approval")

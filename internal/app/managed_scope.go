@@ -243,6 +243,10 @@ func (s managedStore) checkClaims(latest managed.Authority, project string, reso
 	if err := idx.refresh(s, latest); err != nil {
 		return err
 	}
+	return idx.checkClaims(project, resources)
+}
+
+func (idx *resourceIndex) checkClaims(project string, resources []string) error {
 	for id, claim := range idx.entries {
 		if id == project {
 			continue
