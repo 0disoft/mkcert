@@ -52,10 +52,10 @@ func loadManagedProject(path, caID string) (managedProjectInput, error) {
 
 func prepareManagedProject(config managed.Project, path, caID string) (managedProjectInput, error) {
 	input := managedProjectInput{config: config}
-	if config.Version != 8 && (config.Rollout != nil || config.Approval != nil) {
-		return input, managedManifestIssue("schema_version", "", fmt.Errorf("rollout and approval require schema_version 8"))
+	if config.Version != 8 && config.Version != 9 && (config.Rollout != nil || config.Approval != nil) {
+		return input, managedManifestIssue("schema_version", "", fmt.Errorf("rollout and approval require schema_version 8 or 9"))
 	}
-	if config.Version == 7 || config.Version == 8 {
+	if config.Version == 7 || config.Version == 8 || config.Version == 9 {
 		var err error
 		input, err = resolveDestinations(config, path)
 		if err != nil {
@@ -64,11 +64,11 @@ func prepareManagedProject(config managed.Project, path, caID string) (managedPr
 	} else {
 		for _, check := range config.Checks {
 			if check.Deployment != "" {
-				return managedProjectInput{}, managedManifestIssue("checks.deployment_id", check.ID, fmt.Errorf("deployment_id requires schema_version 7 or 8"))
+				return managedProjectInput{}, managedManifestIssue("checks.deployment_id", check.ID, fmt.Errorf("deployment_id requires schema_version 7, 8 or 9"))
 			}
 		}
 		if config.Deployments != nil {
-			return managedProjectInput{}, managedManifestIssue("deployments", "", fmt.Errorf("deployments requires schema_version 7 or 8"))
+			return managedProjectInput{}, managedManifestIssue("deployments", "", fmt.Errorf("deployments requires schema_version 7, 8 or 9"))
 		}
 	}
 	if p := input.config.Approval; p != nil {
@@ -100,7 +100,7 @@ func (input *managedProjectInput) resolvePaths(path, caID string) error {
 	config := input.config
 	var invalidField string
 	switch {
-	case config.Version != managed.ProjectSchema && config.Version != 7 && config.Version != 8:
+	case config.Version != managed.ProjectSchema && config.Version != 7 && config.Version != 8 && config.Version != 9:
 		invalidField = "schema_version"
 	case !managedID.MatchString(config.ID):
 		invalidField = "project_id"
@@ -110,7 +110,7 @@ func (input *managedProjectInput) resolvePaths(path, caID string) error {
 		invalidField = "certificates"
 	}
 	if invalidField != "" {
-		return managedManifestIssue(invalidField, "", fmt.Errorf("project requires schema_version 6, 7 or 8, a project ID, matching ca_id and certificates"))
+		return managedManifestIssue(invalidField, "", fmt.Errorf("project requires schema_version 6, 7, 8 or 9, a project ID, matching ca_id and certificates"))
 	}
 	var compose string
 	if config.Compose != "" {
@@ -336,7 +336,7 @@ func (s managedStore) register(ctx context.Context, run composeCommand, state *m
 		slot.Last = ""
 	}
 	if input.config.Version >= 7 && (state.Version != 3 || legacy != "") {
-		return fmt.Errorf("schema 7 or 8 requires v3 state and a native registration")
+		return fmt.Errorf("schema 7, 8 or 9 requires v3 state and a native registration")
 	}
 	if err := s.checkOutputs(input, slot.Deployment); err != nil {
 		return err

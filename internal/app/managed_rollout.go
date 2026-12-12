@@ -31,7 +31,7 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 	}
 	cfg := input.config
 	if cfg.Version < 7 || len(cfg.Deployments) < 2 {
-		return fmt.Errorf("progressive rollout requires multiple v7 or v8 deployments")
+		return fmt.Errorf("progressive rollout requires multiple v7, v8 or v9 deployments")
 	}
 	if id != "" && !slices.ContainsFunc(cfg.Deployments, func(d managed.Destination) bool { return d.ID == id }) {
 		return fmt.Errorf("unknown deployment %q", id)

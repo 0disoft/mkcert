@@ -329,21 +329,9 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	report.Project = p.Project
 	defer func() { report.Phase = p.Phase }()
 
-	if state.Version == 3 && p.Version != 3 && !(p.matchesActiveDeployment(*state) && (action == "rollback" || p.Phase == "reverting" || p.Phase == "reverted")) {
-		return fmt.Errorf("create a new v3 plan")
-	}
-	pending, lastPlan := p.reservation(*state)
-	if pending != "" && pending != p.ID {
-		return fmt.Errorf("plan %s must finish before running %s", pending, p.ID)
-	}
-	if p.Project != "" && state.LookupProject(p.Project).Registration.ID == "" {
-		return fmt.Errorf("the managed project for this plan is unavailable")
-	}
-	decision := transition.State{
-		Kind: p.Kind, Phase: p.Phase, Action: action, Reserved: pending == p.ID,
-		Last: pending == "" && lastPlan == p.ID, Active: pending == "" && p.matchesActiveDeployment(*state),
-		Current: p.currentFor(*state) && p.Current == state.Current, RetirementChanged: state.Revision != p.Revision+1,
-		V3: p.Version == 3, Progressive: p.Rollout != nil, Policy: p.Policy != nil, Targeted: deployment != "",
+	decision, err := p.recoveryDecision(*state, action, deployment)
+	if err != nil {
+		return err
 	}
 	step, err := decision.Next()
 	if deployment != "" && err != nil {
@@ -628,4 +616,23 @@ func writeNewManagedFile(output fileio.Output) error {
 		return err
 	}
 	return fileio.WriteFiles([]fileio.Output{output})
+}
+
+func (p managedPlan) recoveryDecision(state managed.Authority, action, deployment string) (transition.State, error) {
+	if state.Version == 3 && p.Version != 3 && !(p.matchesActiveDeployment(state) && (action == "rollback" || p.Phase == "reverting" || p.Phase == "reverted")) {
+		return transition.State{}, fmt.Errorf("create a new v3 plan")
+	}
+	pending, lastPlan := p.reservation(state)
+	if pending != "" && pending != p.ID {
+		return transition.State{}, fmt.Errorf("plan %s must finish before running %s", pending, p.ID)
+	}
+	if p.Project != "" && state.LookupProject(p.Project).Registration.ID == "" {
+		return transition.State{}, fmt.Errorf("the managed project for this plan is unavailable")
+	}
+	return transition.State{
+		Kind: p.Kind, Phase: p.Phase, Action: action, Reserved: pending == p.ID,
+		Last: pending == "" && lastPlan == p.ID, Active: pending == "" && p.matchesActiveDeployment(state),
+		Current: p.currentFor(state) && p.Current == state.Current, RetirementChanged: state.Revision != p.Revision+1,
+		V3: p.Version == 3, Progressive: p.Rollout != nil, Policy: p.Policy != nil, Targeted: deployment != "",
+	}, nil
 }

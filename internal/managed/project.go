@@ -10,11 +10,19 @@ type RolloutPolicy struct {
 	Stages    []Stage `json:"stages"`
 	OnFailure string  `json:"on_failure"`
 }
+type ObservationPolicy struct {
+	Duration                   string `json:"duration"`
+	Interval                   string `json:"interval"`
+	MinimumSuccesses           int    `json:"minimum_successes"`
+	MaximumConsecutiveFailures int    `json:"maximum_consecutive_failures"`
+}
+
 type Stage struct {
-	ID                     string   `json:"id"`
-	Deployments            []string `json:"deployments"`
-	RequirePreviousHealthy bool     `json:"require_previous_healthy,omitempty"`
-	Observe                string   `json:"observe,omitempty"`
+	Observation            *ObservationPolicy `json:"observation,omitempty"`
+	ID                     string             `json:"id"`
+	Deployments            []string           `json:"deployments"`
+	RequirePreviousHealthy bool               `json:"require_previous_healthy,omitempty"`
+	Observe                string             `json:"observe,omitempty"`
 }
 type ApprovalPolicy struct {
 	Required []string        `json:"required,omitempty"`

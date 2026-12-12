@@ -90,6 +90,32 @@ func (c managedCommand) writeReport(out io.Writer, r managedReport) error {
 		}
 	}
 	switch {
+	case v.Diff != nil && v.Diff.Recovery != nil:
+		d := v.Diff
+		recovery := d.Recovery
+		fmt.Fprintf(w, "Plan %s  %s  scope %s  affected %d  invalidates evidence: %t\n", v.PlanID, recovery.Operation, recovery.Scope, d.Affected, recovery.InvalidatesEvidence)
+		fmt.Fprintln(w, "Required artifacts:", recovery.ArtifactStatus)
+		if len(recovery.StageRollback) > 0 {
+			fmt.Fprintln(w, "Stage-only rollback:", strings.Join(recovery.StageRollback, ", "))
+		}
+		if recovery.Previous != nil {
+			fmt.Fprintln(w, "Previous generation:", recovery.Previous.Artifact)
+		}
+		if recovery.Candidate != nil {
+			fmt.Fprintln(w, "Candidate generation:", recovery.Candidate.Artifact)
+		}
+		if recovery.NextStage != "" {
+			fmt.Fprintln(w, "Next stage:", recovery.NextStage)
+		}
+		for _, blocker := range recovery.Blockers {
+			fmt.Fprintln(w, "Blocked:", blocker)
+		}
+		if table {
+			fmt.Fprintln(w, "DEPLOYMENT\tKIND\tPHASE\tACTION")
+			for _, row := range d.Deployments {
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", row.ID, row.Kind, row.Phase, row.Action)
+			}
+		}
 	case v.Diff != nil:
 		d := v.Diff
 		fmt.Fprintf(w, "Project %s  create %d  renew %d  reuse %d  affected %d  unknown %d\nExternal TLS required: %t  configured: %d\n", v.Project, d.Create, d.Renew, d.Reuse, d.Affected, d.Unknown, d.Required, len(d.ExternalChecks))

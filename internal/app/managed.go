@@ -21,6 +21,8 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	outstanding                                                   bool
+	proofDir, challengeDir, outDir                                string
 	persist, follow, dryRun                                       bool
 	limit                                                         int
 	since                                                         time.Duration
@@ -86,6 +88,10 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert managed "+c.action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
+	flags.BoolVar(&c.outstanding, "outstanding", false, "export only checks still needed by the approval policy")
+	flags.StringVar(&c.proofDir, "proof-dir", "", "directory of signed JSON proofs")
+	flags.StringVar(&c.challengeDir, "challenge-dir", "", "directory of JSON challenges")
+	flags.StringVar(&c.outDir, "out-dir", "", "batch output directory")
 	flags.BoolVar(&c.persist, "persist", false, "save checkpoints and replayable events")
 	flags.BoolVar(&c.follow, "follow", false, "wait for new events after replay")
 	flags.BoolVar(&c.dryRun, "dry-run", false, "preview the user service without installing it")
@@ -112,7 +118,9 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&c.legacy, "legacy", "", "original project for importing PEM pairs")
 	flags.StringVar(&c.source, "from-caroot", "", "legacy CA directory")
 	flags.StringVar(&c.out, "out", "", "new output file")
-	if c.action == "history" {
+	if c.action == "diff" {
+		flags.StringVar(&c.operation, "operation", "deploy", "deploy, resume or rollback")
+	} else if c.action == "history" {
 		flags.StringVar(&c.operation, "operation", "", "plan kind or latest execution action")
 	} else {
 		flags.StringVar(&c.operation, "operation", "deploy", "deploy or retire")
@@ -217,6 +225,32 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return err
 	}
 	switch c.action {
+	case "challenge":
+		if c.outstanding {
+			if c.outDir == "" || c.check != "" || c.out != "" {
+				return fmt.Errorf("--outstanding requires --out-dir without --check or --out")
+			}
+		} else if c.project == "" || c.check == "" || c.out == "" || c.outDir != "" {
+			return fmt.Errorf("challenge requires --project, --check and --out or --outstanding with --out-dir")
+		}
+	case "submit":
+		if (c.proof == "") == (c.proofDir == "") {
+			return fmt.Errorf("choose --proof or --proof-dir")
+		}
+	case "attest":
+		single := c.challenge != "" && c.out != "" && c.challengeDir == "" && c.outDir == ""
+		batch := c.challengeDir != "" && c.outDir != "" && c.challenge == "" && c.out == ""
+		if !single && !batch {
+			return fmt.Errorf("choose --challenge and --out or --challenge-dir and --out-dir")
+		}
+	case "diff":
+		if c.planID != "" {
+			if c.operation != "rollback" && c.operation != "resume" || c.project != "" || c.requireExternalTLS {
+				return fmt.Errorf("diff --plan requires --operation rollback or resume without --project or --require-external-tls")
+			}
+		} else if c.operation != "deploy" {
+			return fmt.Errorf("recovery diff requires --plan")
+		}
 	case "context":
 		switch c.verb {
 		case "set":
@@ -314,6 +348,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 }
 
 type managedReport struct {
+	Batch *evidenceSummary `json:"batch,omitempty"`
 	executionResult
 	Audit       *auditReport `json:"audit,omitempty"`
 	destination string
@@ -403,6 +438,9 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 		report.VerifierKey = key
 		return err
 	case "attest":
+		if c.challengeDir != "" {
+			return c.attestBatch(ctx, report)
+		}
 		return attestManagedChallenge(ctx, c.challenge, c.key, c.out, c.timeout, report)
 	}
 	if c.action == "migrate-project" {

@@ -15,12 +15,13 @@ import (
 )
 
 type stageRun struct {
-	Checks   []auditCheck `json:"checks,omitempty"`
-	ID       string       `json:"id"`
-	Status   string       `json:"status"`
-	Started  time.Time    `json:"started_at"`
-	Duration int64        `json:"duration_ms"`
-	Reason   string       `json:"reason_code,omitempty"`
+	Observation *observationResult `json:"observation,omitempty"`
+	Checks      []auditCheck       `json:"checks,omitempty"`
+	ID          string             `json:"id"`
+	Status      string             `json:"status"`
+	Started     time.Time          `json:"started_at"`
+	Duration    int64              `json:"duration_ms"`
+	Reason      string             `json:"reason_code,omitempty"`
 }
 
 func (s managedStore) runStages(ctx context.Context, run composeCommand, state *managed.Authority, p *managedPlan, cfg managed.Project, ca *x509.Certificate, report *managedReport, apply func(managed.Destination) error) error {
@@ -66,7 +67,10 @@ func (s managedStore) runStages(ctx context.Context, run composeCommand, state *
 			for _, id := range ids {
 				report.TLS, report.Node, report.Host = nil, nil, nil
 				err := s.verifyStageDestination(ctx, run, p, cfg, ca, destinations[id], report)
-				recordChecks()
+				// Keep repeated samples bounded in the recovery journal.
+				if attempt.Observation == nil {
+					recordChecks()
+				}
 				if err != nil {
 					return fmt.Errorf("verify %s: %w", id, err)
 				}
@@ -88,6 +92,11 @@ func (s managedStore) runStages(ctx context.Context, run composeCommand, state *
 					break
 				}
 			}
+		}
+		if err == nil && stage.Observation != nil {
+			reason = "observation_failed"
+			attempt.Observation = &observationResult{}
+			err = observeStage(ctx, *stage.Observation, attempt.Observation, func() error { return verify(stage.Deployments) })
 		}
 		if err == nil && stage.Observe != "" {
 			reason = "observation_failed"

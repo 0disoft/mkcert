@@ -26,7 +26,8 @@ func (p managedPlan) validPolicies() bool {
 	if p.Rollout == nil {
 		return false
 	}
-	cfg := managed.Project{Rollout: p.Policy}
+	// Stored plans bind the original project version through its manifest digest.
+	cfg := managed.Project{Version: 9, Rollout: p.Policy}
 	for _, id := range p.Deployment.DestinationIDs() {
 		cfg.Deployments = append(cfg.Deployments, managed.Destination{ID: id})
 	}
@@ -51,6 +52,14 @@ func validatePolicies(cfg managed.Project) error {
 				return invalid(stage.ID, "invalid stage, duplicate ID or missing predecessor")
 			}
 			ids[stage.ID] = true
+			if stage.Observation != nil {
+				if cfg.Version != 9 || stage.Observe != "" {
+					return invalid(stage.ID, "observation requires schema 9 and cannot be combined with observe")
+				}
+				if _, err := observationSchedule(*stage.Observation); err != nil {
+					return invalid(stage.ID, err.Error())
+				}
+			}
 			if stage.Observe != "" {
 				d, err := time.ParseDuration(stage.Observe)
 				if err != nil || d <= 0 {

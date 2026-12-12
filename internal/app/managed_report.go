@@ -54,6 +54,7 @@ type managedSummary struct {
 	Needed    int `json:"renewal_needed"`
 }
 type managedResponse struct {
+	Batch *evidenceSummary `json:"batch,omitempty"`
 	executionResult
 	Audit  *auditReport    `json:"audit,omitempty"`
 	Diff   *deploymentDiff `json:"diff,omitempty"`
@@ -95,7 +96,7 @@ func (r managedReport) public() any {
 	if r.State != nil && r.State.Version == 1 && r.Action != "upgrade" {
 		return r
 	}
-	v := managedResponse{executionResult: r.executionResult, Audit: r.Audit, Diff: r.Diff, Doctor: r.Doctor, Version: 3, Operation: r.Action, Status: r.Reason, CA: r.CA, Project: r.Project, PlanID: r.PlanID, Phase: r.Phase, Reason: r.Reason, Detail: r.Detail, TLS: r.TLS, Node: r.Node, Host: r.Host, Trust: r.Trust, Projects: r.Projects, VerifierKey: r.VerifierKey, Validation: r.Validation, Prune: r.Prune, Renewal: r.Renewal}
+	v := managedResponse{Batch: r.Batch, executionResult: r.executionResult, Audit: r.Audit, Diff: r.Diff, Doctor: r.Doctor, Version: 3, Operation: r.Action, Status: r.Reason, CA: r.CA, Project: r.Project, PlanID: r.PlanID, Phase: r.Phase, Reason: r.Reason, Detail: r.Detail, TLS: r.TLS, Node: r.Node, Host: r.Host, Trust: r.Trust, Projects: r.Projects, VerifierKey: r.VerifierKey, Validation: r.Validation, Prune: r.Prune, Renewal: r.Renewal}
 	if a := r.State; a != nil {
 		av := &authorityView{Current: a.Current, Next: a.Next, Previous: a.Previous, Epoch: a.Epoch, RegistryRevision: a.RegistryRevision, Pending: a.Pending, Projects: map[string]projectView{}}
 		for id, slot := range a.ProjectRegistry() {

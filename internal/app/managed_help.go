@@ -30,14 +30,14 @@ var managedCommands = []managedSpec{
 	{"watch", "state ca", "project all apply live interval once events persist timeout approval-timeout parallel require-external-tls", "Monitor v3 renewal windows. Only --apply issues and deploys certificates. --live checks active deployments without repairing drift."},
 	{"renew", "state ca", "project all independent rotation check apply resume-ready timeout parallel require-external-tls", "Choose --check, --apply or --resume-ready. Select --project ID or --all.\nUse --all --independent for --rotation or --resume-ready.\n--require-external-tls requires --apply."},
 	{"plan", "state ca", "project operation timeout parallel require-external-tls", "Plan a deployment or retirement. --project and --require-external-tls apply only to deploy."},
-	{"apply", "state ca plan", "deployment", "Apply a plan. Select a deployment for manual rollouts only. Schema 8 rollout policies run in declared order."},
+	{"apply", "state ca plan", "deployment", "Apply a plan. Select a deployment for manual rollouts only. Schema 8 and 9 rollout policies run in declared order."},
 	{"resume", "state ca plan", "deployment", "Continue an interrupted plan or verify submitted approvals."},
 	{"rollback", "state ca plan", "deployment group", "Restore a plan, a staged --deployment or a failed --group. Choose at most one selector."},
 	{"verifier-keygen", "out", "", "Create a verifier key and report its public key."},
-	{"challenge", "state ca plan project check out", "", "Create a challenge for an external TLS check."},
-	{"attest", "challenge key out", "timeout", "Observe a TLS server and sign a proof offline."},
-	{"submit", "state ca plan proof", "", "Validate and record a signed TLS proof."},
-	{"diff", "state ca", "project deployment timeout require-external-tls format", "Preview a full deployment without saving a plan. Compose uses config and ps only."},
+	{"challenge", "state ca plan", "project check out outstanding out-dir", "Use --project ID --check ID --out FILE or --outstanding --out-dir DIR."},
+	{"attest", "key", "challenge out challenge-dir out-dir timeout", "Use --challenge FILE --out FILE or --challenge-dir DIR --out-dir DIR for matching challenges."},
+	{"submit", "state ca plan", "proof proof-dir", "Use --proof FILE or --proof-dir DIR. Validate every proof before saving."},
+	{"diff", "state ca", "project deployment timeout require-external-tls format plan operation", "Preview a deployment or use --plan ID --operation resume|rollback for a read-only recovery preview."},
 	{"doctor", "state ca", "all project format timeout", "Inspect recorded trust, projects, deployments and approvals. Select --all or --project ID."},
 	{"history", "state ca", "project limit since operation status cursor", "List retained managed plans, optionally scoped to a project."},
 	{"inspect", "state ca plan", "", "Inspect a retained plan and its deployment audit."},
@@ -85,7 +85,7 @@ func (s managedSpec) synopsis() string {
 			label += " NAME"
 		case "certificate":
 			label += " ID"
-		case "state", "from-caroot", "directory":
+		case "state", "from-caroot", "directory", "proof-dir", "challenge-dir", "out-dir":
 			label += " DIR"
 		case "ca", "project", "plan", "group", "deployment":
 			label += " ID"
@@ -116,7 +116,11 @@ func (s managedSpec) synopsis() string {
 		case "generation":
 			label += " current|next"
 		case "operation":
-			label += " deploy|retire"
+			if s.name == "diff" {
+				label += " deploy|resume|rollback"
+			} else {
+				label += " deploy|retire"
+			}
 			if s.name == "history" {
 				label += "|apply|resume|rollback"
 			}

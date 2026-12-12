@@ -67,6 +67,17 @@
     "validation": {
       "type": "object"
     },
+    "batch": {
+      "type": "object",
+      "required": ["created", "reused", "accepted", "skipped"],
+      "properties": {
+        "created": {"type": "integer", "minimum": 0},
+        "reused": {"type": "integer", "minimum": 0},
+        "accepted": {"type": "integer", "minimum": 0},
+        "skipped": {"type": "integer", "minimum": 0},
+        "approvals": {"type": "object"}
+      }
+    },
     "diff": { "$ref": "#/definitions/diff" },
     "doctor": { "$ref": "#/definitions/doctor" },
     "audit": {
@@ -138,7 +149,17 @@
           "started_at": {"type": "string", "format": "date-time"},
           "duration_ms": {"type": "integer", "minimum": 0},
           "reason_code": {"type": "string"},
-          "checks": {"type": "array"}
+          "checks": {"type": "array"},
+          "observation": {
+            "type": "object",
+            "required": ["successes", "failures", "missed", "longest_failure_run"],
+            "properties": {
+              "successes": {"type": "integer", "minimum": 0},
+              "failures": {"type": "integer", "minimum": 0},
+              "missed": {"type": "integer", "minimum": 0},
+              "longest_failure_run": {"type": "integer", "minimum": 0}
+            }
+          }
         }
       }
     },
@@ -211,10 +232,24 @@
             "properties": {
               "deployment_id": {"type": "string"},
               "kind": {"enum": ["file", "compose"]},
-              "action": {"enum": ["create", "update", "converge", "unchanged", "unknown", "detach"]},
+              "phase": {"type": "string"},
+              "action": {"enum": ["create", "update", "converge", "unchanged", "unknown", "detach", "restore_previous", "deactivate", "restore_base", "verify", "finish_restore", "apply", "finalize"]},
               "services": {"type": "array", "items": {"type": "string"}},
               "detail": {"type": "string"}
             }
+          }
+        },
+        "recovery": {
+          "type": "object",
+          "required": ["operation", "scope", "artifact_status", "invalidates_evidence"],
+          "properties": {
+            "operation": {"enum": ["rollback", "resume"]},
+            "scope": {"enum": ["plan", "deployment"]},
+            "artifact_status": {"enum": ["available", "unavailable", "not_required"]},
+            "invalidates_evidence": {"type": "boolean"},
+            "next_stage": {"type": "string"},
+            "stage_rollback": {"type": "array", "items": {"type": "string"}},
+            "blockers": {"type": "array", "items": {"type": "string"}}
           }
         },
         "configuration_changed": {"type": "boolean"},

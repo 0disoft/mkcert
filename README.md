@@ -344,6 +344,37 @@ An `approval` policy automatically gates deployment, including `renew --apply` a
 
 `history` lists retained plans, including retired projects. `inspect` selects one plan. In `audit.plans`, compare previous and candidate fingerprints alongside the phase, stage results, proof status and execution timings. A rolled-back candidate may no longer be live. Timing starts with operations run by v3.8. Older records omit unknown values. History pruning removes execution records with their plan.
 
+### Sampled observation, batch approval and recovery previews (v3.12)
+
+For repeated checks, select [schema 9](schema/mkcert-project-v9.schema.json) and use this stage in `rollout.stages`. Keep v8 `observe` for one check at the end. Choose only one of the two fields per stage.
+
+```json
+{
+  "id": "canary",
+  "deployments": ["local"],
+  "observation": {
+    "duration": "60s",
+    "interval": "5s",
+    "minimum_successes": 10,
+    "maximum_consecutive_failures": 2
+  }
+}
+```
+
+The initial deployment check runs separately. This example samples the stage 12 times, starting at 5 seconds. Each sample checks the deployed files or Compose state and configured local probes. The last sample falls at the duration boundary, even for a partial interval. A missed interval counts as a failure. The third consecutive failure or an unreachable minimum triggers the existing failure policy. The consecutive failure allowance defaults to zero. Use a positive interval no longer than the duration, with at most 10,000 samples. An interrupted window restarts in full on resume. Inspect `plan.stage_runs[].observation` for counts.
+
+```sh
+mkcert managed challenge --state STATE --ca dev --plan PLAN_ID --outstanding --out-dir challenges
+mkcert managed attest --challenge-dir challenges --key verifier.key --out-dir proofs
+mkcert managed submit --state STATE --ca dev --plan PLAN_ID --proof-dir proofs
+mkcert managed diff --state STATE --ca dev --plan PLAN_ID --operation resume --format table
+mkcert managed diff --state STATE --ca dev --plan PLAN_ID --operation rollback --format table
+```
+
+- Use dedicated directories per plan. Transfer challenges to the verifier hosts and return the signed JSON files. Run `attest` once per verifier key on its own host. It skips challenges for other keys. Keep private keys on the verifier hosts. The existing single-file commands still work.
+- `--outstanding` reuses unexpired challenges and excludes satisfied checks. Each challenge lasts 15 minutes. Use fresh output directories when replacing expired challenges. Differing files are never overwritten. Submission validates the entire directory before saving and accepts exact duplicates without counting them twice. Check `batch.approvals` for remaining requirements. Run `managed resume --state STATE --ca dev --plan PLAN_ID` when ready.
+- Recovery previews apply to deployment plans. They inspect saved state and local artifacts without contacting live services or modifying the plan. See `diff.recovery` for artifact status, blockers, approval impact and stage compensation. `--deployment ID` selects a manual rollout target where allowed. A full rollback includes earlier stages. Live checks still run during execution.
+
 ### Execution history (v3.10)
 
 ```sh

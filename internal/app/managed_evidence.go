@@ -144,6 +144,31 @@ func attestManagedChallenge(ctx context.Context, challengePath, keyPath, out str
 	if err := readCAState(challengePath, &c); err != nil {
 		return err
 	}
+	signer, err := loadVerifier(keyPath)
+	if err != nil {
+		return err
+	}
+	var proof managedExternalProof
+	if err := signObservation(ctx, c, signer, timeout, &proof); err != nil {
+		return err
+	}
+	report.CA, report.Project, report.PlanID = c.Authority, c.Project, c.Plan
+	return writeManagedEvidenceFile(out, proof, 0644)
+}
+
+func loadVerifier(keyPath string) (ed25519.PrivateKey, error) {
+	var secret managedVerifierSecret
+	if err := readCAState(keyPath, &secret); err != nil {
+		return nil, err
+	}
+	if secret.Version != 1 || len(secret.Seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("invalid Ed25519 verifier private key file")
+	}
+	return ed25519.NewKeyFromSeed(secret.Seed), nil
+
+}
+
+func signObservation(ctx context.Context, c managedChallenge, signer ed25519.PrivateKey, timeout time.Duration, proof *managedExternalProof) error {
 	if !c.validAt(time.Now()) {
 		return fmt.Errorf("external TLS challenge is invalid, expired or not yet valid")
 	}
@@ -151,14 +176,6 @@ func attestManagedChallenge(ctx context.Context, challengePath, keyPath, out str
 	if err != nil {
 		return err
 	}
-	var secret managedVerifierSecret
-	if err := readCAState(keyPath, &secret); err != nil {
-		return err
-	}
-	if secret.Version != 1 || len(secret.Seed) != ed25519.SeedSize {
-		return fmt.Errorf("invalid Ed25519 verifier private key file")
-	}
-	signer := ed25519.NewKeyFromSeed(secret.Seed)
 	if !key.Equal(signer.Public()) {
 		return fmt.Errorf("private key does not match the challenge's enrolled verifier")
 	}
@@ -194,8 +211,9 @@ func attestManagedChallenge(ctx context.Context, challengePath, keyPath, out str
 	if err != nil {
 		return err
 	}
-	report.CA, report.Project, report.PlanID = c.Authority, c.Project, c.Plan
-	return writeManagedEvidenceFile(out, managedExternalProof{Observation: observation, Signature: ed25519.Sign(signer, message)}, 0644)
+
+	*proof = managedExternalProof{Observation: observation, Signature: ed25519.Sign(signer, message)}
+	return nil
 }
 
 func (s managedStore) handleExternalEvidence(state managed.Authority, c managedCommand, report *managedReport) error {
@@ -207,6 +225,9 @@ func (s managedStore) handleExternalEvidence(state managed.Authority, c managedC
 	scopes, err := p.externalEvidenceScopes(state)
 	if err != nil {
 		return err
+	}
+	if c.outstanding || c.proofDir != "" {
+		return s.evidenceBatch(state, c, p, scopes, report)
 	}
 	project, checkID := c.project, c.check
 	var proof managedExternalProof
@@ -220,21 +241,11 @@ func (s managedStore) handleExternalEvidence(state managed.Authority, c managedC
 	if scopeIndex == -1 {
 		return fmt.Errorf("project %q is outside the %s plan", project, p.Kind)
 	}
-	scope := scopes[scopeIndex]
-	if p.Version == 3 && p.Kind == "retire" {
-		scope.ProjectRevision = state.LookupProject(project).Revision
-	}
-	input, err := s.checkedPlanProject(state, scope)
+	target, err := s.evidenceTarget(state, p, scopes[scopeIndex])
 	if err != nil {
 		return err
 	}
-	deployment := p.Deployment
-	if p.Kind == "retire" {
-		if err := scope.validateRetirement(state, input); err != nil {
-			return err
-		}
-		deployment = state.LookupProject(project).Deployment
-	}
+	input := target.input
 	i := slices.IndexFunc(input.config.Checks, func(check managed.Check) bool { return check.ID == checkID && check.Kind == "external_tls" })
 	if i == -1 {
 		return fmt.Errorf("external TLS check %q is outside the %s plan", checkID, p.Kind)
@@ -247,26 +258,9 @@ func (s managedStore) handleExternalEvidence(state managed.Authority, c managedC
 	now := time.Now().UTC()
 	report.Project = project
 	if c.action == "challenge" {
-		ca, err := s.certificate(p.Current, false)
+		challenge, err := s.issueChallenge(state, p, target, check, now)
 		if err != nil {
 			return err
-		}
-		parsed, err := prepareProjectTLSEndpoints(projectEndpointList{{Address: check.Address, ServerName: check.ServerName}})
-		if err != nil {
-			return err
-		}
-		version, operation := p.externalEvidencePurpose()
-		challenge := managedChallenge{
-			Version: version, Operation: operation, Authority: state.ID, Plan: p.ID, Revision: p.Revision, Project: project,
-			Digest: scope.Digest, Artifact: deployment.Artifact, Check: checkID, Nonce: newOperationID(),
-			Address: parsed[0].Address, ServerName: parsed[0].Name, Key: check.VerifierKey, CA: p.Current,
-			Leaf: deployment.Leaves[check.Certificate], Root: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})),
-			Issued: now, Expires: now.Add(managedChallengeLifetime),
-		}
-		if p.Version == 3 {
-			challenge.Epoch = p.Epoch
-			challenge.ProjectRevision = state.LookupProject(project).Revision
-			challenge.DeploymentID = check.DeploymentID()
 		}
 		if err := writeManagedEvidenceFile(c.out, challenge, 0644); err != nil {
 			return err
@@ -274,15 +268,10 @@ func (s managedStore) handleExternalEvidence(state managed.Authority, c managedC
 		p.Evidence[id] = managedExternalEvidence{Challenge: challenge}
 		return s.savePlan(&p)
 	}
-	stored := p.Evidence[id]
-	if accepted := stored.Proof; accepted != nil && !bytes.Equal(accepted.Signature, proof.Signature) {
-		return fmt.Errorf("external TLS challenge for %s/%s has already been used; issue a fresh challenge", project, checkID)
-	}
-	stored.Proof = &proof
-	if err := validateExternalEvidence(stored, p, scope, check, *deployment, state.ID, now); err != nil {
+	_, err = acceptProof(p, target, check, state.ID, proof, now)
+	if err != nil {
 		return err
 	}
-	p.Evidence[id] = stored
 	return s.savePlan(&p)
 }
 
@@ -325,11 +314,15 @@ func validateExternalEvidence(entry managedExternalEvidence, p, scope managedPla
 		c.CA != p.Current || c.Key != check.VerifierKey {
 		return fmt.Errorf("external TLS proof for %s/%s is missing, expired or outside the current %s scope", scope.Project, check.ID, p.Kind)
 	}
-	o := entry.Proof.Observation
+	return verifySignedObservation(c, *entry.Proof, now)
+}
+
+func verifySignedObservation(c managedChallenge, proof managedExternalProof, now time.Time) error {
+	o := proof.Observation
 	if o.Challenge != c || o.Leaf != c.Leaf ||
 		o.At.Before(c.Issued.Add(-time.Minute)) || !o.At.Before(c.Expires) ||
 		o.At.After(now.Add(time.Minute)) {
-		return fmt.Errorf("external TLS proof for %s/%s does not match the current challenge", scope.Project, check.ID)
+		return fmt.Errorf("external TLS proof for %s/%s does not match the current challenge", c.Project, c.Check)
 	}
 	key, err := decodeManagedVerifier(c.Key)
 	if err != nil {
@@ -339,8 +332,8 @@ func validateExternalEvidence(entry managedExternalEvidence, p, scope managedPla
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(key, message, entry.Proof.Signature) {
-		return fmt.Errorf("external TLS signature for %s/%s is invalid", scope.Project, check.ID)
+	if !ed25519.Verify(key, message, proof.Signature) {
+		return fmt.Errorf("external TLS signature for %s/%s is invalid", c.Project, c.Check)
 	}
 	return nil
 }
@@ -427,8 +420,16 @@ func assessProofs(p, scope managedPlan, cfg managed.Project, d managed.Deploymen
 	}
 	if p.Kind == "retire" && cfg.Approval != nil {
 		// A quorum cannot substitute for coverage of a different certificate.
+		all := cfg.Checks
 		cfg.Checks = slices.DeleteFunc(slices.Clone(cfg.Checks), func(c managed.Check) bool { return invalid[c.ID] != nil })
 		if err := (managedProjectInput{config: cfg}).retirementCoverage(); err != nil {
+			for _, check := range all {
+				if invalid[check.ID] != nil && !slices.ContainsFunc(cfg.Checks, func(other managed.Check) bool {
+					return (other.Kind == "tls" || other.Kind == "external_tls") && (other.Certificate == check.Certificate || other.ClientCertificate != nil && *other.ClientCertificate == check.Certificate)
+				}) {
+					a.Outstanding = append(a.Outstanding, check.ID)
+				}
+			}
 			return a, err
 		}
 	}
@@ -469,4 +470,73 @@ func (s managedStore) requireExternalProofs(state managed.Authority, p managedPl
 		return fmt.Errorf("external TLS proof expired during retirement verification")
 	}
 	return nil
+}
+
+type evidenceTarget struct {
+	scope      managedPlan
+	input      managedProjectInput
+	deployment *managed.Deployment
+}
+
+func (s managedStore) evidenceTarget(state managed.Authority, p, scope managedPlan) (evidenceTarget, error) {
+	project := scope.Project
+	if p.Version == 3 && p.Kind == "retire" {
+		scope.ProjectRevision = state.LookupProject(project).Revision
+	}
+	input, err := s.checkedPlanProject(state, scope)
+	if err != nil {
+		return evidenceTarget{}, err
+	}
+	deployment := p.Deployment
+	if p.Kind == "retire" {
+		if err := scope.validateRetirement(state, input); err != nil {
+			return evidenceTarget{}, err
+		}
+		deployment = state.LookupProject(project).Deployment
+	}
+
+	return evidenceTarget{scope, input, deployment}, nil
+}
+
+func (s managedStore) issueChallenge(state managed.Authority, p managedPlan, t evidenceTarget, check managed.Check, now time.Time) (managedChallenge, error) {
+	scope, deployment, project := t.scope, t.deployment, t.scope.Project
+	ca, err := s.certificate(p.Current, false)
+	if err != nil {
+		return managedChallenge{}, err
+	}
+	parsed, err := prepareProjectTLSEndpoints(projectEndpointList{{Address: check.Address, ServerName: check.ServerName}})
+	if err != nil {
+		return managedChallenge{}, err
+	}
+	version, operation := p.externalEvidencePurpose()
+	challenge := managedChallenge{
+		Version: version, Operation: operation, Authority: state.ID, Plan: p.ID, Revision: p.Revision, Project: project,
+		Digest: scope.Digest, Artifact: deployment.Artifact, Check: check.ID, Nonce: newOperationID(),
+		Address: parsed[0].Address, ServerName: parsed[0].Name, Key: check.VerifierKey, CA: p.Current,
+		Leaf: deployment.Leaves[check.Certificate], Root: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})),
+		Issued: now, Expires: now.Add(managedChallengeLifetime),
+	}
+	if p.Version == 3 {
+		challenge.Epoch = p.Epoch
+		challenge.ProjectRevision = state.LookupProject(project).Revision
+		challenge.DeploymentID = check.DeploymentID()
+	}
+
+	return challenge, nil
+}
+
+func acceptProof(p managedPlan, t evidenceTarget, check managed.Check, authority string, proof managedExternalProof, now time.Time) (bool, error) {
+	scope, deployment, project, checkID := t.scope, t.deployment, t.scope.Project, check.ID
+	id := project + "/" + checkID
+	stored := p.Evidence[id]
+	if accepted := stored.Proof; accepted != nil && !bytes.Equal(accepted.Signature, proof.Signature) {
+		return false, fmt.Errorf("external TLS challenge for %s/%s has already been used; issue a fresh challenge", project, checkID)
+	}
+	duplicate := stored.Proof != nil
+	stored.Proof = &proof
+	if err := validateExternalEvidence(stored, p, scope, check, *deployment, authority, now); err != nil {
+		return false, err
+	}
+	p.Evidence[id] = stored
+	return !duplicate, nil
 }

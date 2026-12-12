@@ -11,6 +11,7 @@ import (
 )
 
 type deploymentDiff struct {
+	Recovery       *recoveryPreview            `json:"recovery,omitempty"`
 	Rollout        *managed.RolloutPolicy      `json:"rollout,omitempty"`
 	Approval       *managed.ApprovalPolicy     `json:"approval,omitempty"`
 	Changed        bool                        `json:"configuration_changed"`
@@ -26,6 +27,7 @@ type deploymentDiff struct {
 	Unknown        int                         `json:"unknown"`
 }
 type destinationChange struct {
+	Phase    string   `json:"phase,omitempty"`
 	ID       string   `json:"deployment_id"`
 	Kind     string   `json:"kind"`
 	Action   string   `json:"action"`
@@ -34,6 +36,9 @@ type destinationChange struct {
 }
 
 func (s managedStore) diff(ctx context.Context, run composeCommand, a managed.Authority, c managedCommand, r *managedReport) error {
+	if c.planID != "" {
+		return s.recoveryDiff(a, c, r)
+	}
 	id, err := selectManagedDeploymentProject(a.ProjectIDs(), c.project)
 	if err != nil {
 		return err

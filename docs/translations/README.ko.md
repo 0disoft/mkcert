@@ -344,6 +344,37 @@ mkcert managed inspect --state STATE --ca dev --plan PLAN_ID
 
 `history`는 등록을 해제한 프로젝트를 포함한 보존 계획을, `inspect`는 지정한 계획을 조회합니다. `audit.plans`에서 이전·후보 인증서 지문과 단계별 결과, 승인 상태, 실행 시간을 확인하세요. 롤백한 후보는 현재 사용 중인 인증서와 다를 수 있습니다. 실행 시간은 v3.8로 실행한 작업부터 기록하며 기존 이력에서 확인할 수 없는 값은 생략합니다. 이력을 정리하면 계획과 함께 실행 기록도 삭제합니다.
 
+### 주기적 관찰, 일괄 승인과 복구 미리보기 (v3.12)
+
+[스키마 9](../../schema/mkcert-project-v9.schema.json)를 선택하고 `rollout.stages`에 다음처럼 단계를 정의하세요. 종료 시점에 한 번만 검사하려면 기존 v8의 `observe`를 사용하세요. 한 단계에 두 필드를 함께 지정할 수 없습니다.
+
+```json
+{
+  "id": "canary",
+  "deployments": ["local"],
+  "observation": {
+    "duration": "60s",
+    "interval": "5s",
+    "minimum_successes": 10,
+    "maximum_consecutive_failures": 2
+  }
+}
+```
+
+최초 배포 검사는 별도로 실행합니다. 이 예시는 5초 후부터 총 12회 배포 파일 또는 Compose 상태와 설정된 로컬 검사를 확인합니다. 마지막 구간이 짧아도 종료 시점에 검사하고, 놓친 구간은 실패로 집계합니다. 연속 3회 실패하거나 남은 검사로 최소 성공 횟수에 도달할 수 없으면 기존 실패 정책을 실행합니다. 연속 실패 허용 횟수의 기본값은 0입니다. 검사 간격은 관찰 기간 이하의 양수로 지정하고 표본 수는 10,000개까지 허용합니다. 관찰 도중 프로세스가 중단되면 재개 시 해당 구간을 처음부터 다시 검사합니다. 결과는 `plan.stage_runs[].observation`에서 확인하세요.
+
+```sh
+mkcert managed challenge --state STATE --ca dev --plan PLAN_ID --outstanding --out-dir challenges
+mkcert managed attest --challenge-dir challenges --key verifier.key --out-dir proofs
+mkcert managed submit --state STATE --ca dev --plan PLAN_ID --proof-dir proofs
+mkcert managed diff --state STATE --ca dev --plan PLAN_ID --operation resume --format table
+mkcert managed diff --state STATE --ca dev --plan PLAN_ID --operation rollback --format table
+```
+
+- 계획마다 전용 디렉터리를 사용하세요. 검증 호스트로 챌린지를 전달하고 서명한 JSON 파일만 돌려받으세요. 각 호스트에서 검증자 키별로 `attest`를 실행하면 다른 키의 챌린지는 건너뜁니다. 개인키는 검증 호스트에 보관하세요. 단일 파일 명령도 그대로 지원합니다.
+- `--outstanding`은 충족한 검사를 제외하고 유효한 챌린지를 재사용합니다. 유효기간은 15분이며 만료 후 재발급할 때는 새 출력 디렉터리를 사용하세요. 내용이 다른 기존 파일은 덮어쓰지 않습니다. 제출 시 디렉터리 전체를 검증한 후 저장하며 동일한 증거는 중복 집계하지 않습니다. `batch.approvals`에서 남은 조건을 확인하고 준비가 되면 `managed resume --state STATE --ca dev --plan PLAN_ID`를 실행하세요.
+- 복구 미리보기는 배포 계획의 저장 상태와 로컬 산출물을 읽습니다. 실제 서비스에 접속하거나 계획을 수정하지 않습니다. `diff.recovery`에서 산출물 상태, 차단 사유, 승인 무효화 여부와 단계별 복귀 범위를 확인하세요. 수동 배포에서 허용되는 경우 `--deployment ID`로 한 대상을 지정할 수 있습니다. 전체 롤백은 앞 단계까지 포함합니다. 실제 복구 시에는 실시간 검사가 적용됩니다.
+
 ### 실행 이력 조회 (v3.10)
 
 ```sh
