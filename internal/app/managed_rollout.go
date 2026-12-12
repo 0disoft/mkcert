@@ -1,0 +1,226 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"slices"
+
+	"filippo.io/mkcert/internal/managed"
+)
+
+// A rollout owns one plan, reservation and candidate. Its targets may be
+// live at different times, but only a fully verified project can commit.
+func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, state *managed.Authority, p *managedPlan, action, id string, report *managedReport) error {
+	if !p.currentFor(*state) || p.Current != state.Current || p.OldCA != state.Previous {
+		return fmt.Errorf("rollout is stale")
+	}
+	if action == "rollback" {
+		if state.LookupProject(p.Project).Pending != p.ID || p.Rollout[id] == "" || p.Rollout[id] == "pending" {
+			return fmt.Errorf("deployment %q is not staged", id)
+		}
+		if p.Rollout[id] == "restored" {
+			return nil
+		}
+		// Any previous proofs predate this change to the live generation.
+		p.Phase, p.Evidence = "staged", nil
+		return s.restoreDestination(ctx, run, p, id, report)
+	}
+	input, err := s.checkedPlanProject(*state, *p)
+	if err != nil {
+		return err
+	}
+	cfg := input.config
+	if cfg.Version != 7 || len(cfg.Deployments) < 2 {
+		return fmt.Errorf("progressive rollout requires multiple v7 deployments")
+	}
+	if id != "" && !slices.ContainsFunc(cfg.Deployments, func(d managed.Destination) bool { return d.ID == id }) {
+		return fmt.Errorf("unknown deployment %q", id)
+	}
+	if p.needsOverlapTrust(cfg) {
+		return fmt.Errorf("mTLS overlap requires a whole-project deployment")
+	}
+	if p.Previous != nil && (p.Previous.ComposeFile != p.ComposeFile || p.Previous.ComposeID != input.composeID || p.Previous.ComposeName != p.ComposeName) {
+		return fmt.Errorf("changing Compose destinations requires a whole-project deployment")
+	}
+	for target, phase := range p.Rollout {
+		if phase == "restoring" {
+			return fmt.Errorf("finish rollback --deployment %s before advancing", target)
+		}
+	}
+	ca, err := s.deploymentCA(p.Current)
+	if err != nil {
+		return err
+	}
+	if state.LookupProject(p.Project).Pending != p.ID {
+		if err := s.reservePlan(state, p); err != nil {
+			return err
+		}
+	}
+	if p.Deployment == nil {
+		d, err := s.stageDeployment(p, input, ca)
+		if err != nil {
+			return err
+		}
+		p.Deployment, p.Phase = d, "staged"
+		p.Rollout = make(map[string]string, len(cfg.Deployments))
+		for _, dest := range cfg.Deployments {
+			p.Rollout[dest.ID] = "pending"
+		}
+		if err := s.savePlan(p); err != nil {
+			return err
+		}
+	}
+	d := p.Deployment
+	if d.Issuer != p.Current || d.ProjectDigest != input.digest || d.ComposeID != input.composeID || !reflect.DeepEqual(d.Outputs, input.outputs) {
+		return fmt.Errorf("rollout candidate differs from the planned destinations")
+	}
+	if err := s.verifyArtifact(*d, cfg, ca); err != nil {
+		return err
+	}
+	for _, dest := range cfg.Deployments {
+		if (id != "" && dest.ID != id) || p.Rollout[dest.ID] == "verified" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var compose projectCompose
+		var rendered managed.ComposeConfiguration
+		var out managed.FileOutput
+		if dest.Kind == "compose" {
+			compose, rendered, err = p.checkedCompose(ctx, run)
+			if err != nil {
+				return err
+			}
+		} else {
+			out, err = rolloutOutput(d, dest.ID)
+			if err != nil {
+				return err
+			}
+			if err := s.updateFileManifest(out.Directory, p.Project, true, nil); err != nil {
+				return err
+			}
+		}
+		p.Rollout[dest.ID] = "applying"
+		if err := s.savePlan(p); err != nil {
+			return err
+		}
+		if dest.Kind == "compose" {
+			err = s.convergeCompose(ctx, compose, *d, cfg.Targets, d.Services, p.Timeout)
+		} else {
+			scoped := *p
+			scoped.Deployment = fileView(d, out)
+			err = s.stageFileManifest(&scoped, scoped.Deployment, "staged")
+		}
+		if err == nil {
+			err = s.verifyManagedDeployment(ctx, compose, rendered, *d, cfg.DestinationChecks(dest.ID), ca, p.Timeout, report)
+		}
+		if err != nil {
+			return fmt.Errorf("deployment %q: %w", dest.ID, err)
+		}
+		p.Rollout[dest.ID] = "verified"
+		if err := s.savePlan(p); err != nil {
+			return err
+		}
+	}
+	for _, dest := range cfg.Deployments {
+		if p.Rollout[dest.ID] != "verified" {
+			return nil
+		}
+	}
+	// Run all checks together and use the normal proof and publication gates.
+	return s.applyPlan(ctx, run, state, p, report)
+}
+
+func rolloutOutput(d *managed.Deployment, id string) (managed.FileOutput, error) {
+	for _, out := range d.Outputs {
+		if out.ID == id {
+			return out, nil
+		}
+	}
+	return managed.FileOutput{}, fmt.Errorf("missing file deployment %q", id)
+}
+
+func (s managedStore) restoreRollout(ctx context.Context, run composeCommand, p *managedPlan, report *managedReport) error {
+	for _, id := range p.Deployment.DestinationIDs() {
+		switch p.Rollout[id] {
+		case "pending", "restored":
+			continue
+		}
+		if err := s.restoreDestination(ctx, run, p, id, report); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s managedStore) restoreDestination(ctx context.Context, run composeCommand, p *managedPlan, id string, report *managedReport) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	d, old := p.Deployment, p.Previous
+	p.Rollout[id] = "restoring"
+	if err := s.savePlan(p); err != nil {
+		return err
+	}
+	// Scope a copy to one destination. Keep all leaf pins and immutable
+	// artifacts for verification of the previous generation.
+	scoped := *p
+	candidate := *d
+	scoped.Deployment = &candidate
+	var previous managed.Deployment
+	if old != nil {
+		previous = *old
+		scoped.Previous = &previous
+	}
+	if id == d.ComposeID {
+		candidate.Outputs = nil
+		previous.Outputs = nil
+	} else {
+		out, err := rolloutOutput(d, id)
+		if err != nil {
+			return err
+		}
+		candidate.Outputs = []managed.FileOutput{out}
+		scoped.ComposeFile, candidate.ComposeFile, previous.ComposeFile = "", "", ""
+		if fileView(old, out) == nil {
+			scoped.Previous = nil
+		}
+	}
+	if err := s.restoreManagedDeployment(ctx, run, &scoped, id, report); err != nil {
+		return err
+	}
+	if id != d.ComposeID {
+		if err := s.publishOutputs(&scoped, scoped.Previous, "reverting", true); err != nil {
+			return err
+		}
+	}
+	p.Rollout[id] = "restored"
+	return s.savePlan(p)
+}
+
+func (p managedPlan) validRollout() bool {
+	if p.Rollout == nil {
+		return true
+	}
+	if p.Version != 3 || p.Kind != "deploy" || p.Deployment == nil || p.Grouped || p.Overlap != nil || len(p.Rollout) < 2 {
+		return false
+	}
+	ids := p.Deployment.DestinationIDs()
+	if len(ids) != len(p.Rollout) {
+		return false
+	}
+	for _, id := range ids {
+		switch p.Rollout[id] {
+		case "verified":
+		case "pending", "applying", "restoring", "restored":
+			if p.Phase != "staged" && p.Phase != "reverting" && p.Phase != "reverted" && p.Phase != "rolled_back" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}

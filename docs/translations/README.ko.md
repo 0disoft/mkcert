@@ -1,0 +1,490 @@
+# mkcert
+
+[English](../../README.md) | **한국어** | [Español](README.es.md) | [中文](README.zh.md) | [Français](README.fr.md) | [हिन्दी](README.hi.md)
+
+별도 설정 없이 로컬에서 신뢰하는 개발용 인증서를 간편하게 생성하는 도구입니다.
+
+이 저장소는 [FiloSottile/mkcert](https://github.com/FiloSottile/mkcert)의 [0disoft 포크](https://github.com/0disoft/mkcert)입니다 ([커밋 비교](https://github.com/0disoft/mkcert/compare/FiloSottile%3Amkcert%3Amaster...master)).
+
+```sh
+$ mkcert -install
+Created a new local CA 💥
+The local CA is now installed in the system trust store! ⚡️
+The local CA is now installed in the Firefox trust store (requires browser restart)! 🦊
+
+$ mkcert example.com "*.example.com" example.test localhost 127.0.0.1 ::1
+
+Created a new certificate valid for the following names 📜
+ - "example.com"
+ - "*.example.com"
+ - "example.test"
+ - "localhost"
+ - "127.0.0.1"
+ - "::1"
+
+The certificate is at "./example.com+5.pem" and the key at "./example.com+5-key.pem" ✅
+```
+
+<p align="center"><img width="498" alt="Chrome and Firefox screenshot" src="https://user-images.githubusercontent.com/1225294/51066373-96d4aa80-15be-11e9-91e2-f4e44a3a4458.png"></p>
+
+`mkcert -install`은 로컬 CA를 생성해 시스템과 브라우저 신뢰 저장소에 등록합니다. `mkcert NAME...`는 수동 OpenSSL 명령 없이 해당 CA로 서명된 리프 인증서를 발급합니다.
+
+> [!WARNING]
+> `rootCA-key.pem`을 절대 공유하지 마세요. 이 키를 가진 누구나 해당 머신이 신뢰하는 TLS 트래픽을 가로챌 수 있습니다.
+
+## 설치
+
+### macOS (Homebrew)
+
+SHA-256 검증을 거쳐 업스트림 `mkcert`와 함께 `mkcert-0disoft`를 설치합니다:
+
+```sh
+brew tap 0disoft/mkcert https://github.com/0disoft/mkcert.git
+brew install 0disoft/mkcert/mkcert-0disoft
+mkcert-0disoft -version
+```
+
+기존 `CAROOT`를 그대로 사용할 수 있습니다. 업그레이드는 `brew update && brew upgrade 0disoft/mkcert/mkcert-0disoft`로 실행합니다.
+
+### Windows (Scoop)
+
+```powershell
+scoop bucket add 0disoft https://github.com/0disoft/mkcert
+scoop install 0disoft/mkcert-0disoft
+mkcert-0disoft -version
+```
+
+업그레이드는 `scoop update && scoop update mkcert-0disoft`로 실행합니다.
+
+### 직접 다운로드
+
+[최신 0disoft 릴리스](https://github.com/0disoft/mkcert/releases/latest)에서 플랫폼에 맞는 바이너리와 `SHA256SUMS`를 다운로드하세요 (첫 포크 릴리스: [v0.14.0](https://github.com/0disoft/mkcert/releases/tag/v0.14.0), `mkcert managed` 도입: [v2.2.1](https://github.com/0disoft/mkcert/releases/tag/v2.2.1)):
+
+| 시스템 | 에셋 접미사 |
+| --- | --- |
+| macOS | `darwin-arm64` (Apple Silicon), `darwin-amd64` (Intel) |
+| Linux | `linux-amd64`, `linux-arm64`, `linux-arm` |
+| Windows | `windows-amd64.exe` (x64), `windows-arm64.exe` (ARM64) |
+
+`sha256sum` / `shasum -a 256` (Windows에서는 `Get-FileHash -Algorithm SHA256`)으로 체크섬을 검증한 뒤 macOS/Linux에서는 `chmod +x`를 적용하세요.
+
+### 소스에서 빌드
+
+**Go 1.26.0 이상**이 필요합니다 ([go.mod](../../go.mod)):
+
+```sh
+tag=v2.2.1
+git clone --branch "$tag" --single-branch https://github.com/0disoft/mkcert
+cd mkcert
+go build -mod=readonly -ldflags "-X main.Version=$tag" .
+```
+
+### 브라우저 NSS 신뢰 도구 및 업스트림 패키지
+
+- **NSS (`certutil`)**: `brew install nss` (macOS), `libnss3-tools` (Debian/Ubuntu), `nss-tools` (Fedora/RHEL), `nss` (Arch), 또는 `mozilla-nss-tools` (openSUSE).
+- **업스트림 `FiloSottile/mkcert`**: [업스트림 설치 가이드](https://github.com/FiloSottile/mkcert#installation)를 참고하세요.
+
+## 이 포크의 추가 기능
+
+| 기능 | 명령어 |
+| --- | --- |
+| 로컬 CA 신뢰 및 등록 상태 확인 | [`-status`, `-diagnose`](#신뢰-상태-검사-및-진단) |
+| 신뢰 상태, PEM 쌍, 실시간 엔드포인트 진단 | [`-diagnose -config`](#프로젝트-진단) |
+| 유효한 PEM 쌍 미리보기 및 재사용 | [`-plan`, `-ensure`, `-days`](#단기-인증서-및-재사용) |
+| 선언형 프로젝트 매니페스트 (v1–v5) | [`-config`, `-check`, `-entry`](#프로젝트-설정-v1v5) |
+| 실시간 TLS 및 mTLS 엔드포인트 검증 | [`-verify-tls`, `-verify-project`](#실시간-tls-및-mtls-엔드포인트-검증) |
+| Docker Compose 롤아웃 및 Node 준비 상태 | [`-deploy-project`, `-check-project-ready`](#docker-compose-롤아웃-및-node-준비-상태-점검) |
+| 머신 간 공개 CA 신뢰 등록 및 CA 교체 | [`-export-ca`, `-trust-ca`, `-rotate-ca`](#로컬-ca-내보내기-신뢰-등록-및-교체) |
+| 관리형 PEM 배포 및 재개 가능한 교체 | [`mkcert managed`](#관리형-프로젝트-v3) |
+
+## 지원되는 루트 저장소
+
+mkcert는 macOS/Windows 시스템 저장소, Linux `update-ca-trust`/`update-ca-certificates`/`trust`, Firefox (macOS/Linux), Chrome/Chromium (Linux M146+에서는 기본값이 `$XDG_DATA_HOME/pki/nssdb`이며 `~/.pki/nssdb`가 우선함), 그리고 Java `cacerts` (`JAVA_HOME` 설정 시)를 관리합니다.
+
+검사하거나 업데이트할 저장소 범위를 제한하려면 `TRUST_STORES`에 `system`, `nss`, `java`, `none`을 쉼표로 구분해 지정하세요.
+
+## 신뢰 상태 검사 및 진단
+
+- **`-status`**: 활성 공개 CA (경로, SHA-256 지문, 만료일) 및 저장소별 `registered` / `trusted` 상태를 읽기 전용으로 확인합니다 (`-json`은 `schema_version: 1`을 출력합니다).
+- **`-diagnose`**: 개인 키에 접근하지 않고 `reason_code` (`ca_missing`, `profile_missing`, `tool_missing`, `permission_denied`, `inspection_timeout`, `trusted_elsewhere`, `trust_policy_incomplete`)와 `next_action` 힌트를 함께 제공합니다.
+  - macOS에서 `-diagnose`가 `trust_policy_incomplete`를 보고하면 저장소 항목을 확인한 뒤 `mkcert -install -repair-macos-trust`를 실행하세요.
+
+```sh
+mkcert -status
+TRUST_STORES=system,nss mkcert -diagnose -json
+```
+
+### 프로젝트 진단
+
+```sh
+mkcert -diagnose -config mkcert.json
+mkcert -diagnose -config mkcert.json -entry web -live -timeout 5s -json
+```
+
+활성 CA, 선택된 신뢰 저장소, 각 프로젝트 PEM 쌍의 재사용 가능 여부를 검사합니다 (`-live`는 v2–v5 설정의 엔드포인트도 프로브합니다. 진단이 완료되면 종료 코드 `0`을 반환하며, 발급 대기나 TLS 불일치 시 스크립트를 실패 처리하려면 `-check -config` 또는 `-verify-project`를 사용하세요).
+
+## 단기 인증서 및 재사용
+
+기본 리프 인증서 유효 기간은 2년 3개월입니다 (CA 만료일에 의해 상한이 제한됨). `-days N` (1–823)으로 재정의할 수 있습니다.
+
+- **`-ensure`**: SAN, 키 유형, 용도, CA가 일치하고 유효 기간이 10% 초과 (또는 >30일) 남았으면 기존 PEM 쌍을 재사용하고, 그렇지 않으면 원자적으로 생성하거나 갱신합니다 (`.mkcert-ensure.lock`).
+- **`-plan`**: CA를 초기화하거나 개인 키를 읽지 않고 `-ensure`의 동작 (`create`, `renew`, `reuse`, `failed`)을 읽기 전용으로 미리 봅니다.
+
+```sh
+mkcert -plan -json -ecdsa -days 7 -cert-file localhost.pem -key-file localhost-key.pem localhost 127.0.0.1
+mkcert -ensure -json -days 7 -cert-file localhost.pem -key-file localhost-key.pem localhost 127.0.0.1
+```
+
+## 프로젝트 설정 (v1–v5)
+
+인증서 항목을 `mkcert.json`에 정의합니다 (경로는 설정 파일 기준 상대 경로이며 기존 프로젝트 디렉터리 내부를 가리켜야 합니다):
+
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "web",
+      "names": ["localhost", "127.0.0.1"],
+      "ecdsa": true,
+      "days": 30,
+      "cert_file": "web.pem",
+      "key_file": "web-key.pem"
+    },
+    {
+      "id": "api-client",
+      "names": ["client.localhost"],
+      "client": true,
+      "cert_file": "api-client.pem",
+      "key_file": "api-client-key.pem"
+    }
+  ]
+}
+```
+
+```sh
+mkcert -plan -config mkcert.json -json
+mkcert -check -config mkcert.json -json   # 모두 재사용 가능하면 0, 발급/갱신 필요 시 3 반환
+mkcert -config mkcert.json -json
+mkcert -config mkcert.json -entry api-client -json
+```
+
+| 스키마 | 추가 항목 | 파일 |
+| --- | --- | --- |
+| v1 | 인증서 항목 (`id`, `names`, `ecdsa`, `client`, `days`) | [v1 schema](../../schema/mkcert-project-v1.schema.json) |
+| v2 | `-verify-project`용 실시간 `endpoints` (`address`, `server_name`) | [v2 schema](../../schema/mkcert-project-v2.schema.json) |
+| v3 | mTLS 엔드포인트 (`client_entry`, `health_path`) | [v3 schema](../../schema/mkcert-project-v3.schema.json) |
+| v4 | Docker Compose 롤아웃 매핑 (`compose_file`, `compose_service`) | [v4 schema](../../schema/mkcert-project-v4.schema.json) |
+| v5 | `-check-project-ready`용 Node 런타임 신뢰 프로브 | [v5 schema](../../schema/mkcert-project-v5.schema.json) |
+
+VS Code 자동 완성을 사용하려면 `.vscode/settings.json`의 `json.schemas`를 해당 스키마 파일에 매핑하세요.
+
+### 실시간 TLS 및 mTLS 엔드포인트 검증
+
+- **단일 엔드포인트**:
+  ```sh
+  mkcert -verify-tls localhost:8443 -timeout 5s -config mkcert.json -entry web -json
+  ```
+- **프로젝트 엔드포인트 (v2+)**:
+  ```sh
+  mkcert -verify-project -config mkcert.json -timeout 5s -json
+  ```
+- **mTLS 및 비인증 요청 거부 확인 (v3+)**: `-mtls`를 추가해 `client_entry`를 제시하고 `health_path`에서 HTTP `2xx`를 검증하며, `-require-client-cert`로 클라이언트 인증서 없는 TLS 요청 거부를 확인합니다. `-wait`를 추가하면 `-timeout` 내에서 연결 거부나 만료 전 구 인증서 응답을 재시도합니다.
+  ```sh
+  mkcert -verify-project -config mkcert.json -entry web -mtls -require-client-cert -wait -timeout 20s -json
+  ```
+- **격리된 환경 (Docker / WSL / CI)**: 중첩/CA 번들을 내보낸 뒤 `-ca-bundle`과 `-sha256`으로 지문을 고정합니다 (`CAROOT`나 서버 개인 키가 필요하지 않습니다):
+  ```sh
+  mkcert -verify-project -config mkcert.json -ca-bundle dev-roots.pem -sha256 "$MKCERT_ACTIVE_CA_SHA256" -json
+  ```
+
+### Docker Compose 롤아웃 및 Node 준비 상태 점검
+
+바인드 마운트된 인증서 디렉터리와 함께 v4 `project.json` (`compose_file` + `compose_service` + `endpoints`)에 서비스를 매핑합니다:
+
+```sh
+mkcert -deploy-project plan -config project.json
+mkcert -deploy-project apply -config project.json -timeout 15s
+mkcert -deploy-project recover -config project.json -timeout 15s -json
+```
+
+`apply`는 기존 인증서를 검증하고 변경된 서비스만 업데이트 및 재시작한 뒤 실시간 엔드포인트를 검증하며, 실패 시 자동으로 롤백합니다 (복구 상태는 기본 `CAROOT` 아래에 저장됩니다).
+
+v5 Node 준비 상태 프로브 (`examples/compose-node-readiness`)는 다음 명령을 실행하세요:
+
+```sh
+mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.json
+```
+
+## 로컬 CA 내보내기, 신뢰 등록 및 교체
+
+- **공개 CA 내보내기** (`-overlap`을 사용하면 교체 중 현재 루트와 다음 루트를 모두 포함합니다):
+  ```sh
+  mkcert -export-ca -cert-file rootCA.pem
+  mkcert -export-ca -overlap -cert-file dev-roots.pem -json
+  ```
+- **머신 간 공개 CA 신뢰 등록** (`rootCA-key.pem`은 발급 호스트에만 보관하세요):
+  ```sh
+  mkcert -plan -trust-ca rootCA.pem -sha256 "$fingerprint" -json
+  mkcert -trust-ca rootCA.pem -sha256 "$fingerprint"
+  mkcert -untrust-ca "$fingerprint"
+  ```
+- **무중단 로컬 CA 교체** (`CAROOT`는 기존 디렉터리에 유지하고, 비어 있는 `--next-caroot`를 지정하세요):
+  ```sh
+  mkcert -rotate-ca prepare -next-caroot "$next_caroot" -json
+  mkcert -rotate-ca status -check-trust -json
+  mkcert -rotate-ca activate
+  mkcert -config mkcert.json # 리프 인증서 재발급 및 서버 리로드
+  mkcert -rotate-ca retire -sha256 "$old_fingerprint" -config mkcert.json -json
+  ```
+  - `retire` 전에는 `mkcert -rotate-ca rollback`으로 발급을 되돌릴 수 있고, `mkcert -rotate-ca migrate`로 v1 교체 상태를 업그레이드할 수 있습니다.
+  - `-deploy-project apply` 이후 Compose 엔드포인트와 Node 신뢰 프로브를 기준으로 폐기를 게이트하려면 `retire`에 `-require-project-ready` (필요 시 `-mtls` 포함)를 추가하세요.
+
+## 관리형 프로젝트 (v3)
+
+`mkcert managed`는 각 배포 세대를 명시적 상태 디렉터리 (`--state`, `--ca`, `--project`)에 저장하고 Compose 컨테이너의 `/run/mkcert` (`tls.crt`, `tls.key`, `ca.pem`)에 읽기 전용으로 마운트합니다. 새 CA는 기본적으로 v3 상태를 사용하며 [v6 설정](../../schema/mkcert-project-v6.schema.json)도 읽을 수 있습니다. [v7 설정](../../schema/mkcert-project-v7.schema.json)으로 여러 파일 디렉터리와 최대 한 개의 Compose 프로젝트에 같은 세대의 인증서를 배포할 수 있습니다.
+
+```json
+{
+  "schema_version": 7,
+  "project_id": "app",
+  "ca_id": "dev",
+  "certificates": [{ "id": "api", "names": ["localhost"] }],
+  "deployments": [
+    { "id": "local", "kind": "file", "directory": "local-tls", "certificates": ["api"] },
+    { "id": "gateway", "kind": "compose", "file": "compose.yaml",
+      "bindings": [{ "id": "proxy", "service": "nginx", "certificate": "api" }] }
+  ],
+  "checks": [
+    { "id": "live", "kind": "tls", "deployment_id": "gateway", "target": "proxy",
+      "certificate": "api", "address": "localhost:8443" }
+  ]
+}
+```
+
+각 파일 디렉터리에는 선택한 인증서와 v1 `deployment.json`을 게시합니다. 검사할 배포 대상은 `deployment_id`로, Compose 바인딩은 `target`으로 지정합니다. 기본 적용·재개·롤백은 프로젝트 단위입니다. 활성 파일 디렉터리를 제거하거나 옮기려면 먼저 등록을 해제하세요.
+
+[v3 응답](../../schema/mkcert-managed-report-v3.schema.json)에서는 `action`이 `operation`으로 바뀝니다. 프로젝트가 하나여도 `authority.projects[ID]`에서 `revision`과 승인 대기 중인 `pending_plan`을 확인하세요. 승인 대기 중에도 다른 프로젝트를 배포할 수 있습니다. 파일 디렉터리와 Compose 프로젝트가 겹치면 실행을 막고, 대기 중인 배포가 있으면 CA 교체를 차단합니다. 계획은 CA 세대 번호와 해당 프로젝트의 리비전 및 활성 배포 세대를 기준으로 검증합니다.
+
+### 대상별 단계적 배포 (v3.2)
+
+배포 대상이 두 개 이상인 v7 프로젝트에서 일반 배포 계획을 생성하세요. 아래 예시는 파일 대상에 먼저 적용했다가 되돌린 뒤, 같은 후보 세대로 파일과 Compose에 차례로 배포합니다.
+
+```sh
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed status --state STATE --ca dev --plan PLAN_ID
+mkcert managed rollback --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment local
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID --deployment gateway
+```
+
+`plan.rollout`에서 대상 ID별 진행 상태를 확인하세요. 단계가 성공해도 `staged`라면 프로젝트는 아직 예약 상태이며 파일 소비자는 이미 후보 세대를 사용합니다. 대상 ID 없이 `resume`을 실행하면 남은 대상을 모두 처리합니다. 마지막 단계에서 프로젝트 전체를 재검사한 후 확정하거나 외부 승인을 기다립니다. 승인 대기 중 특정 대상을 되돌리면 기존 증거가 무효화됩니다. 대상 롤백 도중 중단되면 같은 롤백 명령으로 복구를 마치세요.
+
+확정 후에는 프로젝트 전체를 롤백할 수 있습니다. mTLS 신뢰 번들을 중첩하거나 Compose 대상을 변경할 때는 프로젝트 전체를 적용하세요. 단계적 배포 기록을 만든 뒤에는 상태를 변경하는 모든 호스트에 v3.2 이상을 사용하세요.
+
+### 관리형 v2 CA 이전
+
+기존 쓰기 작업을 중지하고 상태를 백업한 뒤 대기 중인 계획과 CA 교체를 완료하세요. CA별로 아직 존재하지 않는 별도 경로를 지정하고, 양쪽 개인 키를 모두 보호하세요.
+
+```sh
+mkcert managed upgrade --state OLD --ca dev --check
+mkcert managed upgrade --state OLD --ca dev --out NEW
+mkcert managed upgrade --state NEW --ca dev --verify
+```
+
+기존 마운트와 이전 기록을 위해 OLD를 원래 위치에 보관하세요. 이전하면 OLD가 동결되고 CA와 배포 이력이 유지됩니다. 중단된 이전은 동일한 `--out`으로 재시도하세요. 미실행 계획은 다시 생성하세요. 이전한 CA를 변경하거나 배포를 시작하기 전에는 `mkcert managed upgrade --state NEW --ca dev --revert`로 복귀할 수 있습니다. 변경을 확정한 후에는 NEW를 계속 사용하세요. 기존 v2 상태는 이전 전까지 레거시 모드로 동작합니다. 레거시 상태가 필요한 경우에만 `init --compat-v2`를 사용하세요.
+
+### 등록 전 검증하기
+
+```sh
+mkcert managed validate --config project-v6.json
+mkcert managed validate --config project-v6.json --ca dev --compose
+```
+
+CA나 상태 디렉터리를 만들기 전에 실행하는 읽기 전용 검사입니다. 기본값은 매니페스트의 `ca_id`이며, `--ca`를 지정하면 이 값과 일치해야 합니다. `--compose`를 추가하면 실제 Compose 설정을 읽어 참조한 서비스가 존재하는지 확인합니다. 결과 JSON은 `validation.compose_status`를 포함합니다. 검증 실패 시 0이 아닌 코드로 종료하며 `reason_code`, `validation.field`, 식별 가능한 경우 `validation.resource_id`를 반환합니다. 실제 TLS 연결과 앱 준비 상태는 배포 과정에서 검사합니다.
+
+### Compose 데모 실행하기
+
+`8443`과 `8080` 포트가 비어 있는 상태에서 [examples/compose-node-readiness](../../examples/compose-node-readiness)를 복사하세요 (nginx 경로를 `/run/mkcert/tls.crt` 및 `/run/mkcert/tls.key`로 설정하고, Homebrew/Scoop 설치 시 `mkcert` 대신 `mkcert-0disoft`를 사용하세요):
+
+```bash
+state="$HOME/.local/share/mkcert-managed-demo"
+mk() { mkcert managed "$1" --state "$state" --ca dev "${@:2}"; }
+
+mk init
+mkdir -p certs
+mk export-ca --out certs/rootCA.pem
+docker compose up -d --no-deps frontend
+mk register --config project-v6.json
+mk plan
+# PLAN_ID를 출력된 plan_id로 바꾸세요:
+mk apply --plan PLAN_ID
+curl --cacert certs/rootCA.pem https://localhost:8443/
+curl --fail http://127.0.0.1:8080/certificates/ready
+```
+
+- `mk status --plan PLAN_ID`로 상태를 확인하고, `mk resume --plan PLAN_ID`로 중단된 실행을 이어가며, `mk rollback --plan PLAN_ID`로 이전 세대를 복원합니다.
+- **증분 Compose 롤아웃**: 변경되지 않은 인증서는 `certificate_artifacts`를 통해 재사용됩니다. `managed apply`는 인증서 서명이 필요할 때만 CA 개인키를 읽으며, 배포를 확정하기 전에 설정된 검사를 실제 서비스에 대해 수행합니다. `--parallel N` (기본값 `2`, 최대 `4`)으로 동시성을 제어하며, `--group GROUP_ID`로 실패한 단일 종속성 그룹만 `rollback`한 뒤 `resume`할 수 있습니다.
+- **공유 CA**: 서로 다른 `--project ID` 값을 지정해 여러 매니페스트를 하나의 `--ca`에 등록할 수 있습니다 (`authority.projects`가 각 프로젝트를 추적합니다).
+
+### 로컬 앱에 파일로 배포하기
+
+같은 호스트에서 직접 실행하는 앱은 프로젝트 매니페스트에 전용 디렉터리를 `"file_target": "local-tls"`처럼 지정할 수 있습니다. 매니페스트 기준 상대 경로를 사용하며, 첫 배포 때 대상 디렉터리가 비어 있어야 합니다. 이 경로는 버전 관리에서 제외하고 앱에 읽기 권한을 부여합니다.
+
+기존 `register`, `plan`, `apply` 명령을 사용합니다. 앱은 `local-tls/deployment.json`을 한 번 읽고 같은 세대에서 인증서와 키 경로를 가져옵니다. `staged`나 `reverting` 단계에서는 `staged` 값을, `active` 단계에서는 `active` 값을 사용합니다. 선택한 값이 `null`이면 읽을 관리형 PEM 쌍이 없습니다. `deployment_id`가 바뀌면 다시 읽고, `certificates.<인증서 ID>.cert_file`, `key_file`, `ca_file`은 `local-tls` 기준으로 해석합니다. `ca_file`에는 발급 CA의 공개 인증서가 들어 있습니다.
+
+`{"id":"app-ready","kind":"host","certificate":"api","port":8080,"path":"/ready"}`를 검사 목록에 추가하면 mkcert가 `http://127.0.0.1:8080/ready`를 조회합니다. 앱은 직접 HTTPS 요청을 한 뒤 HTTP 200과 `{"status":"ready","peer_leaf_sha256":"<실제로 관측한 SHA-256 지문>"}`을 반환하면 됩니다. 같은 인증서에 대한 `tls` 검사도 구성해야 합니다.
+
+`resume`은 스테이징된 배포 ID를 그대로 사용합니다. `rollback`은 직전 검증 세대로 돌아가며, 첫 배포를 되돌리면 `inactive`가 됩니다. 파일 소비자를 종료하고 등록을 해제하면 매니페스트가 비활성화됩니다. 이미 내보낸 세대별 파일은 대상 디렉터리에 보존됩니다.
+
+### 인증서 갱신 확인 및 적용
+
+```sh
+mkcert managed renew --state STATE --ca dev --project PROJECT_ID --check
+mkcert managed renew --state STATE --ca dev --project PROJECT_ID --apply
+```
+
+`--check`는 CA 공개 인증서로 판단하며 인증서마다 조치, 사유, 현재 만료일, 갱신 시작 시점을 `renewal.certificates`에 반환합니다. 종료 코드 `0`은 전부 재사용 가능, `3`은 발급 또는 갱신 필요, `1`은 작업 충돌 또는 오류를 뜻합니다. CA에 등록된 프로젝트가 하나면 `--project`를 생략할 수 있습니다.
+
+스케줄러나 CI에서 `--apply`를 실행하면 한 번만 갱신을 시도합니다. 모두 재사용할 수 있으면 새 계획, 산출물, Compose 호출이 생기지 않습니다. 발급이 필요하면 기존 관리형 배포 절차를 실행합니다. 진행 중인 계획은 출력된 `plan_id`로 `resume` 또는 `rollback`할 수 있습니다. CA 교체 중에는 `renewal.rotation_ca_sha256`이 반환됩니다. 구성만 바꾸거나 CA 교체로 인한 배포가 필요하면 기존 `plan`과 `apply` 절차를 사용합니다.
+
+공유 CA에 등록된 모든 프로젝트를 확인하거나 갱신하려면 `--all`을 사용합니다.
+
+```sh
+mkcert managed renew --state STATE --ca dev --all --check --parallel 2
+mkcert managed renew --state STATE --ca dev --all --apply
+```
+
+`renewal.projects`에 프로젝트 ID 순으로 인증서별 판단과 생성된 계획 ID가 표시됩니다. 읽기 전용 확인은 최대 `--parallel`개 프로젝트를 동시에 검사합니다. 확인 도중 오류가 있으면 종료 코드 `1`을 반환합니다. 적용은 프로젝트를 순차 처리하다가 첫 실패나 승인 대기에서 멈춥니다. 완료한 프로젝트는 유지되며 후속 항목은 `not_run`으로 표시됩니다. `resume` 또는 `rollback`으로 대기 중인 계획을 처리한 뒤 일괄 실행을 반복하면 현재 상태를 다시 확인합니다.
+
+갱신 적용에 `--require-external-tls`를 추가하면 실행 중 생성되는 각 배포에 외부 승인이 필요합니다. 이 모드에서 갱신이 필요한 프로젝트에는 `external_tls` 검사가 있어야 합니다. 승인 대기 시 종료 코드 `4`와 계획 ID를 반환합니다.
+
+### 독립 프로젝트 병렬 갱신 (v3.1)
+
+v3 상태에서 `--all --independent`를 지정하면 개별 프로젝트가 실패하거나 승인 대기 중이어도 나머지 갱신을 계속합니다. 프로젝트별로 적용을 확정하며 `--parallel`은 동시에 처리할 프로젝트 수를 제한합니다(기본 2, 범위 1~4). CA 교체 중에는 갱신할 수 없습니다.
+
+```sh
+mkcert managed renew --state STATE --ca dev --all --independent --apply --parallel 2 --require-external-tls
+mkcert managed renew --state STATE --ca dev --all --independent --check
+mkcert managed renew --state STATE --ca dev --all --independent --resume-ready
+```
+
+`renewal.projects[]`에서 각 프로젝트의 `project_id`, `plan_id`, `approval.outstanding_checks`를 확인하고, 남은 검사마다 아래의 challenge, attest, submit 단계를 수행하세요. 적용을 반복해도 대기 계획은 유지됩니다. `--check`는 배포를 확정하지 않고 `approval.ready`로 재개 가능 여부를 표시합니다.
+
+`--resume-ready`는 **개별 실행으로 시작한 계획을 포함해** 해당 CA에서 이미 외부 승인 대기 중인 모든 배포를 대상으로 합니다. 새 계획을 만들지 않으며 저장된 계획의 설정으로 서명 증거와 로컬 검사를 다시 확인합니다. 한 건만 처리할 때는 `resume --plan ID`를 사용하세요. 승인 대기 이외의 중단된 배포는 개별 재개하거나 롤백하세요.
+
+`summary`에서 `ready_to_resume`은 `awaiting_external`에 포함됩니다. 종료 코드는 실패(1), 승인 대기(4), 확인 시 발급 필요(3), 성공(0) 순으로 우선합니다. 일부 실패해도 다른 프로젝트의 완료된 배포는 유지됩니다.
+
+### 프로젝트 등록 해제와 배포 산출물 정리
+
+등록을 해제하기 전에 프로젝트의 Compose 컨테이너를 제거하거나 인증서 파일을 사용하는 앱을 종료합니다. 파일로만 배포한 프로젝트나 Docker 엔진 기록이 없는 기존 Compose 배포는 소비자 종료를 확인한 후 `--confirm-inactive`를 사용합니다. 실행 중이거나 중지된 Compose 컨테이너, 검사한 엔진의 바인드 마운트, 진행 중인 계획이나 CA 교체가 등록 해제를 막을 수 있습니다.
+
+```sh
+mkcert managed unregister --state STATE --ca dev --project PROJECT_ID
+mkcert managed prune --state STATE --ca dev
+mkcert managed prune --state STATE --ca dev --apply
+```
+
+`prune`은 산출물별 정리 여부와 사유를 미리 보여줍니다. `--apply`는 Docker 마운트를 다시 확인한 뒤 정리 가능한 Compose 산출물을 제거합니다. 활성 배포, 재사용 중인 PEM 경로, 재개와 롤백에 필요한 파일은 보존합니다. 파일로만 배포했거나 현재 Docker 엔진과 일치하는 기록이 없는 산출물도 보존합니다. 수동 컨테이너 작업은 정리 전에 마치고, 관리형 Compose 파일은 기록된 Docker 엔진에서 사용하세요. 과거 계획은 `status --plan`으로 조회할 수 있습니다.
+
+### 레거시 프로젝트 마이그레이션
+
+기존 쓰기 작업을 중지하고 이전 상태를 백업한 뒤 관리형 상태 디렉터리로 가져오세요:
+
+```bash
+mk init --from-caroot /path/to/old/CAROOT
+mkcert managed migrate-project --ca dev --project web --config mkcert.json --out project.json
+mk register --config project.json --legacy mkcert.json
+```
+
+### 배포를 확정하기 전에 외부 TLS 검증
+
+등록된 프로젝트에 Ed25519 `verifier_key`를 포함한 `external_tls` 검사를 추가하고, `plan --require-external-tls`로 배포를 계획합니다. 첫 `apply`는 후보 인증서로 서비스를 전환하고 로컬 검사를 수행한 뒤 `awaiting_external` 상태와 종료 코드 `4`를 반환합니다.
+
+```sh
+mkcert managed plan --state STATE --ca dev --project app --require-external-tls
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID
+mkcert managed challenge --state STATE --ca dev --plan PLAN_ID --project app --check ci-tls --out challenge.json
+
+# 외부 검증 호스트에서 실행
+mkcert managed attest --challenge challenge.json --key verifier.key --out proof.json
+
+# CA를 관리하는 호스트에서 실행
+mkcert managed submit --state STATE --ca dev --plan PLAN_ID --proof proof.json
+mkcert managed resume --state STATE --ca dev --plan PLAN_ID
+```
+
+외부 검사마다 유효한 증거를 제출합니다. 챌린지는 15분 동안 유효하며 배포 계획, 스테이징된 세대, 리프 인증서 지문에 연결됩니다. `resume`은 증거와 로컬 배포 상태를 다시 확인한 뒤 활성 세대를 확정합니다. 대기 중에는 `managed rollback --plan PLAN_ID`로 이전 세대를 복원할 수 있습니다. v3 계획에는 관리 호스트와 검증 호스트 모두 v3를 사용하세요. 서명에는 CA 세대 번호, 프로젝트 리비전과 배포 대상 ID도 포함됩니다.
+
+### 관리형 CA 교체 및 외부 TLS 증명
+
+```bash
+mk prepare-ca
+mk trust --generation next --stores system
+mk export-ca --overlap --out dev-roots.pem
+# 중첩 번들로 컨슈머를 리로드한 뒤 실행:
+mk activate-ca
+mk plan
+mk apply --plan DEPLOY_PLAN_ID
+mk plan --operation retire --parallel 2
+mk apply --plan RETIRE_PLAN_ID
+```
+
+v3.2에서는 `activate-ca` 후 위 예시의 프로젝트별 배포 단계를 다음 일괄 명령으로 대체할 수 있습니다. 기존 CA 폐기 계획을 만들기 전에 실행하세요.
+
+```bash
+mk renew --all --independent --rotation --check
+mk renew --all --independent --rotation --apply --parallel 2
+```
+
+발급이 필요하면 확인 명령은 종료 코드 3을 반환합니다. 적용을 반복해도 새 CA로 이전한 프로젝트는 기존 산출물만 확인하고 다시 배포하지 않습니다. 각 배포에 외부 승인을 요구하려면 적용 명령에 `--require-external-tls`를 추가하세요. 증거 제출 후 `mk renew --all --independent --rotation --resume-ready`로 재개할 수 있습니다. 기존 CA 폐기는 별도 계획과 증거로 진행합니다.
+
+공유 CA를 폐기할 때는 최대 `--parallel`개 프로젝트를 동시에 확인합니다. 허용 범위는 1~4이며 기본값은 2입니다. `project_checks`에는 프로젝트 ID 순으로 결과가 표시됩니다. 실제 서비스 검사 후 구성과 증거를 다시 확인하고 신뢰 항목을 순차 제거합니다.
+
+폐기 전 외부 CI 러너나 원격 호스트의 서명된 TLS 검증을 필수로 요구하려면:
+
+1. 검증자에서 Ed25519 키를 생성 (`mkcert managed verifier-keygen --out verifier.key`)하고 `project.json`의 `external_tls` 검사 아래에 공개 `verifier_key`를 추가합니다.
+2. 15분 유효 챌린지를 내보냅니다: `mk challenge --plan RETIRE_PLAN_ID --project PROJECT_ID --check ci-tls --out challenge.json`.
+3. 검증자에서 증명합니다: `mkcert managed attest --challenge challenge.json --key verifier.key --out proof.json`.
+4. 제출 후 폐기합니다: `mk submit --plan RETIRE_PLAN_ID --proof proof.json && mk apply --plan RETIRE_PLAN_ID`.
+
+### 관리형 Compose에서 mTLS 사용
+
+클라이언트 인증서에 `client: true`를 설정하고 양쪽 서비스에 `/run/mkcert/ca.pem`을 마운트한 뒤, `target`, `client_certificate`, `client_target`, `health_path`, `client_probe` (`{ "port": 3000, "path": "/certificates/ready" }`)를 포함한 `tls` 검사를 구성하세요. CA 교체 중 mkcert는 리프 쌍을 전환하기 전에 자동으로 중첩 신뢰 단계를 거칩니다.
+
+## 추가 옵션 및 사용 팁
+
+플래그는 호스트명 앞에 배치하세요 (예: `mkcert -key-file key.pem -cert-file cert.pem example.com '*.example.com'`):
+
+- `-cert-file FILE`, `-key-file FILE`, `-p12-file FILE`: 사용자 지정 출력 경로.
+- `-ecdsa`: P-256 키 사용, `-client`: 클라이언트 인증용 인증서, `-pkcs12`: `.p12` 생성 (암호 `changeit`).
+- `-csr CSR`: 기존 CSR 서명 (최대 1 MiB, 암호 없는 DNS/IP/이메일/URI SAN 지원).
+- **S/MIME**: 이메일 주소 (`mkcert name@example.com`)를 전달하면 S/MIME 인증서를 생성합니다.
+- **Node.js**: 지원되는 Node 버전에서는 `--use-system-ca`를 사용하거나 `export NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem"`을 설정하세요.
+- **모바일 기기**: `mkcert -export-ca -cert-file rootCA.pem`으로 `rootCA.pem`을 내보냅니다. iOS/iPadOS 설정에서 설치 후 전체 신뢰를 활성화하거나 ([프로파일 가이드](https://support.apple.com/en-us/102400), [신뢰 가이드](https://support.apple.com/en-ca/102390)), Android에서 디버그 신뢰 앵커를 구성하세요 ([네트워크 보안 구성](https://developer.android.com/privacy-and-security/security-config#TrustingDebugCa)).
+- **`CAROOT`**: `mkcert -CAROOT`로 활성 CA 폴더를 출력하고, `CAROOT` 환경 변수로 재정의할 수 있습니다.
+
+## 개발 및 릴리스
+
+저장소 루트에서 `go build .`으로 빌드합니다. [main.go](../../main.go)는 버전과 표준 입출력을 [internal/app](../../internal/app)에 전달합니다. 명령 실행, 상태 저장, 배포 절차는 이 패키지에서 관리합니다.
+
+| 패키지 | 역할 |
+| --- | --- |
+| [certificate](../../internal/certificate) | 인증서 발급 정책, 지문 계산, 재사용 판단 |
+| [fileio](../../internal/fileio) | 출력 경로 검사, 잠금, 임시 파일을 통한 쓰기, 운영체제별 권한 설정 |
+| [managed](../../internal/managed) | 프로젝트와 CA 상태 모델, Compose 의존성 그룹, 병렬 작업 |
+| [truststore](../../internal/truststore) | 운영체제, NSS, Java 신뢰 저장소 관리 |
+| [verification](../../internal/verification) | TLS·mTLS 연결, 인증서 지문, HTTP 상태 검사 |
+
+단위 테스트는 각 구현 파일과 같은 패키지에 있습니다. 루트에서 아래 명령으로 전체 패키지와 [릴리스 검증 코드](../../tests)를 함께 검사합니다.
+
+```sh
+go vet -mod=readonly ./...
+go test -mod=readonly ./...
+# Linux / macOS:
+go test -race -mod=readonly ./...
+```
+
+- 릴리스 아티팩트는 Go 1.27.5를 사용해 `bash scripts/build-release.sh <tag> /tmp/mkcert-release`로 빌드합니다 ([release.yml](../../.github/workflows/release.yml)).
+- Linux 릴리스 검증은 빌드한 바이너리로 Compose 데모를 배포합니다. 두 번째 배포에서 프런트엔드를 중지해 검증 실패를 유도한 뒤, 프런트엔드를 복구하고 `resume`이 준비된 인증서를 그대로 검증하는지 확인합니다.
+- 버전 태그를 푸시하면 Linux, macOS, Windows에서 **Prepare release**가 실행되어 GitHub 드래프트 릴리스가 생성되며, 이를 게시하면 [packages.yml](../../.github/workflows/packages.yml)이 실행되어 체크섬을 검증하고 Homebrew 포뮬러와 Scoop 매니페스트를 업데이트합니다.

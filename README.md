@@ -1,6 +1,6 @@
 # mkcert
 
-**English** | [한국어](README.ko.md) | [Español](README.es.md) | [中文](README.zh.md) | [Français](README.fr.md) | [हिन्दी](README.hi.md)
+**English** | [한국어](docs/translations/README.ko.md) | [Español](docs/translations/README.es.md) | [中文](docs/translations/README.zh.md) | [Français](docs/translations/README.fr.md) | [हिन्दी](docs/translations/README.hi.md)
 
 A simple tool for making locally-trusted development certificates with zero configuration.
 
@@ -479,6 +479,18 @@ Place flags before hostnames (e.g., `mkcert -key-file key.pem -cert-file cert.pe
 - **`CAROOT`**: Print the active CA folder with `mkcert -CAROOT`; override via the `CAROOT` environment variable.
 
 ## Development & releases
+
+Build from the repository root with `go build .`. [main.go](main.go) passes the release version and process streams to [internal/app](internal/app), which handles CLI commands, state persistence and deployment workflows.
+
+| Package | Responsibility |
+| --- | --- |
+| [certificate](internal/certificate) | Leaf certificate policy, fingerprints and reuse decisions |
+| [fileio](internal/fileio) | Output path checks, locks, staged writes and platform permissions |
+| [managed](internal/managed) | Project and authority models, Compose dependency groups and parallel jobs |
+| [truststore](internal/truststore) | System, NSS and Java trust operations |
+| [verification](internal/verification) | TLS and mTLS probes, certificate pinning and HTTP health checks |
+
+Unit tests live beside the code. Run the commands below from the root to include all packages and [release checks](tests).
 
 ```sh
 go vet -mod=readonly ./...
