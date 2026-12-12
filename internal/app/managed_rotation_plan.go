@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -124,9 +125,10 @@ func (s managedStore) inspectRotation(ctx context.Context, a managed.Authority, 
 		result.External += row.External
 		result.Projects = append(result.Projects, row)
 	}
+	owners := indexRotationClaims(claims)
 	for i := range result.Projects {
 		row := &result.Projects[i]
-		if err := claims.checkClaims(row.ID, proposed[row.ID]); err != nil {
+		if err := owners.check(row.ID, proposed[row.ID]); err != nil {
 			row.Blockers = append(row.Blockers, err.Error())
 		}
 		if len(row.Blockers) > 0 {
@@ -141,6 +143,70 @@ func (s managedStore) inspectRotation(ctx context.Context, a managed.Authority, 
 	}
 	if result.Blocked > 0 || len(result.Blockers) > 0 {
 		return fmt.Errorf("%w: CA rotation has blockers", errDoctorAttention)
+	}
+	return nil
+}
+
+// A rotation checks one immutable snapshot. Two distinct owners suffice
+// because each query excludes only its own project.
+type rotationClaims map[string][2]string
+
+func (c rotationClaims) add(key, project string) {
+	owners := c[key]
+	if owners[0] == "" {
+		owners[0] = project
+	} else if owners[0] != project {
+		owners[1] = project
+	}
+	c[key] = owners
+}
+
+func indexRotationClaims(idx *resourceIndex) rotationClaims {
+	c := make(rotationClaims, len(idx.entries))
+	for id, claim := range idx.entries {
+		for _, resource := range claim.resources {
+			dir, file := strings.CutPrefix(resource, "file/")
+			if !file {
+				c.add(resource, id)
+				continue
+			}
+			dir = filepath.Clean(dir)
+			c.add("file/"+dir, id)
+			for parent := filepath.Dir(dir); parent != dir; parent = filepath.Dir(dir) {
+				c.add("tree/"+parent, id)
+				dir = parent
+			}
+		}
+	}
+	return c
+}
+
+func (c rotationClaims) check(project string, resources []string) error {
+	other := func(key string) string {
+		owners := c[key]
+		if owners[0] == project {
+			return owners[1]
+		}
+		return owners[0]
+	}
+	for _, resource := range resources {
+		dir, file := strings.CutPrefix(resource, "file/")
+		id := other(resource)
+		if file && id == "" {
+			dir = filepath.Clean(dir)
+			id = other("tree/" + dir)
+			for id == "" {
+				id = other("file/" + dir)
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				dir = parent
+			}
+		}
+		if id != "" {
+			return fmt.Errorf("resource %q belongs to managed project %q", resource, id)
+		}
 	}
 	return nil
 }
