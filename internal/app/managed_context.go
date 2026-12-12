@@ -116,7 +116,7 @@ func (c *managedCommand) applyContext(flags *flag.FlagSet) error {
 		c.authority = saved.CA
 	}
 	c.usedContext = true
-	if explicit["project"] || c.allProjects || c.operation == "retire" || c.action == "status" && c.planID != "" {
+	if explicit["project"] || c.allProjects || c.action == "plan" && c.operation == "retire" || c.action == "status" && c.planID != "" {
 		return nil
 	}
 	// Never infer the project to unregister or carry it to a different authority.

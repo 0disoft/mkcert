@@ -124,6 +124,7 @@ func (s managedStore) renewLockedProject(ctx context.Context, run composeCommand
 		}
 		var item managedReport
 		err = s.runPlan(ctx, run, current, p.ID, "resume", "", &item)
+		row.executionResult = item.executionResult
 		row.Phase = item.Phase
 		if err == nil {
 			row.Status = "resumed"
@@ -140,6 +141,7 @@ func (s managedStore) renewLockedProject(ctx context.Context, run composeCommand
 	item := managedReport{Phase: "failed", Renewal: &managedRenewalReport{Status: "failed"}}
 	err := s.renewProject(ctx, run, current, c, row.Project, &item)
 	row.Status, row.PlanID, row.Phase = item.Renewal.Status, item.PlanID, item.Phase
+	row.executionResult = item.executionResult
 	row.Certificates = item.Renewal.Certificates
 	if errors.Is(err, errManagedExternalVerificationRequired) && item.Plan != nil {
 		input, checkErr := s.checkedPlanProject(*current, *item.Plan)

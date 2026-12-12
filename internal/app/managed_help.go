@@ -37,7 +37,7 @@ var managedCommands = []managedSpec{
 	{"submit", "state ca plan proof", "", "Validate and record a signed TLS proof."},
 	{"diff", "state ca", "project deployment timeout require-external-tls format", "Preview a full deployment without saving a plan. Compose uses config and ps only."},
 	{"doctor", "state ca", "all project format timeout", "Inspect recorded trust, projects, deployments and approvals. Select --all or --project ID."},
-	{"history", "state ca", "project", "List retained managed plans, optionally scoped to a project."},
+	{"history", "state ca", "project limit since operation status cursor", "List retained managed plans, optionally scoped to a project."},
 	{"inspect", "state ca plan", "", "Inspect a retained plan and its deployment audit."},
 	{"status", "state ca", "plan project deployment format", "Show authority state and optionally a saved plan."},
 	{"prepare-ca", "state ca", "ecdsa", "Prepare a new root for CA rotation."},
@@ -92,11 +92,15 @@ func (s managedSpec) synopsis() string {
 			}
 		case "config", "legacy", "challenge", "key", "proof":
 			label += " FILE"
-		case "parallel", "keep-generations":
+		case "cursor":
+			label += " TOKEN"
+		case "status":
+			label += " STATUS"
+		case "parallel", "keep-generations", "limit":
 			label += " N"
 		case "events":
 			label += " jsonl"
-		case "timeout", "older-than", "interval", "approval-timeout":
+		case "timeout", "since", "older-than", "interval", "approval-timeout":
 			label += " DURATION"
 		case "format":
 			if s.name == "resolve" {
@@ -108,6 +112,9 @@ func (s managedSpec) synopsis() string {
 			label += " current|next"
 		case "operation":
 			label += " deploy|retire"
+			if s.name == "history" {
+				label += "|apply|resume|rollback"
+			}
 		case "stores":
 			label += " system[,nss,java]"
 		case "check":

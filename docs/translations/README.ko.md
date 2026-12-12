@@ -342,7 +342,20 @@ mkcert managed inspect --state STATE --ca dev --plan PLAN_ID
 
 `approval`을 선언하면 `renew --apply`와 `watch --apply`를 포함한 배포에 자동으로 승인 조건이 적용됩니다. 각 외부 검사는 필수 목록 또는 한 그룹에만 배정하세요. 그룹별로 서로 다른 검증자 키의 유효한 서명만 집계합니다. 예시에서는 `primary`와 `remote` 그룹 내 서로 다른 키 두 개가 필요합니다. 종료 코드 4는 외부 승인 대기 상태입니다. 아래의 챌린지 발급·검증·제출·재개 절차를 따르세요. 서명 대상인 프로젝트 해시에 두 정책이 포함되며 설정 또는 후보 세대가 바뀌면 기존 승인을 사용할 수 없습니다. CA 폐기 시에는 인증서별 실시간 검증도 필요합니다. 승인 정책이 없을 때 `--require-external-tls`는 기존대로 모든 외부 검사를 요구합니다.
 
-`history`는 등록을 해제한 프로젝트를 포함한 보존 계획을, `inspect`는 지정한 계획을 조회합니다. `audit.plans`에서 이전·후보 인증서 지문과 단계별 결과, 승인 상태, 실행 시간을 확인하세요. 롤백한 후보는 현재 사용 중인 인증서와 다를 수 있습니다. 실행 시간은 v3.8로 실행한 작업부터 기록하며 기존 이력에서 확인할 수 없는 값은 생략합니다. 실행 기록은 계획 옆의 `.json.runs` 파일에 저장하고 이력 정리 시 해당 계획과 함께 삭제합니다.
+`history`는 등록을 해제한 프로젝트를 포함한 보존 계획을, `inspect`는 지정한 계획을 조회합니다. `audit.plans`에서 이전·후보 인증서 지문과 단계별 결과, 승인 상태, 실행 시간을 확인하세요. 롤백한 후보는 현재 사용 중인 인증서와 다를 수 있습니다. 실행 시간은 v3.8로 실행한 작업부터 기록하며 기존 이력에서 확인할 수 없는 값은 생략합니다. 이력을 정리하면 계획과 함께 실행 기록도 삭제합니다.
+
+### 실행 이력 조회 (v3.10)
+
+```sh
+mkcert managed history --state ./state --ca dev --project app --since 30d --status failed --limit 20
+mkcert managed history --state ./state --ca dev --project app --since 30d --status failed --limit 20 --cursor TOKEN
+mkcert managed history --state ./state --ca dev --operation rollback --limit 10
+```
+
+- 기본값은 일치하는 전체 이력입니다. `--limit`을 1~1000으로 지정하고 다음 페이지에서는 같은 필터로 `TOKEN` 자리에 `audit.next_cursor` 값을 넣으세요. 커서가 없으면 마지막 페이지입니다. 조회 도중 다시 실행한 계획은 순서가 달라질 수 있습니다.
+- 최근 실행 순으로 표시하고 미실행 계획은 생성 시각 순으로 뒤에 표시합니다. `--since`는 `30d`, `24h` 같은 양수 기간을 받으며 시각 정보가 없는 계획은 제외합니다. `--operation`은 계획 종류(`deploy`, `retire`) 또는 마지막 실행 명령(`apply`, `resume`, `rollback`)을, `--status`는 계획 단계 또는 마지막 실행 결과(`success`, `failed`, `awaiting_external`)를 조회합니다.
+- 새 기록은 `plans/PLAN_ID.json.events/` 아래에 실행 ID별로 최대 1MiB의 JSONL 파일을 원자적으로 저장합니다. 기존 `.json.runs` 배열도 함께 읽습니다. 구버전에서는 새 실행 기록이 보이지 않습니다. `history-index/`는 필요할 때 다시 만드는 조회용 캐시입니다. 업그레이드 후 첫 조회는 보존된 모든 계획을 읽을 수 있습니다.
+- `deployment_status`와 `audit_status`를 따로 확인하세요. `audit_write_failed`로 종료해도 배포 상태가 `complete`이면 배포가 반영된 상태입니다. 재실행 전에 `managed status --plan PLAN_ID`로 확인하고 기록 저장 문제를 별도로 해결하세요. 외부 승인 대기 종료 코드는 기존과 같은 4입니다.
 
 ### 대상별 단계적 배포 (v3.2)
 

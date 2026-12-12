@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"filippo.io/mkcert/internal/managed"
+	"filippo.io/mkcert/internal/managed/transition"
 )
 
 type stageRun struct {
@@ -36,14 +37,14 @@ func (s managedStore) runStages(ctx context.Context, run composeCommand, state *
 			}
 		}
 		if last != nil {
-			switch last.Status {
-			case "verified":
-				for _, id := range stage.Deployments {
-					if p.Rollout[id] != "verified" {
-						return fmt.Errorf("stage %q checkpoint differs from deployment", stage.ID)
-					}
-				}
+			skip, err := transition.Checkpoint(stage.ID, last.Status, stage.Deployments, p.Rollout)
+			if err != nil {
+				return err
+			}
+			if skip {
 				continue
+			}
+			switch last.Status {
 			case "restoring":
 				if err := s.restoreStage(ctx, run, p, stage, last, report); err != nil {
 					return err

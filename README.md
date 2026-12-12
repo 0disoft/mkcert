@@ -342,7 +342,20 @@ With `rollback_stage`, a failed stage restores its touched destinations in rever
 
 An `approval` policy automatically gates deployment, including `renew --apply` and `watch --apply`. Assign each external check to exactly one required entry or group. Each group counts valid signatures from distinct verifier keys. The example needs `primary` plus two different keys in `remote`. Exit 4 means the candidate awaits proof. Use the challenge, attest, submit and resume steps below. The signed project digest covers both policies. Changes to the project or candidate invalidate the old approval. CA retirement still needs live coverage for every certificate. Without an approval policy, `--require-external-tls` still requires all external checks.
 
-`history` lists retained plans, including retired projects. `inspect` selects one plan. In `audit.plans`, compare previous and candidate fingerprints alongside the phase, stage results, proof status and execution timings. A rolled-back candidate may no longer be live. Timing starts with operations run by v3.8. Older records omit unknown values. Execution details are stored beside each plan in a `.json.runs` file and removed with that plan by history pruning.
+`history` lists retained plans, including retired projects. `inspect` selects one plan. In `audit.plans`, compare previous and candidate fingerprints alongside the phase, stage results, proof status and execution timings. A rolled-back candidate may no longer be live. Timing starts with operations run by v3.8. Older records omit unknown values. History pruning removes execution records with their plan.
+
+### Execution history (v3.10)
+
+```sh
+mkcert managed history --state ./state --ca dev --project app --since 30d --status failed --limit 20
+mkcert managed history --state ./state --ca dev --project app --since 30d --status failed --limit 20 --cursor TOKEN
+mkcert managed history --state ./state --ca dev --operation rollback --limit 10
+```
+
+- Without a limit, history still returns all matches. Set `--limit` to 1–1000 and pass `audit.next_cursor` as `TOKEN` with the same filters. No cursor means the last page. This is a live view. Plans updated between requests may move.
+- Executed plans come first, newest run first, then unexecuted plans by creation time. `--since` accepts a positive duration such as `30d` or `24h` and excludes undated plans. `--operation` matches the plan kind (`deploy`, `retire`) or latest action (`apply`, `resume`, `rollback`). `--status` matches a plan phase or latest run outcome (`success`, `failed`, `awaiting_external`).
+- New executions use one atomic JSONL segment per execution ID under `plans/PLAN_ID.json.events/`. Each segment is capped at 1 MiB. Legacy `.json.runs` arrays remain readable. Earlier releases cannot see the new events. The disposable `history-index/` cache is rebuilt on demand. A first query after upgrading may read all retained plans.
+- Check `deployment_status` and `audit_status` independently. If a command exits with `audit_write_failed` and deployment status `complete`, the deployment committed. Check `managed status --plan PLAN_ID` before retrying. Restore audit storage separately. External approval still uses exit code 4.
 
 ### Progressive deployments (v3.2)
 

@@ -19,6 +19,7 @@ type managedRenewalReport struct {
 }
 
 type managedRenewalProject struct {
+	executionResult
 	Approval     *batchApproval              `json:"approval,omitempty"`
 	Project      string                      `json:"project_id"`
 	Status       string                      `json:"status"`
@@ -136,6 +137,7 @@ func (s managedStore) renewProjects(ctx context.Context, run composeCommand, sta
 		item := managedReport{Phase: "failed", Renewal: &managedRenewalReport{Status: "failed"}}
 		err := s.renewProject(ctx, run, state, c, row.Project, &item)
 		row.Status, row.PlanID, row.Phase = item.Renewal.Status, item.PlanID, item.Phase
+		row.executionResult = item.executionResult
 		row.Certificates = item.Renewal.Certificates
 		if err == nil || errors.Is(err, errProjectNeedsIssuance) {
 			row.Phase = "complete"

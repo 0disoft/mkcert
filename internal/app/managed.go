@@ -21,6 +21,9 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	limit                                                         int
+	since                                                         time.Duration
+	status, cursor                                                string
 	verb, preset, directory, certificateID                        string
 	names                                                         []string
 	noContext, usedContext, watchResolve                          bool
@@ -105,7 +108,15 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&c.legacy, "legacy", "", "original project for importing PEM pairs")
 	flags.StringVar(&c.source, "from-caroot", "", "legacy CA directory")
 	flags.StringVar(&c.out, "out", "", "new output file")
-	flags.StringVar(&c.operation, "operation", "deploy", "deploy or retire")
+	if c.action == "history" {
+		flags.StringVar(&c.operation, "operation", "", "plan kind or latest execution action")
+	} else {
+		flags.StringVar(&c.operation, "operation", "deploy", "deploy or retire")
+	}
+	flags.IntVar(&c.limit, "limit", 0, "maximum plans to return (1-1000)")
+	flags.StringVar(&c.status, "status", "", "plan phase or latest execution result")
+	flags.StringVar(&c.cursor, "cursor", "", "next_cursor from the preceding page")
+	flags.Func("since", "maximum age of latest run or creation, e.g. 30d", func(v string) error { d, err := historyAge(v); c.since = d; return err })
 	flags.StringVar(&c.deployment, "deployment", "", "deployment ID for a manual progressive rollout")
 	flags.BoolVar(&c.rotation, "rotation", false, "migrate projects after activating a new CA")
 	flags.StringVar(&c.planID, "plan", "", "saved plan ID")
@@ -172,6 +183,12 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			err = fmt.Errorf("--timeout must be positive")
 		case f.Name == "keep-generations" && c.keepGenerations < 1:
 			err = fmt.Errorf("--keep-generations must be positive")
+		case f.Name == "limit" && (c.limit < 1 || c.limit > 1000):
+			err = fmt.Errorf("--limit must be between 1 and 1000")
+		case f.Name == "operation" && c.action == "history" && !slices.Contains([]string{"deploy", "retire", "apply", "resume", "rollback"}, c.operation):
+			err = fmt.Errorf("invalid history operation")
+		case f.Name == "status" && !slices.Contains([]string{"failed", "success", "planned", "staged", "removing", managedAwaitingExternal, "verified", "complete", "reverting", "reverted", "rolled_back"}, c.status):
+			err = fmt.Errorf("invalid history status")
 		case f.Name == "parallel" && (c.parallel < 1 || c.parallel > 4):
 			err = fmt.Errorf("--parallel must be between 1 and 4")
 		case f.Name == "plan" && c.planID != "" && !operationID.MatchString(c.planID):
@@ -276,6 +293,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 }
 
 type managedReport struct {
+	executionResult
 	Audit       *auditReport `json:"audit,omitempty"`
 	destination string
 	Diff        *deploymentDiff `json:"diff,omitempty"`

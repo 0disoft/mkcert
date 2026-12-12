@@ -16,6 +16,7 @@ import (
 
 // Keep the wire type independent of reports: no raw errors, paths, PEMs or endpoint names.
 type watchEvent struct {
+	executionResult
 	Version     int       `json:"schema_version"`
 	At          time.Time `json:"timestamp"`
 	CA          string    `json:"ca_id"`

@@ -31,6 +31,13 @@ func (s managedStore) watchProject(ctx context.Context, run composeCommand, c ma
 	row := managedRenewalProject{Project: id}
 	err = s.renewLockedProject(ctx, run, c, &row, current.LookupProject(id).Pending, &current)
 	slot := current.LookupProject(id)
+	if row.AuditStatus == "failed" {
+		result.failed = true
+		result.events = append(result.events, watchEvent{executionResult: row.executionResult, Event: "audit.failed", Status: "failed", Plan: row.PlanID, Reason: "audit_write_failed"})
+		if row.DeploymentStatus == "complete" {
+			return result
+		}
+	}
 	switch {
 	case errors.Is(err, errManagedExternalVerificationRequired):
 		result.waiting = true

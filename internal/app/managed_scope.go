@@ -10,6 +10,7 @@ import (
 
 	"filippo.io/mkcert/internal/fileio"
 	"filippo.io/mkcert/internal/managed"
+	"filippo.io/mkcert/internal/managed/transition"
 )
 
 func artifactID(d *managed.Deployment) string {
@@ -203,21 +204,17 @@ func (s managedStore) updateReservation(state *managed.Authority, p *managedPlan
 	if latest.Epoch != state.Epoch || latest.Pending != "" || slot.Revision != state.LookupProject(p.Project).Revision || slot.Registration.ID == "" {
 		return fmt.Errorf("project or authority changed before publication")
 	}
+	change, err := transition.Reservation(slot.Pending, p.ID, commit)
+	if err != nil || !change {
+		return err
+	}
 	if commit {
-		if slot.Pending != p.ID {
-			return fmt.Errorf("project reservation changed")
-		}
 		slot.Deployment = state.LookupProject(p.Project).Deployment
 		slot.Pending, slot.Last, slot.Resources = "", p.ID, nil
 		latest.Revision++
 		slot.Revision = latest.Revision
 	} else {
-		if slot.Pending != "" && slot.Pending != p.ID {
-			return fmt.Errorf("project reserved by plan %s", slot.Pending)
-		}
-		if slot.Pending == p.ID {
-			return nil
-		}
+
 		resources := managedResources(*p)
 		if p.Version == 3 && !slices.Equal(resources, p.Resources) {
 			return fmt.Errorf("deployment resources changed")

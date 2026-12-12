@@ -41,6 +41,7 @@ type historyRow struct {
 	path     string
 	info     os.FileInfo
 	runs     os.FileInfo
+	events   []os.FileInfo
 }
 
 // Unregister inspects past Compose mounts through their plans. Keep that
@@ -107,12 +108,30 @@ func (s managedStore) pruneHistory(ctx context.Context, a managed.Authority, c m
 			return err
 		}
 		row := &result.History[len(result.History)-1]
+		entries, err := managedMaintenanceDir(row.path + ".events")
+		if err != nil {
+			return err
+		}
+		if _, err := s.readRuns(p.ID); err != nil {
+			return err
+		}
+		if entries != nil {
+			row.events = make([]os.FileInfo, 0, len(entries))
+		}
+		for _, entry := range entries {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			row.events = append(row.events, info)
+			row.Bytes += info.Size()
+			if info.ModTime().After(row.Modified) {
+				row.Modified = info.ModTime().UTC()
+			}
+		}
 		if info, err := os.Lstat(row.path + ".runs"); err == nil {
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("expected regular plan audit file")
-			}
-			if _, err := s.readRuns(p.ID); err != nil {
-				return err
 			}
 			row.runs = info
 			row.Bytes += info.Size()
@@ -199,6 +218,9 @@ func (s managedStore) pruneHistory(ctx context.Context, a managed.Authority, c m
 			row.Status, row.Reason = "failed", "removal_failed"
 			return fmt.Errorf("remove %s %q: %w", row.Kind, row.ID, err)
 		}
+		if row.Kind == "plan" {
+			s.dropHistoryEntry(row.ID)
+		}
 		row.Status = "removed"
 		result.Removed += row.Bytes
 	}
@@ -216,6 +238,26 @@ func (row historyRow) remove(root *os.Root) error {
 	}
 	if !os.SameFile(info, row.info) || info.Size() != row.info.Size() || !info.ModTime().Equal(row.info.ModTime()) {
 		return fmt.Errorf("history file changed during inspection")
+	}
+	if row.events != nil {
+		dir := path + ".events"
+		for _, event := range row.events {
+			current, err := root.Lstat(filepath.Join(dir, event.Name()))
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(current, event) || current.Size() != event.Size() || !current.ModTime().Equal(event.ModTime()) {
+				return fmt.Errorf("audit event changed during inspection")
+			}
+		}
+		for _, event := range row.events {
+			if err := root.Remove(filepath.Join(dir, event.Name())); err != nil {
+				return err
+			}
+		}
+		if err := root.Remove(dir); err != nil {
+			return err
+		}
 	}
 	if row.runs != nil {
 		audit, err := root.Lstat(path + ".runs")

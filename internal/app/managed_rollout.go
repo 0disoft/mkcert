@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"filippo.io/mkcert/internal/managed"
+	"filippo.io/mkcert/internal/managed/transition"
 )
 
 // A rollout owns one plan, reservation and candidate. Its targets may be
@@ -15,15 +16,10 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 	if !p.currentFor(*state) || p.Current != state.Current || p.OldCA != state.Previous {
 		return fmt.Errorf("rollout is stale")
 	}
-	if id != "" && p.Policy != nil {
-		return fmt.Errorf("cannot override rollout stages")
-	}
 	if action == "rollback" {
-		if state.LookupProject(p.Project).Pending != p.ID || p.Rollout[id] == "" || p.Rollout[id] == "pending" {
-			return fmt.Errorf("deployment %q is not staged", id)
-		}
-		if p.Rollout[id] == "restored" {
-			return nil
+		change, err := transition.DestinationRollback(id, p.Rollout[id], state.LookupProject(p.Project).Pending == p.ID)
+		if err != nil || !change {
+			return err
 		}
 		// Any previous proofs predate this change to the live generation.
 		p.Phase, p.Evidence = "staged", nil

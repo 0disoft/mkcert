@@ -1,12 +1,10 @@
 package app
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"time"
 
@@ -14,6 +12,8 @@ import (
 )
 
 type planRun struct {
+	ID        string       `json:"execution_id,omitempty"`
+	Status    string       `json:"status,omitempty"`
 	Operation string       `json:"operation"`
 	Started   time.Time    `json:"started_at"`
 	Duration  int64        `json:"duration_ms"`
@@ -28,7 +28,8 @@ type auditCheck struct {
 	Reason  string `json:"reason_code,omitempty"`
 }
 type auditReport struct {
-	Plans []auditPlan `json:"plans"`
+	NextCursor string      `json:"next_cursor,omitempty"`
+	Plans      []auditPlan `json:"plans"`
 }
 type auditPlan struct {
 	Quorums      []quorumResult          `json:"approved_groups,omitempty"`
@@ -72,26 +73,20 @@ func auditChecks(project string, tls *projectTLSReport, node, host []nodeProbeRe
 	return rows
 }
 
-// Execution timing is separate from the recovery journal so v6/v7 plans
-// remain readable by older binaries and audit writes do not reset approval age.
-func (s managedStore) readRuns(id string) ([]planRun, error) {
-	var runs []planRun
-	err := readCAState(s.planPath(id)+".runs", &runs)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	return runs, err
-}
-
 func (s managedStore) recordRun(p managedPlan, action string, start time.Time, result error, r *managedReport) error {
-	run := planRun{Operation: action, Started: start.UTC(), Duration: time.Since(start).Milliseconds(), Checks: auditChecks(p.Project, r.TLS, r.Node, r.Host, r.Projects)}
+	r.executionResult = executionResult{ExecutionID: newOperationID(), DeploymentStatus: p.Phase, AuditStatus: "failed"}
+	run := planRun{ID: r.ExecutionID, Status: "success", Operation: action, Started: start.UTC(), Duration: time.Since(start).Milliseconds(), Checks: auditChecks(p.Project, r.TLS, r.Node, r.Host, r.Projects)}
 	saved, err := s.loadPlan(p.ID)
 	if err != nil {
 		return errors.Join(result, err)
 	}
 	run.Phase = saved.Phase
+	if result != nil {
+		run.Status = "failed"
+	}
 	switch {
 	case errors.Is(result, errManagedExternalVerificationRequired):
+		run.Status = managedAwaitingExternal
 		run.Reason = "external_verification_required"
 	case errors.Is(result, context.Canceled):
 		run.Reason = "cancelled"
@@ -105,18 +100,21 @@ func (s managedStore) recordRun(p managedPlan, action string, start time.Time, r
 	case action == "rollback":
 		run.Reason = "operator_requested"
 	}
-	runs, err := s.readRuns(p.ID)
-	if err == nil {
-		err = writeCAState(s.planPath(p.ID)+".runs", append(runs, run))
-	}
-	if err != nil {
+	r.DeploymentStatus = saved.Phase
+	if err := s.appendRun(p.ID, run); err != nil {
+		if result == nil {
+			r.Reason = "audit_write_failed"
+		}
 		return errors.Join(result, fmt.Errorf("record %s audit (plan phase %s): %w", p.ID, saved.Phase, err))
 	}
+	r.AuditStatus = "recorded"
+	s.cacheExecution(saved, []planRun{run})
 	return result
 }
 
 func (s managedStore) audit(c managedCommand, r *managedReport) error {
 	var plans []managedPlan
+	var next string
 	if c.action == "inspect" {
 		p, err := s.loadPlan(c.planID)
 		if err != nil {
@@ -126,13 +124,13 @@ func (s managedStore) audit(c managedCommand, r *managedReport) error {
 		r.PlanID, r.Project = p.ID, p.Project
 	} else {
 		var err error
-		plans, err = s.maintenancePlans()
+		plans, next, err = s.historyPage(c)
 		if err != nil {
 			return err
 		}
 		r.Project = c.project
 	}
-	audit := &auditReport{Plans: []auditPlan{}}
+	audit := &auditReport{NextCursor: next, Plans: []auditPlan{}}
 	for _, p := range plans {
 		row := auditPlan{Quorums: p.Quorums, ID: p.ID, Project: p.Project, Operation: p.Kind, Phase: p.Phase, Created: p.Created, Stages: p.Stages, Destinations: p.Rollout, Approved: p.ExternalApprovedAt, Policy: p.Policy, Approval: p.Approval}
 		for _, member := range p.Members {
@@ -180,27 +178,6 @@ func (s managedStore) audit(c managedCommand, r *managedReport) error {
 		}
 		audit.Plans = append(audit.Plans, row)
 	}
-	slices.SortFunc(audit.Plans, func(x, y auditPlan) int {
-		if len(x.Runs) > 0 && len(y.Runs) > 0 {
-			return cmp.Or(y.Runs[len(y.Runs)-1].Started.Compare(x.Runs[len(x.Runs)-1].Started), cmp.Compare(x.ID, y.ID))
-		}
-		if len(x.Runs) > 0 {
-			return -1
-		}
-		if len(y.Runs) > 0 {
-			return 1
-		}
-		if x.Created != nil && y.Created != nil {
-			return cmp.Or(y.Created.Compare(*x.Created), cmp.Compare(x.ID, y.ID))
-		}
-		if x.Created != nil {
-			return -1
-		}
-		if y.Created != nil {
-			return 1
-		}
-		return cmp.Compare(x.ID, y.ID)
-	})
 	r.Audit = audit
 	return nil
 }
