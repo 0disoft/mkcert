@@ -82,33 +82,11 @@ func (j *managedRotationRun) validate(a managed.Authority) error {
 // Called under the exclusive authority lock. Never infer permission to change
 // OS trust from registered projects, or to retire a root from a resume alone.
 func (s managedStore) rotate(ctx context.Context, run composeCommand, a *managed.Authority, c managedCommand, r *managedReport) error {
-	var j managedRotationRun
-	if c.apply {
-		if a.Previous != "" || a.Next != "" {
-			return fmt.Errorf("rotation already in progress; use rotate --resume or finish the manual rotation")
-		}
-		if err := s.inspectRotation(ctx, *a, r); err != nil {
-			return err
-		}
-		j = managedRotationRun{Version: 1, CA: a.ID, ID: newOperationID(), Old: a.Current, Registry: a.RegistryRevision, ECDSA: c.ecdsa, Timeout: c.timeout, Parallel: c.parallel}
-		for _, id := range a.ProjectIDs() {
-			j.Projects = append(j.Projects, rotationStep{ID: id, Status: "pending"})
-		}
-		if err := s.checkpointRotation(&j, "preparing"); err != nil {
-			return err
-		}
-	} else {
-		if err := readCAState(s.rotationPath(), &j); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("no saved rotation; start with rotate --apply")
-			}
-			return err
-		}
-	}
-	if err := j.validate(*a); err != nil {
+	j, err := s.openRotation(ctx, *a, c, r)
+	if err != nil {
 		return err
 	}
-	r.Rotation = &j
+	r.Rotation = j
 	// Derive the operator guidance from live state, never from the checkpoint.
 	j.Recovery = nil
 	defer func() { r.Phase = j.Phase; j.Recovery = j.recovery(*a, r.Plan) }()
@@ -118,32 +96,8 @@ func (s managedStore) rotate(ctx context.Context, run composeCommand, a *managed
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if j.Phase == "preparing" {
-		if a.Current != j.Old || a.Previous != "" {
-			return fmt.Errorf("authority changed before preparation")
-		}
-		if a.Next == "" {
-			if err := s.prepareCA(a, j.ECDSA); err != nil {
-				return err
-			}
-		}
-		j.Next = a.Next
-		if err := s.checkpointRotation(&j, "trust"); err != nil {
-			return err
-		}
-	}
-	if j.Phase == "trust" {
-		if a.Current == j.Old && a.Next == j.Next && a.Next != "" {
-			if err := s.activateCA(a); err != nil {
-				return fmt.Errorf("verify the next CA in the recorded stores before rotate --resume: %w", err)
-			}
-		}
-		if a.Current != j.Next || a.Previous != j.Old {
-			return fmt.Errorf("CA rotation was changed or rolled back")
-		}
-		if err := s.checkpointRotation(&j, "migrating"); err != nil {
-			return err
-		}
+	if err := s.activateRotation(a, j); err != nil {
+		return err
 	}
 	if a.Current != j.Next || a.Next != "" {
 		return fmt.Errorf("saved rotation does not match active CA")
@@ -158,13 +112,13 @@ func (s managedStore) rotate(ctx context.Context, run composeCommand, a *managed
 		return fmt.Errorf("previous CA changed during rotation")
 	}
 	if j.Phase == "migrating" {
-		if err := s.rotateProjects(ctx, run, a, &j, false, r); err != nil {
+		if err := s.rotateProjects(ctx, run, a, j, false, r); err != nil {
 			return err
 		}
 		if err := s.validateMigrated(*a, false); err != nil {
 			return err
 		}
-		if err := s.checkpointRotation(&j, "awaiting_confirmation"); err != nil {
+		if err := s.checkpointRotation(j, "awaiting_confirmation"); err != nil {
 			return err
 		}
 	}
@@ -176,12 +130,77 @@ func (s managedStore) rotate(ctx context.Context, run composeCommand, a *managed
 			return err
 		}
 		j.Confirmed = j.ID
-		if err := s.checkpointRotation(&j, "single_trust"); err != nil {
+		if err := s.checkpointRotation(j, "single_trust"); err != nil {
 			return err
 		}
 	}
+	return s.retireRotationPlan(ctx, run, a, j, r)
+}
+
+func (s managedStore) openRotation(ctx context.Context, a managed.Authority, c managedCommand, r *managedReport) (*managedRotationRun, error) {
+	var j managedRotationRun
+	if c.apply {
+		if a.Previous != "" || a.Next != "" {
+			return nil, fmt.Errorf("rotation already in progress; use rotate --resume or finish the manual rotation")
+		}
+		if err := s.inspectRotation(ctx, a, r); err != nil {
+			return nil, err
+		}
+		j = managedRotationRun{Version: 1, CA: a.ID, ID: newOperationID(), Old: a.Current, Registry: a.RegistryRevision, ECDSA: c.ecdsa, Timeout: c.timeout, Parallel: c.parallel}
+		for _, id := range a.ProjectIDs() {
+			j.Projects = append(j.Projects, rotationStep{ID: id, Status: "pending"})
+		}
+		if err := s.checkpointRotation(&j, "preparing"); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := readCAState(s.rotationPath(), &j); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("no saved rotation; start with rotate --apply")
+			}
+			return nil, err
+		}
+	}
+	if err := j.validate(a); err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
+func (s managedStore) activateRotation(a *managed.Authority, j *managedRotationRun) error {
+	if j.Phase == "preparing" {
+		if a.Current != j.Old || a.Previous != "" {
+			return fmt.Errorf("authority changed before preparation")
+		}
+		if a.Next == "" {
+			if err := s.prepareCA(a, j.ECDSA); err != nil {
+				return err
+			}
+		}
+		j.Next = a.Next
+		if err := s.checkpointRotation(j, "trust"); err != nil {
+			return err
+		}
+	}
+	if j.Phase == "trust" {
+		if a.Current == j.Old && a.Next == j.Next && a.Next != "" {
+			if err := s.activateCA(a); err != nil {
+				return fmt.Errorf("verify the next CA in the recorded stores before rotate --resume: %w", err)
+			}
+		}
+		if a.Current != j.Next || a.Previous != j.Old {
+			return fmt.Errorf("CA rotation was changed or rolled back")
+		}
+		if err := s.checkpointRotation(j, "migrating"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s managedStore) retireRotationPlan(ctx context.Context, run composeCommand, a *managed.Authority, j *managedRotationRun, r *managedReport) error {
 	if j.Phase == "single_trust" {
-		if err := s.rotateProjects(ctx, run, a, &j, true, r); err != nil {
+		if err := s.rotateProjects(ctx, run, a, j, true, r); err != nil {
 			return err
 		}
 		if err := s.validateMigrated(*a, true); err != nil {
@@ -192,7 +211,7 @@ func (s managedStore) rotate(ctx context.Context, run composeCommand, a *managed
 			return err
 		}
 		j.Retirement = planned.PlanID
-		if err := s.checkpointRotation(&j, "retiring"); err != nil {
+		if err := s.checkpointRotation(j, "retiring"); err != nil {
 			return err
 		}
 	}
@@ -222,7 +241,7 @@ func (s managedStore) rotate(ctx context.Context, run composeCommand, a *managed
 	if a.Previous != "" || a.Last != p.ID {
 		return fmt.Errorf("retirement was rolled back")
 	}
-	return s.checkpointRotation(&j, "complete")
+	return s.checkpointRotation(j, "complete")
 }
 
 func (s managedStore) validateMigrated(a managed.Authority, single bool) error {
