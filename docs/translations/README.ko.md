@@ -286,6 +286,27 @@ mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.
 
 [v3 응답](../../schema/mkcert-managed-report-v3.schema.json)에서는 `action`이 `operation`으로 바뀝니다. 프로젝트가 하나여도 `authority.projects[ID]`에서 `revision`과 승인 대기 중인 `pending_plan`을 확인하세요. 승인 대기 중에도 다른 프로젝트를 배포할 수 있습니다. 파일 디렉터리와 Compose 프로젝트가 겹치면 실행을 막고, 대기 중인 배포가 있으면 CA 교체를 차단합니다. 계획은 CA 세대 번호와 해당 프로젝트의 리비전 및 활성 배포 세대를 기준으로 검증합니다.
 
+### 파일 배포 시작하기 (v3.9)
+
+새 프로젝트 디렉터리에서 실행하세요. 기존 CA를 쓰면 `init`을 생략하고, `PLAN_ID`는 `plan`이 반환한 ID로 바꾸세요. 아래 명령은 시스템 신뢰 저장소를 변경하지 않습니다.
+
+```sh
+mkcert managed scaffold --project my-app --ca dev --name localhost --name 127.0.0.1 --preset file --out mkcert.json
+mkcert managed validate --config mkcert.json
+mkcert managed context set --state ~/.mkcert-state --ca dev --project my-app
+mkcert managed init
+mkcert managed register --config mkcert.json
+mkcert managed diff
+mkcert managed plan
+mkcert managed apply --plan PLAN_ID
+mkcert managed resolve --directory ./local-tls --certificate api --format json
+mkcert managed resolve --directory ./local-tls --certificate api --watch --interval 1s
+```
+
+- `scaffold`는 검증한 설정을 새 파일에만 씁니다. 기본 `file`은 인증서 ID가 `api`인 v6 프로젝트를 만듭니다. 이름을 생략하면 `localhost`를 씁니다. `multi`는 `local-tls`와 `worker-tls`를 쓰는 v7 프로젝트입니다. v6 `compose`는 `compose.yaml`의 `web` 서비스를 사용하고, v6 `mtls`는 클라이언트 인증서와 인증이 필요한 `/health` 검사를 추가합니다. 두 프리셋의 검사 주소는 `127.0.0.1:8443`입니다. 적용 전에 서비스와 이름, 포트를 환경에 맞게 조정하세요.
+- `context show`와 `context clear`로 사용자 설정 디렉터리의 `mkcert-0disoft/context.json`에 저장한 기본값을 조회하거나 삭제합니다. 현재 디렉터리와 무관하게 `--state`를 지원하는 명령에 적용하며 명시한 플래그가 우선합니다. `--state`와 `--ca`를 모두 지정하거나 `--no-context`를 쓰면 기본값 전체를 무시합니다. 상태 경로나 CA를 바꾸거나 `--all`, CA 폐기 계획, 계획별 상태 조회를 쓰면 저장한 프로젝트를 적용하지 않습니다. `unregister`에는 프로젝트를 직접 지정해야 합니다. 기본값을 사용하면 실제 대상이 표준 오류에 표시됩니다.
+- `resolve`는 신뢰할 수 있는 배포 디렉터리에서 선택된 세대의 인증서·키 쌍, 지문, 발급자 서명을 확인하고 키 내용 없이 절대 경로를 출력합니다. `deployment_id`가 빈 문자열이면 기존 인증서 사용을 중단하세요. `--watch`는 첫 배포 파일을 기다린 뒤 결과가 바뀔 때마다 JSON 한 줄을 출력합니다. 조회 간격(기본 1초, 최소 100ms)보다 짧은 단계는 놓칠 수 있으며 잘못된 인증서나 키를 발견하면 오류로 종료합니다. PATH에 `mkcert`를 등록하고 [Node.js](../../examples/resolve/load.mjs), [Go](../../examples/resolve/main.go), [Python](../../examples/resolve/load.py) 예제로 한 번씩 불러올 수 있습니다.
+
 ### 배포 정책과 감사 보고서 (v3.8)
 
 [스키마 8](../../schema/mkcert-project-v8.schema.json)은 v3 상태에서 사용하는 v7 설정을 확장합니다. 정책을 사용하려면 `schema_version`을 8로 지정하고 아래 두 필드 중 하나 또는 둘 다 추가하세요. 이 예시는 `local`과 `gateway` 배포 대상 및 네 개의 `external_tls` 검사가 이미 정의된 경우입니다. 정책 프로젝트에는 v3.8 이상을 사용하세요. 기존 v6·v7 설정은 그대로 사용할 수 있습니다.

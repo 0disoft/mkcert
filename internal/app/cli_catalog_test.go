@@ -10,6 +10,7 @@ import (
 )
 
 func TestManagedCatalog(t *testing.T) {
+	isolateManagedContext(t)
 	sets := completionSets()
 	seen := map[string]bool{}
 	for _, spec := range managedCommands {

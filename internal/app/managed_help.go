@@ -15,6 +15,9 @@ type managedSpec struct {
 }
 
 var managedCommands = []managedSpec{
+	{"scaffold", "project ca out", "preset name", "Create a validated project manifest without overwriting files. Repeat --name for additional SANs."},
+	{"context", "", "state ca project", "set --state DIR --ca ID [--project ID] saves user defaults. show prints them and clear removes them."},
+	{"resolve", "directory certificate", "format watch interval", "Print selected PEM paths as JSON. --watch streams changes until interrupted."},
 	{"upgrade", "state ca", "check out verify revert", "Migrate v2 state. Choose exactly one of --check, --out DIR, --verify or --revert."},
 	{"init", "state ca", "from-caroot ecdsa compat-v2", "Create a managed authority or import a local root."},
 	{"migrate-project", "ca project config out", "", "Convert a legacy project to a managed manifest."},
@@ -53,15 +56,31 @@ func lookupManaged(name string) (managedSpec, bool) {
 	return managedSpec{}, false
 }
 
-func (s managedSpec) options() []string { return strings.Fields(s.required + " " + s.optional) }
+func (s managedSpec) options() []string {
+	names := strings.Fields(s.required + " " + s.optional)
+	if slices.Contains(names, "state") && s.name != "context" {
+		names = append(names, "no-context")
+	}
+	return names
+}
+
 func (s managedSpec) synopsis() string {
 	var line strings.Builder
 	line.WriteString("mkcert managed " + s.name)
-	optional := strings.Fields(s.optional)
+	if s.name == "context" {
+		line.WriteString(" set|show|clear")
+	}
+	optional := strings.Fields(s.optional + " no-context")
 	for _, option := range s.options() {
 		label := "--" + option
 		switch option {
-		case "state", "from-caroot":
+		case "preset":
+			label += " file|compose|mtls|multi"
+		case "name":
+			label += " NAME"
+		case "certificate":
+			label += " ID"
+		case "state", "from-caroot", "directory":
 			label += " DIR"
 		case "ca", "project", "plan", "group", "deployment":
 			label += " ID"
@@ -80,7 +99,11 @@ func (s managedSpec) synopsis() string {
 		case "timeout", "older-than", "interval", "approval-timeout":
 			label += " DURATION"
 		case "format":
-			label += " json|table|summary"
+			if s.name == "resolve" {
+				label += " json"
+			} else {
+				label += " json|table|summary"
+			}
 		case "generation":
 			label += " current|next"
 		case "operation":
@@ -116,6 +139,9 @@ func (s managedSpec) help(flags *flag.FlagSet) string {
 	for _, name := range s.options() {
 		f := flags.Lookup(name)
 		usage := f.Usage
+		if s.name == "resolve" && name == "format" {
+			usage = "output format: json"
+		}
 		if name == "deployment" && (s.name == "status" || s.name == "diff") {
 			usage = "filter by deployment ID"
 		}

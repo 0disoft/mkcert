@@ -9,33 +9,15 @@ import (
 	"reflect"
 
 	"filippo.io/mkcert/internal/certificate"
+	"filippo.io/mkcert/internal/consumer"
 	"filippo.io/mkcert/internal/fileio"
 	"filippo.io/mkcert/internal/managed"
 )
 
-const managedFileManifestName = "deployment.json"
+const managedFileManifestName = consumer.ManifestName
 
-type managedFileManifest struct {
-	Version int                    `json:"schema_version"`
-	Project string                 `json:"project_id"`
-	Owner   string                 `json:"owner_sha256"`
-	Plan    string                 `json:"plan_id,omitempty"`
-	Phase   string                 `json:"phase"`
-	Active  *managedFileGeneration `json:"active"`
-	Staged  *managedFileGeneration `json:"staged"`
-}
-
-type managedFileGeneration struct {
-	ID           string                     `json:"deployment_id"`
-	CAFile       string                     `json:"ca_file"`
-	Certificates map[string]managedFilePair `json:"certificates"`
-}
-
-type managedFilePair struct {
-	CertFile string `json:"cert_file"`
-	KeyFile  string `json:"key_file"`
-	Leaf     string `json:"leaf_sha256"`
-}
+type managedFileManifest = consumer.Manifest
+type managedFileGeneration = consumer.Generation
 
 func checkFileDirectory(path string) error {
 	resolved, err := fileio.ResolvedPath(path)
@@ -146,19 +128,7 @@ func checkUnclaimedFileTarget(dir string) error {
 }
 
 func fileGeneration(d *managed.Deployment) *managedFileGeneration {
-	relative := filepath.Join("generations", d.Artifact)
-	g := &managedFileGeneration{
-		ID: d.Artifact, CAFile: filepath.ToSlash(filepath.Join(relative, "ca.pem")),
-		Certificates: make(map[string]managedFilePair, len(d.Leaves)),
-	}
-	for id, leaf := range d.Leaves {
-		g.Certificates[id] = managedFilePair{
-			CertFile: filepath.ToSlash(filepath.Join(relative, id, "tls.crt")),
-			KeyFile:  filepath.ToSlash(filepath.Join(relative, id, "tls.key")),
-			Leaf:     leaf,
-		}
-	}
-	return g
+	return consumer.NewGeneration(d.Artifact, d.Leaves)
 }
 
 func (s managedStore) publishFileGeneration(dir string, d *managed.Deployment, materialize bool) (*managedFileGeneration, error) {

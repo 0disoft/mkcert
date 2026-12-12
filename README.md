@@ -286,6 +286,27 @@ Each file directory receives its selected certificates and a v1 `deployment.json
 
 In [v3 reports](schema/mkcert-managed-report-v3.schema.json), read `operation` in place of `action` and use `authority.projects[ID]` even for one project. Each entry has its own `revision` and optional `pending_plan`. Independent deployments may run while another project awaits approval. Conflicting file directories and Compose projects are reserved. CA rotation waits for pending deployments. Plan validity depends on the CA epoch and the selected project's revision and active generation.
 
+### Start a file deployment (v3.9)
+
+Run in a new project directory. Skip `init` for an existing authority. Replace `PLAN_ID` with the ID from `plan`. These steps do not install trust.
+
+```sh
+mkcert managed scaffold --project my-app --ca dev --name localhost --name 127.0.0.1 --preset file --out mkcert.json
+mkcert managed validate --config mkcert.json
+mkcert managed context set --state ~/.mkcert-state --ca dev --project my-app
+mkcert managed init
+mkcert managed register --config mkcert.json
+mkcert managed diff
+mkcert managed plan
+mkcert managed apply --plan PLAN_ID
+mkcert managed resolve --directory ./local-tls --certificate api --format json
+mkcert managed resolve --directory ./local-tls --certificate api --watch --interval 1s
+```
+
+- `scaffold` validates and creates a new manifest. It refuses to overwrite files. The default `file` preset writes a v6 project with certificate `api` (default name `localhost`). `multi` uses v7 with `local-tls` and `worker-tls`. The v6 `compose` preset expects service `web` in `compose.yaml`. The v6 `mtls` preset adds a client certificate and an authenticated `/health` check. Both checks use `127.0.0.1:8443`. Adapt the service, names and port before applying.
+- `context show` and `context clear` inspect and remove defaults under the user configuration directory (`mkcert-0disoft/context.json`). Defaults apply across directories to commands supporting `--state`. Explicit flags win. Providing both `--state` and `--ca`, or using `--no-context`, bypasses all defaults. Changing state or CA drops the saved project. `--all`, retirement and status by plan ignore it. `unregister` requires an explicit project. Inherited targets print to stderr.
+- `resolve` reads the selected generation from a trusted deployment directory, checks the PEM pair, fingerprint and issuer signature, and prints absolute paths without key contents. An empty `deployment_id` means unload the pair. `--watch` waits for the first manifest and streams changed snapshots as JSON lines. Polling (default 1s, minimum 100ms) can miss short phases. Invalid material ends the stream with an error. See [Node.js](examples/resolve/load.mjs), [Go](examples/resolve/main.go) and [Python](examples/resolve/load.py) for one-shot loading with `mkcert` on PATH.
+
 ### Deployment policies and audit reports (v3.8)
 
 [Schema 8](schema/mkcert-project-v8.schema.json) extends v7 on v3 state. To opt in, set `schema_version` to 8 and add either or both fields below. This fragment assumes destinations `local` and `gateway` and four existing `external_tls` checks. Use v3.8 or later for policy projects. Existing v6 and v7 manifests need no edits.

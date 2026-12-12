@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/mkcert/internal/consumer"
 	"filippo.io/mkcert/internal/managed"
 )
 
@@ -20,6 +21,9 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	verb, preset, directory, certificateID                        string
+	names                                                         []string
+	noContext, usedContext, watchResolve                          bool
 	live, once                                                    bool
 	interval, approvalTimeout                                     time.Duration
 	events                                                        string
@@ -50,6 +54,10 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	if _, ok := lookupManaged(c.action); !ok {
 		return c, fmt.Errorf("unknown managed command %q\n%s", c.action, managedUsage())
 	}
+	if c.action == "context" && len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+		c.verb = args[1]
+		args = args[1:]
+	}
 	flags := c.flags(stderr)
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -58,8 +66,14 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 		fmt.Fprint(stderr, managedHelp(c.action))
 		return nil, err
 	}
+	if err := c.applyContext(flags); err != nil {
+		return c, err
+	}
 	if err := c.validate(flags); err != nil {
 		return c, fmt.Errorf("%w\n%s", err, managedHelp(c.action))
+	}
+	if c.usedContext {
+		fmt.Fprintf(stderr, "managed %s: state=%q ca=%q project=%q\n", c.action, c.root, c.authority, c.project)
 	}
 	return c, nil
 }
@@ -68,9 +82,19 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert managed "+c.action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
+	flags.BoolVar(&c.noContext, "no-context", false, "ignore saved state, CA and project")
+	flags.StringVar(&c.preset, "preset", "file", "file, compose, mtls or multi")
+	flags.Func("name", "certificate name (repeatable, default localhost)", func(name string) error { c.names = append(c.names, name); return nil })
+	flags.StringVar(&c.directory, "directory", "", "file deployment directory")
+	flags.StringVar(&c.certificateID, "certificate", "", "certificate ID")
+	flags.BoolVar(&c.watchResolve, "watch", false, "stream changes as JSON lines")
 	flags.BoolVar(&c.live, "live", false, "check active TLS endpoints, file generations and Compose state")
 	flags.BoolVar(&c.once, "once", false, "run one watch pass and exit")
-	flags.DurationVar(&c.interval, "interval", 5*time.Minute, "maximum interval between project checks (at least 1s)")
+	if c.action == "resolve" {
+		flags.DurationVar(&c.interval, "interval", time.Second, "watch polling interval (at least 100ms)")
+	} else {
+		flags.DurationVar(&c.interval, "interval", 5*time.Minute, "maximum interval between project checks (at least 1s)")
+	}
 	flags.DurationVar(&c.approvalTimeout, "approval-timeout", 24*time.Hour, "flag external approvals inactive for this long")
 	flags.StringVar(&c.events, "events", "jsonl", "watch event format")
 	flags.StringVar(&c.format, "format", "json", "output format: json, table or summary")
@@ -140,6 +164,8 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			err = fmt.Errorf("--%s is unavailable for managed %s", f.Name, c.action)
 		case f.Name == "format" && c.format != "table" && c.format != "summary" && c.format != "json":
 			err = fmt.Errorf("--format must be json, table or summary")
+		case f.Name == "interval" && c.action == "resolve" && !c.watchResolve:
+			err = fmt.Errorf("resolve --interval requires --watch")
 		case f.Name == "ca" && !managedID.MatchString(c.authority):
 			err = fmt.Errorf("--ca must be a lowercase identifier")
 		case f.Name == "timeout" && c.timeout <= 0:
@@ -170,6 +196,23 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return err
 	}
 	switch c.action {
+	case "context":
+		switch c.verb {
+		case "set":
+			if c.root == "" || c.authority == "" {
+				return fmt.Errorf("context set requires --state and --ca")
+			}
+		case "show", "clear":
+			if flags.NFlag() != 0 {
+				return fmt.Errorf("context %s takes no flags", c.verb)
+			}
+		default:
+			return fmt.Errorf("expected context set, show or clear")
+		}
+	case "resolve":
+		if c.format != "json" || c.interval < 100*time.Millisecond {
+			return fmt.Errorf("resolve requires JSON and an interval of at least 100ms")
+		}
 	case "watch":
 		if c.events != "jsonl" || c.interval < time.Second || c.approvalTimeout <= 0 {
 			return fmt.Errorf("watch requires --events jsonl, --interval at least 1s and a positive --approval-timeout")
@@ -266,7 +309,17 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if c.action == "watch" {
+	switch c.action {
+	case "scaffold":
+		return c.scaffold(out)
+	case "context":
+		return c.contextCommand(out)
+	case "resolve":
+		if !c.watchResolve {
+			c.interval = 0
+		}
+		return consumer.Stream(ctx, out, c.directory, c.certificateID, c.interval)
+	case "watch":
 		return c.watch(ctx, out, compose, docker)
 	}
 	report := managedReport{Version: 2, Action: c.action, CA: c.authority, Phase: "failed", Reason: "operation_failed"}
