@@ -6,16 +6,38 @@ import (
 
 const ProjectSchema = 6
 
+type RolloutPolicy struct {
+	Stages    []Stage `json:"stages"`
+	OnFailure string  `json:"on_failure"`
+}
+type Stage struct {
+	ID                     string   `json:"id"`
+	Deployments            []string `json:"deployments"`
+	RequirePreviousHealthy bool     `json:"require_previous_healthy,omitempty"`
+	Observe                string   `json:"observe,omitempty"`
+}
+type ApprovalPolicy struct {
+	Required []string        `json:"required,omitempty"`
+	Groups   []ApprovalGroup `json:"groups,omitempty"`
+}
+type ApprovalGroup struct {
+	ID      string   `json:"id"`
+	Minimum int      `json:"minimum"`
+	Checks  []string `json:"checks"`
+}
+
 type Project struct {
-	Deployments  []Destination `json:"deployments,omitempty"`
-	Version      int           `json:"schema_version"`
-	ID           string        `json:"project_id"`
-	CA           string        `json:"ca_id"`
-	Compose      string        `json:"compose_file,omitempty"`
-	FileTarget   string        `json:"file_target,omitempty"`
-	Certificates []Certificate `json:"certificates"`
-	Targets      []Target      `json:"targets,omitempty"`
-	Checks       []Check       `json:"checks,omitempty"`
+	Rollout      *RolloutPolicy  `json:"rollout,omitempty"`
+	Approval     *ApprovalPolicy `json:"approval,omitempty"`
+	Deployments  []Destination   `json:"deployments,omitempty"`
+	Version      int             `json:"schema_version"`
+	ID           string          `json:"project_id"`
+	CA           string          `json:"ca_id"`
+	Compose      string          `json:"compose_file,omitempty"`
+	FileTarget   string          `json:"file_target,omitempty"`
+	Certificates []Certificate   `json:"certificates"`
+	Targets      []Target        `json:"targets,omitempty"`
+	Checks       []Check         `json:"checks,omitempty"`
 }
 
 type Certificate struct {
@@ -70,10 +92,10 @@ type FileOutput struct {
 	Certificates []string `json:"certificates"`
 }
 
-// Manifest returns the source schema for hashing and storage. In v7 the
+// Manifest returns the source schema for hashing and storage. In v7+ the
 // top-level Compose path and service targets are derived from deployments.
 func (p Project) Manifest() Project {
-	if p.Version == 7 {
+	if p.Version >= 7 {
 		p.Compose = ""
 		p.Targets = nil
 	}

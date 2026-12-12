@@ -82,7 +82,7 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&c.source, "from-caroot", "", "legacy CA directory")
 	flags.StringVar(&c.out, "out", "", "new output file")
 	flags.StringVar(&c.operation, "operation", "deploy", "deploy or retire")
-	flags.StringVar(&c.deployment, "deployment", "", "v7 deployment ID for a progressive rollout")
+	flags.StringVar(&c.deployment, "deployment", "", "deployment ID for a manual progressive rollout")
 	flags.BoolVar(&c.rotation, "rotation", false, "migrate projects after activating a new CA")
 	flags.StringVar(&c.planID, "plan", "", "saved plan ID")
 	flags.StringVar(&c.stores, "stores", "", "trust stores")
@@ -233,6 +233,7 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 }
 
 type managedReport struct {
+	Audit       *auditReport `json:"audit,omitempty"`
 	destination string
 	Diff        *deploymentDiff `json:"diff,omitempty"`
 	Doctor      *doctorReport   `json:"doctor,omitempty"`
@@ -335,6 +336,16 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 		return err
 	}
 	defer unlock()
+	if c.action == "history" || c.action == "inspect" {
+		a, err := store.loadIndex()
+		if err != nil {
+			return err
+		}
+		if a.Version != 3 {
+			return fmt.Errorf("audit commands require v3 state")
+		}
+		return store.audit(c, report)
+	}
 	if c.action == "doctor" {
 		state, err := store.loadIndex()
 		if err != nil {

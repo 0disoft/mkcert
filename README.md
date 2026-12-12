@@ -286,6 +286,43 @@ Each file directory receives its selected certificates and a v1 `deployment.json
 
 In [v3 reports](schema/mkcert-managed-report-v3.schema.json), read `operation` in place of `action` and use `authority.projects[ID]` even for one project. Each entry has its own `revision` and optional `pending_plan`. Independent deployments may run while another project awaits approval. Conflicting file directories and Compose projects are reserved. CA rotation waits for pending deployments. Plan validity depends on the CA epoch and the selected project's revision and active generation.
 
+### Deployment policies and audit reports (v3.8)
+
+[Schema 8](schema/mkcert-project-v8.schema.json) extends v7 on v3 state. To opt in, set `schema_version` to 8 and add either or both fields below. This fragment assumes destinations `local` and `gateway` and four existing `external_tls` checks. Use v3.8 or later for policy projects. Existing v6 and v7 manifests need no edits.
+
+```json
+{
+  "rollout": {
+    "on_failure": "rollback_stage",
+    "stages": [
+      {"id": "canary", "deployments": ["local"], "observe": "15s"},
+      {"id": "services", "deployments": ["gateway"], "require_previous_healthy": true}
+    ]
+  },
+  "approval": {
+    "required": ["primary"],
+    "groups": [{"id": "remote", "minimum": 2, "checks": ["east", "west", "ci"]}]
+  }
+}
+```
+
+```sh
+mkcert managed validate --config project.json
+mkcert managed register --state STATE --ca dev --config project.json
+mkcert managed plan --state STATE --ca dev --project app
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID
+mkcert managed history --state STATE --ca dev --project app
+mkcert managed inspect --state STATE --ca dev --plan PLAN_ID
+```
+
+Replace `PLAN_ID` with the returned plan ID. `rollout` requires at least two destinations. Assign each destination exactly once. Stages and their destinations run in order, and every configured local check must pass. `observe` waits for a positive Go duration and checks the stage again at the end. `require_previous_healthy` rechecks the preceding stage before proceeding. A file destination exposes the candidate under `staged` until the whole plan commits. Compose stages converge every service bound to that destination.
+
+With `rollback_stage`, a failed stage restores its touched destinations in reverse order. Fix the cause and use `managed resume --state STATE --ca dev --plan PLAN_ID` to finish recovery and retry with the same candidate. `rollback_all` rolls back the whole plan. Use a new plan after full rollback. Manual `--deployment` selection cannot override policy order. For mTLS CA rotation that requires overlapping trust, register without `rollout` before preparing the new CA.
+
+An `approval` policy automatically gates deployment, including `renew --apply` and `watch --apply`. Assign each external check to exactly one required entry or group. Each group counts valid signatures from distinct verifier keys. The example needs `primary` plus two different keys in `remote`. Exit 4 means the candidate awaits proof. Use the challenge, attest, submit and resume steps below. The signed project digest covers both policies. Changes to the project or candidate invalidate the old approval. CA retirement still needs live coverage for every certificate. Without an approval policy, `--require-external-tls` still requires all external checks.
+
+`history` lists retained plans, including retired projects. `inspect` selects one plan. In `audit.plans`, compare previous and candidate fingerprints alongside the phase, stage results, proof status and execution timings. A rolled-back candidate may no longer be live. Timing starts with operations run by v3.8. Older records omit unknown values. Execution details are stored beside each plan in a `.json.runs` file and removed with that plan by history pruning.
+
 ### Progressive deployments (v3.2)
 
 For a v7 project with at least two destinations, start with a normal deploy plan. The example below stages the file consumer, rolls it back, then deploys both destinations from the same candidate.

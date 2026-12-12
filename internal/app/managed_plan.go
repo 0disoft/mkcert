@@ -18,6 +18,11 @@ import (
 const managedAwaitingExternal = "awaiting_external"
 
 type managedPlan struct {
+	Quorums            []quorumResult                     `json:"approved_groups,omitempty"`
+	Stages             []stageRun                         `json:"stage_runs,omitempty"`
+	Policy             *managed.RolloutPolicy             `json:"rollout_policy,omitempty"`
+	Approval           *managed.ApprovalPolicy            `json:"approval_policy,omitempty"`
+	Created            *time.Time                         `json:"created_at,omitempty"`
 	Rollout            map[string]string                  `json:"rollout,omitempty"`
 	Outputs            []managed.FileOutput               `json:"file_outputs,omitempty"`
 	Epoch              uint64                             `json:"ca_epoch,omitempty"`
@@ -82,7 +87,7 @@ func (s managedStore) loadPlan(id string) (managedPlan, error) {
 	if err := readCAState(s.planPath(id), &p); err != nil {
 		return p, err
 	}
-	if !validManagedPlanVersion(p) || p.ID != id || (p.Kind != "deploy" && p.Kind != "retire") || p.Revision == 0 ||
+	if !p.validPolicies() || !validManagedPlanVersion(p) || p.ID != id || (p.Kind != "deploy" && p.Kind != "retire") || p.Revision == 0 ||
 		!validManagedPlanScope(p) || !p.validRollout() || !validManagedGroups(p) || !managedFingerprint(p.Current) || p.Timeout <= 0 ||
 		(p.OldCA != "" && !managedFingerprint(p.OldCA)) || (p.Kind == "retire" && p.OldCA == "") ||
 		(p.Previous != nil && !validManagedDeployment(p.Previous)) || (p.Deployment != nil && !validManagedDeployment(p.Deployment)) ||
@@ -188,10 +193,18 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 		if err != nil {
 			return err
 		}
+		if kind == "deploy" {
+			p.Policy, p.Approval = input.config.Rollout, input.config.Approval
+			if p.Policy != nil && p.needsOverlapTrust(input.config) {
+				return fmt.Errorf("mTLS overlap requires a whole-project deployment")
+			}
+		}
 		if kind == "retire" {
 			if err := p.validateRetirement(state, input); err != nil {
 				return err
 			}
+		} else if input.config.Approval != nil {
+			requireExternal = true
 		} else if requireExternal {
 			if !slices.ContainsFunc(input.config.Checks, func(check managed.Check) bool { return check.Kind == "external_tls" }) {
 				return fmt.Errorf("--require-external-tls requires at least one external_tls check in the project")
@@ -200,6 +213,10 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 		}
 	}
 	if state.Version == 3 {
+		if p.Policy != nil || p.Approval != nil {
+			now := time.Now().UTC()
+			p.Created = &now
+		}
 		p.Version, p.Epoch, p.External = 3, state.Epoch, requireExternal
 		if kind == "deploy" {
 			p.ProjectRevision = state.LookupProject(p.Project).Revision
@@ -302,7 +319,8 @@ func (p managedPlan) retirementScopes(state managed.Authority) ([]managedPlan, e
 	return scopes, nil
 }
 
-func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *managed.Authority, id, action, deployment string, report *managedReport) error {
+func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *managed.Authority, id, action, deployment string, report *managedReport) (result error) {
+	started := time.Now()
 	p, err := s.loadPlan(id)
 	if err != nil {
 		return err
@@ -321,6 +339,9 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 	if p.Project != "" && state.LookupProject(p.Project).Registration.ID == "" {
 		return fmt.Errorf("the managed project for this plan is unavailable")
 	}
+	if deployment != "" && p.Policy != nil {
+		return fmt.Errorf("use the whole plan for a policy-controlled rollout")
+	}
 	if deployment != "" {
 		canChange := p.Phase == "planned" || p.Phase == "staged" || (action == "rollback" && p.Phase == managedAwaitingExternal)
 		if p.Version != 3 || p.Kind != "deploy" || !canChange {
@@ -330,6 +351,9 @@ func (s managedStore) runPlan(ctx context.Context, run composeCommand, state *ma
 		if p.Rollout == nil && (!start || p.Phase != "planned") {
 			return fmt.Errorf("start a progressive rollout with apply --deployment")
 		}
+	}
+	if p.Version == 3 && p.Phase != "rolled_back" && (p.Phase != "complete" || action == "rollback") {
+		defer func() { result = s.recordRun(p, action, started, result, report) }()
 	}
 	if deployment != "" || (p.Rollout != nil && p.Phase == "staged" && action != "rollback") {
 		return s.advanceRollout(ctx, run, state, &p, action, deployment, report)
@@ -393,6 +417,9 @@ func (s managedStore) applyPlan(ctx context.Context, run composeCommand, state *
 		if err != nil {
 			return err
 		}
+		if input.config.Rollout != nil && p.Phase == "planned" {
+			return s.advanceRollout(ctx, run, state, p, "apply", "", report)
+		}
 		compose, config, err = p.checkedCompose(ctx, run)
 		if err != nil {
 			return err
@@ -413,6 +440,11 @@ func (s managedStore) applyPlan(ctx context.Context, run composeCommand, state *
 			}
 		}
 		err = s.applyDeploymentPlan(ctx, compose, config, p, input, report)
+		if err != nil && p.Policy != nil && len(p.Stages) > 0 {
+			last := &p.Stages[len(p.Stages)-1]
+			last.Reason = "final_verification_failed"
+			return s.stageFailure(ctx, run, state, p, p.Policy.Stages[len(p.Policy.Stages)-1], last, report, err)
+		}
 	case "retire":
 		err = s.applyRetirementPlan(ctx, run, state, p, report)
 	}
@@ -438,9 +470,11 @@ func (s managedStore) applyPlan(ctx context.Context, run composeCommand, state *
 			return err
 		}
 		approvedAt := time.Now().UTC()
-		if err := requireDeploymentProofs(*p, input.config, state.ID, approvedAt); err != nil {
+		approval, err := deploymentApproval(*p, input.config, state.ID, approvedAt)
+		if err != nil {
 			return fmt.Errorf("%w: %w", errManagedExternalVerificationRequired, err)
 		}
+		p.Quorums = approval.Groups
 		p.ExternalApprovedAt = &approvedAt
 	}
 	p.Phase = "verified"
@@ -461,6 +495,12 @@ func (p managedPlan) matchesActiveDeployment(state managed.Authority) bool {
 func (s managedStore) checkedPlanProject(state managed.Authority, p managedPlan) (managedProjectInput, error) {
 	input, err := s.registeredProject(state, p.Project)
 	if err == nil {
+		if p.Kind == "deploy" && (!reflect.DeepEqual(input.config.Rollout, p.Policy) || !reflect.DeepEqual(input.config.Approval, p.Approval)) {
+			return input, fmt.Errorf("plan policy differs from registered configuration")
+		}
+		if p.Kind == "deploy" && input.config.Approval != nil && !p.requiresDeploymentEvidence() {
+			return input, fmt.Errorf("plan is missing the required approval policy")
+		}
 		if p.Version == 3 && p.Kind == "deploy" && !reflect.DeepEqual(p.Outputs, input.fileOutputs()) {
 			return input, fmt.Errorf("deployment output scope changed after planning")
 		}

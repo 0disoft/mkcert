@@ -351,8 +351,9 @@ func requireDeploymentProofs(p managedPlan, config managed.Project, authority st
 }
 
 type batchApproval struct {
-	Ready       bool     `json:"ready"`
-	Outstanding []string `json:"outstanding_checks,omitempty"`
+	Groups      []quorumResult `json:"groups,omitempty"`
+	Ready       bool           `json:"ready"`
+	Outstanding []string       `json:"outstanding_checks,omitempty"`
 }
 
 func deploymentApproval(p managedPlan, config managed.Project, authority string, now time.Time) (batchApproval, error) {
@@ -360,29 +361,84 @@ func deploymentApproval(p managedPlan, config managed.Project, authority string,
 	if p.Deployment == nil {
 		return approval, fmt.Errorf("the deployment plan has no candidate artifact")
 	}
-	var failures []error
-	count := 0
-	for _, check := range config.Checks {
+	return assessProofs(p, p, config, *p.Deployment, authority, now)
+}
+
+type quorumResult struct {
+	ID      string `json:"id"`
+	Minimum int    `json:"minimum"`
+	Valid   int    `json:"valid"`
+}
+
+// The signed challenge binds the full manifest digest, including both policies.
+// Validate each proof against its candidate before counting independent keys.
+func assessProofs(p, scope managedPlan, cfg managed.Project, d managed.Deployment, authority string, now time.Time) (batchApproval, error) {
+	var a batchApproval
+	invalid := map[string]error{}
+	keys := map[string]string{}
+	var required []string
+	for _, check := range cfg.Checks {
 		if check.Kind != "external_tls" {
 			continue
 		}
-		count++
-		if err := validateExternalEvidence(p.Evidence[p.Project+"/"+check.ID], p, p, check, *p.Deployment, authority, now); err != nil {
-			approval.Outstanding = append(approval.Outstanding, check.ID)
+		keys[check.ID] = check.VerifierKey
+		if cfg.Approval == nil {
+			required = append(required, check.ID)
+		}
+		entry := p.Evidence[scope.Project+"/"+check.ID]
+		if err := validateExternalEvidence(entry, p, scope, check, d, authority, now); err != nil {
+			invalid[check.ID] = err
+		}
+	}
+	if len(keys) == 0 && p.Kind != "retire" {
+		return a, fmt.Errorf("the deployment plan has no required external TLS checks")
+	}
+	var failures []error
+	need := func(id string) {
+		if err := invalid[id]; err != nil {
+			a.Outstanding = append(a.Outstanding, id)
 			failures = append(failures, err)
 		}
 	}
-	if count == 0 {
-		return approval, fmt.Errorf("the deployment plan has no required external TLS checks")
+	if policy := cfg.Approval; policy != nil {
+		required = policy.Required
+		for _, g := range policy.Groups {
+			verified := map[string]bool{}
+			for _, id := range g.Checks {
+				if invalid[id] == nil {
+					verified[keys[id]] = true
+				}
+			}
+			a.Groups = append(a.Groups, quorumResult{g.ID, g.Minimum, len(verified)})
+			if len(verified) < g.Minimum {
+				for _, id := range g.Checks {
+					if !verified[keys[id]] {
+						need(id)
+					}
+				}
+			}
+		}
 	}
-	approval.Ready = len(failures) == 0
-	return approval, errors.Join(failures...)
+	for _, id := range required {
+		need(id)
+	}
+	if len(failures) > 0 {
+		return a, errors.Join(failures...)
+	}
+	if p.Kind == "retire" && cfg.Approval != nil {
+		// A quorum cannot substitute for coverage of a different certificate.
+		cfg.Checks = slices.DeleteFunc(slices.Clone(cfg.Checks), func(c managed.Check) bool { return invalid[c.ID] != nil })
+		if err := (managedProjectInput{config: cfg}).retirementCoverage(); err != nil {
+			return a, err
+		}
+	}
+	a.Ready = true
+	return a, nil
 }
 
 func (s managedStore) requireExternalProofs(state managed.Authority, p managedPlan, scopes []managedPlan) error {
 	now := time.Now().UTC()
 	var earliest time.Time
-	var firstExpiring string
 	for _, scope := range scopes {
 		if p.Version == 3 {
 			scope.ProjectRevision = state.LookupProject(scope.Project).Revision
@@ -391,26 +447,26 @@ func (s managedStore) requireExternalProofs(state managed.Authority, p managedPl
 		if err != nil {
 			return err
 		}
+		d := state.LookupProject(scope.Project).Deployment
+		if d == nil {
+			return fmt.Errorf("project %q has no deployed artifact", scope.Project)
+		}
+		if _, err := assessProofs(p, scope, input.config, *d, state.ID, now); err != nil {
+			return err
+		}
 		for _, check := range input.config.Checks {
 			if check.Kind != "external_tls" {
 				continue
 			}
-			deployment := state.LookupProject(scope.Project).Deployment
-			if deployment == nil {
-				return fmt.Errorf("external TLS check %s/%s has no deployed artifact", scope.Project, check.ID)
-			}
-			id := scope.Project + "/" + check.ID
-			evidence := p.Evidence[id]
-			if err := validateExternalEvidence(evidence, p, scope, check, *deployment, state.ID, now); err != nil {
-				return err
-			}
-			if expires := evidence.Challenge.Expires; earliest.IsZero() || expires.Before(earliest) {
-				earliest, firstExpiring = expires, id
+			entry := p.Evidence[scope.Project+"/"+check.ID]
+			expires := entry.Challenge.Expires
+			if entry.Proof != nil && expires.After(now) && (earliest.IsZero() || expires.Before(earliest)) {
+				earliest = expires
 			}
 		}
 	}
 	if !earliest.IsZero() && !time.Now().Before(earliest) {
-		return fmt.Errorf("external TLS proof for %s expired during retirement verification", firstExpiring)
+		return fmt.Errorf("external TLS proof expired during retirement verification")
 	}
 	return nil
 }

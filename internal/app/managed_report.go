@@ -27,19 +27,22 @@ type authorityView struct {
 	Projects         map[string]projectView `json:"projects"`
 }
 type planView struct {
-	Rollout   map[string]string    `json:"rollout,omitempty"`
-	Version   int                  `json:"schema_version"`
-	ID        string               `json:"id"`
-	Operation string               `json:"operation"`
-	Project   string               `json:"project_id,omitempty"`
-	Phase     string               `json:"phase"`
-	Epoch     uint64               `json:"ca_epoch"`
-	Revision  uint64               `json:"project_revision,omitempty"`
-	Resources []string             `json:"resources,omitempty"`
-	Groups    []managedDeployGroup `json:"groups,omitempty"`
-	Staged    *deploymentView      `json:"staged_deployment,omitempty"`
-	Required  bool                 `json:"require_external_tls,omitempty"`
-	Evidence  map[string]string    `json:"evidence,omitempty"`
+	Policy    *managed.RolloutPolicy  `json:"rollout_policy,omitempty"`
+	Approval  *managed.ApprovalPolicy `json:"approval_policy,omitempty"`
+	Stages    []stageRun              `json:"stage_runs,omitempty"`
+	Rollout   map[string]string       `json:"rollout,omitempty"`
+	Version   int                     `json:"schema_version"`
+	ID        string                  `json:"id"`
+	Operation string                  `json:"operation"`
+	Project   string                  `json:"project_id,omitempty"`
+	Phase     string                  `json:"phase"`
+	Epoch     uint64                  `json:"ca_epoch"`
+	Revision  uint64                  `json:"project_revision,omitempty"`
+	Resources []string                `json:"resources,omitempty"`
+	Groups    []managedDeployGroup    `json:"groups,omitempty"`
+	Staged    *deploymentView         `json:"staged_deployment,omitempty"`
+	Required  bool                    `json:"require_external_tls,omitempty"`
+	Evidence  map[string]string       `json:"evidence,omitempty"`
 }
 type managedSummary struct {
 	Ready     int `json:"ready_to_resume,omitempty"`
@@ -51,6 +54,7 @@ type managedSummary struct {
 	Needed    int `json:"renewal_needed"`
 }
 type managedResponse struct {
+	Audit  *auditReport    `json:"audit,omitempty"`
 	Diff   *deploymentDiff `json:"diff,omitempty"`
 	Doctor *doctorReport   `json:"doctor,omitempty"`
 
@@ -90,7 +94,7 @@ func (r managedReport) public() any {
 	if r.State != nil && r.State.Version == 1 && r.Action != "upgrade" {
 		return r
 	}
-	v := managedResponse{Diff: r.Diff, Doctor: r.Doctor, Version: 3, Operation: r.Action, Status: r.Reason, CA: r.CA, Project: r.Project, PlanID: r.PlanID, Phase: r.Phase, Reason: r.Reason, Detail: r.Detail, TLS: r.TLS, Node: r.Node, Host: r.Host, Trust: r.Trust, Projects: r.Projects, VerifierKey: r.VerifierKey, Validation: r.Validation, Prune: r.Prune, Renewal: r.Renewal}
+	v := managedResponse{Audit: r.Audit, Diff: r.Diff, Doctor: r.Doctor, Version: 3, Operation: r.Action, Status: r.Reason, CA: r.CA, Project: r.Project, PlanID: r.PlanID, Phase: r.Phase, Reason: r.Reason, Detail: r.Detail, TLS: r.TLS, Node: r.Node, Host: r.Host, Trust: r.Trust, Projects: r.Projects, VerifierKey: r.VerifierKey, Validation: r.Validation, Prune: r.Prune, Renewal: r.Renewal}
 	if a := r.State; a != nil {
 		av := &authorityView{Current: a.Current, Next: a.Next, Previous: a.Previous, Epoch: a.Epoch, RegistryRevision: a.RegistryRevision, Pending: a.Pending, Projects: map[string]projectView{}}
 		for id, slot := range a.ProjectRegistry() {
@@ -103,7 +107,7 @@ func (r managedReport) public() any {
 		v.Authority = av
 	}
 	if p := r.Plan; p != nil {
-		pv := &planView{Rollout: p.Rollout, Version: p.Version, ID: p.ID, Operation: p.Kind, Project: p.Project, Phase: p.Phase, Epoch: p.Epoch, Revision: p.ProjectRevision, Resources: p.Resources, Groups: p.Groups, Staged: viewDeployment(p.Deployment), Required: p.requiresDeploymentEvidence(), Evidence: map[string]string{}}
+		pv := &planView{Policy: p.Policy, Approval: p.Approval, Stages: p.Stages, Rollout: p.Rollout, Version: p.Version, ID: p.ID, Operation: p.Kind, Project: p.Project, Phase: p.Phase, Epoch: p.Epoch, Revision: p.ProjectRevision, Resources: p.Resources, Groups: p.Groups, Staged: viewDeployment(p.Deployment), Required: p.requiresDeploymentEvidence(), Evidence: map[string]string{}}
 		for key, e := range p.Evidence {
 			pv.Evidence[key] = "issued"
 			if e.Proof != nil {

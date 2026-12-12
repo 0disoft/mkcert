@@ -40,6 +40,7 @@ type historyRow struct {
 	Reason   string    `json:"reason_code"`
 	path     string
 	info     os.FileInfo
+	runs     os.FileInfo
 }
 
 // Unregister inspects past Compose mounts through their plans. Keep that
@@ -103,6 +104,22 @@ func (s managedStore) pruneHistory(ctx context.Context, a managed.Authority, c m
 			reason = "compose_provenance"
 		}
 		if err := add("plan", p.Project, p.ID, s.planPath(p.ID), reason); err != nil {
+			return err
+		}
+		row := &result.History[len(result.History)-1]
+		if info, err := os.Lstat(row.path + ".runs"); err == nil {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("expected regular plan audit file")
+			}
+			if _, err := s.readRuns(p.ID); err != nil {
+				return err
+			}
+			row.runs = info
+			row.Bytes += info.Size()
+			if info.ModTime().After(row.Modified) {
+				row.Modified = info.ModTime().UTC()
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -197,8 +214,20 @@ func (row historyRow) remove(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(info, row.info) || info.Size() != row.Bytes || !info.ModTime().Equal(row.Modified) {
+	if !os.SameFile(info, row.info) || info.Size() != row.info.Size() || !info.ModTime().Equal(row.info.ModTime()) {
 		return fmt.Errorf("history file changed during inspection")
+	}
+	if row.runs != nil {
+		audit, err := root.Lstat(path + ".runs")
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(audit, row.runs) || audit.Size() != row.runs.Size() || !audit.ModTime().Equal(row.runs.ModTime()) {
+			return fmt.Errorf("plan audit changed during inspection")
+		}
+		if err := root.Remove(path + ".runs"); err != nil {
+			return err
+		}
 	}
 	return root.Remove(path)
 }

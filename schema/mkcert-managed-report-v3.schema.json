@@ -69,6 +69,13 @@
     },
     "diff": { "$ref": "#/definitions/diff" },
     "doctor": { "$ref": "#/definitions/doctor" },
+    "audit": {
+      "type": "object",
+      "required": ["plans"],
+      "properties": {
+        "plans": {"type": "array", "items": {"$ref": "#/definitions/auditPlan"}}
+      }
+    },
     "prune": {
       "type": "object"
     },
@@ -93,6 +100,7 @@
                 "required": ["ready"],
                 "properties": {
                   "ready": { "type": "boolean" },
+                  "groups": {"$ref": "#/definitions/quorums"},
                   "outstanding_checks": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -107,6 +115,77 @@
     }
   },
   "definitions": {
+    "quorums": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "minimum", "valid"],
+        "properties": {
+          "id": {"type": "string"},
+          "minimum": {"type": "integer", "minimum": 1},
+          "valid": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "stageRuns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status", "started_at", "duration_ms"],
+        "properties": {
+          "id": {"type": "string"},
+          "status": {"enum": ["running", "verified", "interrupted", "failed", "restoring", "rolled_back"]},
+          "started_at": {"type": "string", "format": "date-time"},
+          "duration_ms": {"type": "integer", "minimum": 0},
+          "reason_code": {"type": "string"},
+          "checks": {"type": "array"}
+        }
+      }
+    },
+    "auditPlan": {
+      "type": "object",
+      "required": ["plan_id", "operation", "phase"],
+      "properties": {
+        "plan_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "operation": {"enum": ["deploy", "retire"]},
+        "phase": {"type": "string"},
+        "project_id": {"type": "string"},
+        "created_at": {"type": "string", "format": "date-time"},
+        "approved_at": {"type": "string", "format": "date-time"},
+        "approved_groups": {"$ref": "#/definitions/quorums"},
+        "stages": {"$ref": "#/definitions/stageRuns"},
+        "checks": {"type": "array"},
+        "evidence": {"type": "object", "additionalProperties": {"enum": ["challenged", "submitted"]}},
+        "certificates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "action"],
+            "properties": {
+              "id": {"type": "string"},
+              "action": {"enum": ["create", "renew", "reuse", "remove"]},
+              "previous_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "candidate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+          }
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["operation", "phase", "started_at", "duration_ms"],
+            "properties": {
+              "operation": {"enum": ["apply", "resume", "rollback"]},
+              "phase": {"type": "string"},
+              "started_at": {"type": "string", "format": "date-time"},
+              "duration_ms": {"type": "integer", "minimum": 0},
+              "reason_code": {"type": "string"},
+              "checks": {"type": "array"}
+            }
+          }
+        }
+      }
+    },
     "inspectionCertificate": {
       "type": "object",
       "required": ["id", "action", "reason_code", "not_after"],
@@ -184,7 +263,7 @@
               "approval": {
                 "type": "object",
                 "required": ["ready"],
-                "properties": {"ready": {"type": "boolean"},"outstanding_checks": {"type": "array", "items": {"type": "string"}}}
+                "properties": {"ready": {"type": "boolean"}, "groups": {"$ref": "#/definitions/quorums"}, "outstanding_checks": {"type": "array", "items": {"type": "string"}}}
               },
               "issues": {"type": "array", "items": {"$ref": "#/definitions/doctorIssue"}}
             }
@@ -331,6 +410,9 @@
         "groups": {
           "type": "array"
         },
+        "stage_runs": {"$ref": "#/definitions/stageRuns"},
+        "rollout_policy": {"type": "object"},
+        "approval_policy": {"type": "object"},
         "rollout": {
           "type": "object",
           "minProperties": 2,

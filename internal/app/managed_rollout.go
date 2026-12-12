@@ -15,6 +15,9 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 	if !p.currentFor(*state) || p.Current != state.Current || p.OldCA != state.Previous {
 		return fmt.Errorf("rollout is stale")
 	}
+	if id != "" && p.Policy != nil {
+		return fmt.Errorf("cannot override rollout stages")
+	}
 	if action == "rollback" {
 		if state.LookupProject(p.Project).Pending != p.ID || p.Rollout[id] == "" || p.Rollout[id] == "pending" {
 			return fmt.Errorf("deployment %q is not staged", id)
@@ -31,8 +34,8 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 		return err
 	}
 	cfg := input.config
-	if cfg.Version != 7 || len(cfg.Deployments) < 2 {
-		return fmt.Errorf("progressive rollout requires multiple v7 deployments")
+	if cfg.Version < 7 || len(cfg.Deployments) < 2 {
+		return fmt.Errorf("progressive rollout requires multiple v7 or v8 deployments")
 	}
 	if id != "" && !slices.ContainsFunc(cfg.Deployments, func(d managed.Destination) bool { return d.ID == id }) {
 		return fmt.Errorf("unknown deployment %q", id)
@@ -44,7 +47,7 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 		return fmt.Errorf("changing Compose destinations requires a whole-project deployment")
 	}
 	for target, phase := range p.Rollout {
-		if phase == "restoring" {
+		if phase == "restoring" && cfg.Rollout == nil {
 			return fmt.Errorf("finish rollback --deployment %s before advancing", target)
 		}
 	}
@@ -78,10 +81,11 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 	if err := s.verifyArtifact(*d, cfg, ca); err != nil {
 		return err
 	}
-	for _, dest := range cfg.Deployments {
-		if (id != "" && dest.ID != id) || p.Rollout[dest.ID] == "verified" {
-			continue
+	apply := func(dest managed.Destination) error {
+		if p.Rollout[dest.ID] == "verified" {
+			return nil
 		}
+		var err error
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -120,8 +124,19 @@ func (s managedStore) advanceRollout(ctx context.Context, run composeCommand, st
 			return fmt.Errorf("deployment %q: %w", dest.ID, err)
 		}
 		p.Rollout[dest.ID] = "verified"
-		if err := s.savePlan(p); err != nil {
+		return s.savePlan(p)
+	}
+	if cfg.Rollout != nil {
+		if err := s.runStages(ctx, run, state, p, cfg, ca, report, apply); err != nil {
 			return err
+		}
+	} else {
+		for _, dest := range cfg.Deployments {
+			if id == "" || dest.ID == id {
+				if err := apply(dest); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	for _, dest := range cfg.Deployments {
@@ -143,7 +158,15 @@ func rolloutOutput(d *managed.Deployment, id string) (managed.FileOutput, error)
 }
 
 func (s managedStore) restoreRollout(ctx context.Context, run composeCommand, p *managedPlan, report *managedReport) error {
-	for _, id := range p.Deployment.DestinationIDs() {
+	ids := p.Deployment.DestinationIDs()
+	if p.Policy != nil {
+		ids = nil
+		for _, stage := range p.Policy.Stages {
+			ids = append(ids, stage.Deployments...)
+		}
+		slices.Reverse(ids)
+	}
+	for _, id := range ids {
 		switch p.Rollout[id] {
 		case "pending", "restored":
 			continue

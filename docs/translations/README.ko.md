@@ -286,6 +286,43 @@ mkcert -check-project-ready -config project.json -timeout 10s -json > readiness.
 
 [v3 응답](../../schema/mkcert-managed-report-v3.schema.json)에서는 `action`이 `operation`으로 바뀝니다. 프로젝트가 하나여도 `authority.projects[ID]`에서 `revision`과 승인 대기 중인 `pending_plan`을 확인하세요. 승인 대기 중에도 다른 프로젝트를 배포할 수 있습니다. 파일 디렉터리와 Compose 프로젝트가 겹치면 실행을 막고, 대기 중인 배포가 있으면 CA 교체를 차단합니다. 계획은 CA 세대 번호와 해당 프로젝트의 리비전 및 활성 배포 세대를 기준으로 검증합니다.
 
+### 배포 정책과 감사 보고서 (v3.8)
+
+[스키마 8](../../schema/mkcert-project-v8.schema.json)은 v3 상태에서 사용하는 v7 설정을 확장합니다. 정책을 사용하려면 `schema_version`을 8로 지정하고 아래 두 필드 중 하나 또는 둘 다 추가하세요. 이 예시는 `local`과 `gateway` 배포 대상 및 네 개의 `external_tls` 검사가 이미 정의된 경우입니다. 정책 프로젝트에는 v3.8 이상을 사용하세요. 기존 v6·v7 설정은 그대로 사용할 수 있습니다.
+
+```json
+{
+  "rollout": {
+    "on_failure": "rollback_stage",
+    "stages": [
+      {"id": "canary", "deployments": ["local"], "observe": "15s"},
+      {"id": "services", "deployments": ["gateway"], "require_previous_healthy": true}
+    ]
+  },
+  "approval": {
+    "required": ["primary"],
+    "groups": [{"id": "remote", "minimum": 2, "checks": ["east", "west", "ci"]}]
+  }
+}
+```
+
+```sh
+mkcert managed validate --config project.json
+mkcert managed register --state STATE --ca dev --config project.json
+mkcert managed plan --state STATE --ca dev --project app
+mkcert managed apply --state STATE --ca dev --plan PLAN_ID
+mkcert managed history --state STATE --ca dev --project app
+mkcert managed inspect --state STATE --ca dev --plan PLAN_ID
+```
+
+`PLAN_ID`는 계획 생성 결과의 ID로 바꾸세요. `rollout`에는 배포 대상이 두 개 이상 필요하며 각 대상을 정확히 한 번씩 배정해야 합니다. 단계와 대상은 선언 순으로 실행하며 설정된 로컬 검사를 모두 통과해야 합니다. `observe`는 양수인 Go 기간만큼 기다린 뒤 해당 단계를 다시 검사합니다. `require_previous_healthy`는 진행 전에 직전 단계를 재검사합니다. 파일 대상의 후보는 전체 배포 확정 전까지 `staged`에 표시됩니다. Compose 단계에서는 대상에 연결된 모든 서비스를 적용합니다.
+
+`rollback_stage`는 실패한 단계에서 변경을 시도한 대상을 역순으로 복귀합니다. 원인을 해결한 뒤 `managed resume --state STATE --ca dev --plan PLAN_ID`를 실행하면 남은 복구를 마치고 같은 후보로 재시도합니다. `rollback_all`은 전체 계획을 복귀하므로 완료 후 새 계획을 생성하세요. 수동 `--deployment`로 순서를 바꿀 수 없습니다. 신·구 CA를 함께 신뢰해야 하는 mTLS 교체는 새 CA를 준비하기 전에 `rollout`을 제외하고 재등록하세요.
+
+`approval`을 선언하면 `renew --apply`와 `watch --apply`를 포함한 배포에 자동으로 승인 조건이 적용됩니다. 각 외부 검사는 필수 목록 또는 한 그룹에만 배정하세요. 그룹별로 서로 다른 검증자 키의 유효한 서명만 집계합니다. 예시에서는 `primary`와 `remote` 그룹 내 서로 다른 키 두 개가 필요합니다. 종료 코드 4는 외부 승인 대기 상태입니다. 아래의 챌린지 발급·검증·제출·재개 절차를 따르세요. 서명 대상인 프로젝트 해시에 두 정책이 포함되며 설정 또는 후보 세대가 바뀌면 기존 승인을 사용할 수 없습니다. CA 폐기 시에는 인증서별 실시간 검증도 필요합니다. 승인 정책이 없을 때 `--require-external-tls`는 기존대로 모든 외부 검사를 요구합니다.
+
+`history`는 등록을 해제한 프로젝트를 포함한 보존 계획을, `inspect`는 지정한 계획을 조회합니다. `audit.plans`에서 이전·후보 인증서 지문과 단계별 결과, 승인 상태, 실행 시간을 확인하세요. 롤백한 후보는 현재 사용 중인 인증서와 다를 수 있습니다. 실행 시간은 v3.8로 실행한 작업부터 기록하며 기존 이력에서 확인할 수 없는 값은 생략합니다. 실행 기록은 계획 옆의 `.json.runs` 파일에 저장하고 이력 정리 시 해당 계획과 함께 삭제합니다.
+
 ### 대상별 단계적 배포 (v3.2)
 
 배포 대상이 두 개 이상인 v7 프로젝트에서 일반 배포 계획을 생성하세요. 아래 예시는 파일 대상에 먼저 적용했다가 되돌린 뒤, 같은 후보 세대로 파일과 Compose에 차례로 배포합니다.

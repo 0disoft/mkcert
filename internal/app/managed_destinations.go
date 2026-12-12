@@ -12,7 +12,7 @@ import (
 func resolveDestinations(config managed.Project, path string) (managedProjectInput, error) {
 	var empty managedProjectInput
 	if len(config.Deployments) == 0 || config.Compose != "" || config.FileTarget != "" || config.Targets != nil {
-		return empty, managedManifestIssue("deployments", "", fmt.Errorf("schema 7 requires deployments in place of top-level targets"))
+		return empty, managedManifestIssue("deployments", "", fmt.Errorf("schema 7 or 8 requires deployments in place of top-level targets"))
 	}
 	dir, err := fileio.ResolvedPath(filepath.Dir(path))
 	if err != nil {
@@ -96,7 +96,7 @@ func (input managedProjectInput) fileOutputs() []managed.FileOutput {
 
 func (s managedStore) checkOutputs(input managedProjectInput, previous *managed.Deployment) error {
 	legacyDir := input.fileDir
-	if previous != nil && previous.FileDirectory != "" && input.config.Version == 7 {
+	if previous != nil && previous.FileDirectory != "" && input.config.Version >= 7 {
 		for _, out := range input.outputs {
 			if fileio.SamePath(out.Directory, previous.FileDirectory) {
 				legacyDir = out.Directory

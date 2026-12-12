@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"filippo.io/mkcert/internal/managed"
 )
@@ -211,7 +212,8 @@ func (s managedStore) applyComposeGroups(ctx context.Context, compose projectCom
 	return nil
 }
 
-func (s managedStore) rollbackGroup(ctx context.Context, run composeCommand, state *managed.Authority, id, groupID string, report *managedReport) error {
+func (s managedStore) rollbackGroup(ctx context.Context, run composeCommand, state *managed.Authority, id, groupID string, report *managedReport) (result error) {
+	started := time.Now()
 	p, err := s.loadPlan(id)
 	if err != nil {
 		return err
@@ -247,6 +249,9 @@ func (s managedStore) rollbackGroup(ctx context.Context, run composeCommand, sta
 	}
 	if err := s.verifyArtifact(previous, project, ca); err != nil {
 		return err
+	}
+	if p.Version == 3 {
+		defer func() { result = s.recordRun(p, "rollback", started, result, report) }()
 	}
 	group.Phase, group.Detail = "restoring", ""
 	if err := s.savePlan(&p); err != nil {

@@ -11,6 +11,8 @@ import (
 )
 
 type deploymentDiff struct {
+	Rollout        *managed.RolloutPolicy      `json:"rollout,omitempty"`
+	Approval       *managed.ApprovalPolicy     `json:"approval,omitempty"`
 	Changed        bool                        `json:"configuration_changed"`
 	Removed        []string                    `json:"removed_certificates,omitempty"`
 	Certificates   []managedRenewalCertificate `json:"certificates"`
@@ -56,7 +58,7 @@ func (s managedStore) diff(ctx context.Context, run composeCommand, a managed.Au
 	if err != nil {
 		return err
 	}
-	result := &deploymentDiff{Required: c.requireExternalTLS, Deployments: []destinationChange{}}
+	result := &deploymentDiff{Rollout: input.config.Rollout, Approval: input.config.Approval, Required: c.requireExternalTLS || input.config.Approval != nil, Deployments: []destinationChange{}}
 	result.Changed = p.Previous == nil || p.Previous.ProjectDigest != input.digest
 	if p.Previous != nil {
 		remaining := maps.Clone(p.Previous.Leaves)
@@ -151,7 +153,8 @@ func (s managedStore) previewCompose(ctx context.Context, run composeCommand, a 
 			d.CertificateArtifacts[decision.spec.ID] = p.Previous.CertificateArtifact(decision.spec.ID)
 		}
 	}
-	if !p.needsOverlapTrust(input.config) {
+	// Policy stages converge the whole Compose destination, even on PEM reuse.
+	if input.config.Rollout == nil && !p.needsOverlapTrust(input.config) {
 		if _, err := s.assessComposeGroups(ctx, compose, p, input.config, cfg); err != nil {
 			row.Detail = err.Error()
 			return row
