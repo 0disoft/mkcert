@@ -1,17 +1,15 @@
 package app
 
 import (
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"slices"
 
-	"filippo.io/mkcert/internal/certificate"
 	"filippo.io/mkcert/internal/fileio"
 	"filippo.io/mkcert/internal/managed"
 )
 
-func prepareV7(config managed.Project, path, ca string) (managedProjectInput, error) {
+func resolveDestinations(config managed.Project, path string) (managedProjectInput, error) {
 	var empty managedProjectInput
 	if len(config.Deployments) == 0 || config.Compose != "" || config.FileTarget != "" || config.Targets != nil {
 		return empty, managedManifestIssue("deployments", "", fmt.Errorf("schema 7 requires deployments in place of top-level targets"))
@@ -20,13 +18,6 @@ func prepareV7(config managed.Project, path, ca string) (managedProjectInput, er
 	if err != nil {
 		return empty, err
 	}
-	data, err := json.Marshal(config)
-	if err != nil {
-		return empty, err
-	}
-	normalized := config
-	normalized.Deployments = nil
-	normalized.Version = 6
 	known := make(map[string]bool)
 	for _, cert := range config.Certificates {
 		known[cert.ID] = true
@@ -66,12 +57,12 @@ func prepareV7(config managed.Project, path, ca string) (managedProjectInput, er
 				return empty, invalid("expected one Compose file and service bindings per project")
 			}
 			composeID = dest.ID
-			normalized.Compose = dest.File
+			config.Compose = dest.File
 			for _, binding := range dest.Bindings {
 				if binding.ID == "" {
 					binding.ID = binding.Service
 				}
-				normalized.Targets = append(normalized.Targets, binding)
+				config.Targets = append(config.Targets, binding)
 				scope[binding.Certificate] = true
 			}
 		default:
@@ -93,21 +84,7 @@ func prepareV7(config managed.Project, path, ca string) (managedProjectInput, er
 			return empty, managedManifestIssue("checks.deployment_id", check.ID, fmt.Errorf("check requires TLS in the same deployment"))
 		}
 	}
-	normalized.Checks = slices.Clone(config.Checks)
-	for i := range normalized.Checks {
-		normalized.Checks[i].Deployment = ""
-	}
-	input, err := prepareManagedProject(normalized, path, ca)
-	if err != nil {
-		return empty, err
-	}
-	input.config.Version = 7
-	input.config.Checks = config.Checks
-	input.config.Deployments = config.Deployments
-	input.outputs = outputs
-	input.composeID = composeID
-	input.digest = certificate.Fingerprint(data)
-	return input, nil
+	return managedProjectInput{config: config, outputs: outputs, composeID: composeID}, nil
 }
 
 func (input managedProjectInput) fileOutputs() []managed.FileOutput {

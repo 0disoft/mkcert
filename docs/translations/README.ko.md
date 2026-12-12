@@ -84,6 +84,26 @@ go build -mod=readonly -ldflags "-X main.Version=$tag" .
 - **NSS (`certutil`)**: `brew install nss` (macOS), `libnss3-tools` (Debian/Ubuntu), `nss-tools` (Fedora/RHEL), `nss` (Arch), 또는 `mozilla-nss-tools` (openSUSE).
 - **업스트림 `FiloSottile/mkcert`**: [업스트림 설치 가이드](https://github.com/FiloSottile/mkcert#installation)를 참고하세요.
 
+### 명령별 도움말과 셸 자동완성 (v3.4)
+
+전체 사용법은 `mkcert -help`로 확인합니다. 관리형 명령의 필수 옵션과 사용 가능한 조합은 아래와 같이 확인하세요. CA를 초기화하지 않아도 됩니다.
+
+```sh
+mkcert managed renew --help
+mkcert managed rollback --help
+```
+
+현재 셸에 맞는 줄을 실행하면 기본 옵션, 관리형 명령과 해당 명령의 옵션을 자동완성합니다. 스크립트는 `mkcert`와 `mkcert-0disoft`를 모두 지원합니다. 설치한 실행 파일의 이름이 `mkcert-0disoft`라면 아래 명령에도 해당 이름을 사용하세요.
+
+| 셸 | 현재 세션에서 활성화 |
+| --- | --- |
+| Bash | `source <(mkcert completion bash)` |
+| Zsh | `autoload -Uz compinit && compinit && source <(mkcert completion zsh)` |
+| Fish | `mkcert completion fish \| source` |
+| PowerShell | `mkcert completion powershell \| Out-String \| Invoke-Expression` |
+
+스크립트를 먼저 확인하려면 `mkcert completion bash > mkcert.bash`처럼 파일로 저장하세요. 호스트 이름이 `completion`인 인증서를 발급하려면 `mkcert -- completion`을 사용하세요.
+
 ## 이 포크의 추가 기능
 
 | 기능 | 명령어 |

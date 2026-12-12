@@ -1,0 +1,133 @@
+package app
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+)
+
+// Required and optional names drive validation, help and shell completion.
+// Value-dependent rules (such as renew modes) stay in managedCommand.validate.
+type managedSpec struct {
+	name, required, optional, description string
+}
+
+var managedCommands = []managedSpec{
+	{"upgrade", "state ca", "check out verify revert", "Migrate v2 state. Choose exactly one of --check, --out DIR, --verify or --revert."},
+	{"init", "state ca", "from-caroot ecdsa compat-v2", "Create a managed authority or import a local root."},
+	{"migrate-project", "ca project config out", "", "Convert a legacy project to a managed manifest."},
+	{"validate", "config", "ca compose timeout", "Check a manifest without registration. --timeout requires --compose."},
+	{"register", "state ca config", "legacy", "Register the current project configuration."},
+	{"unregister", "state ca project", "confirm-inactive timeout", "Remove a project after retiring its consumers."},
+	{"prune", "state ca", "apply timeout", "Preview removable artifacts. Use --apply to delete them."},
+	{"renew", "state ca", "project all independent rotation check apply resume-ready timeout parallel require-external-tls", "Choose --check, --apply or --resume-ready. Select --project ID or --all.\nUse --all --independent for --rotation or --resume-ready.\n--require-external-tls requires --apply."},
+	{"plan", "state ca", "project operation timeout parallel require-external-tls", "Plan a deployment or retirement. --project and --require-external-tls apply only to deploy."},
+	{"apply", "state ca plan", "deployment", "Apply a plan. For progressive rollout, select a v7 deployment."},
+	{"resume", "state ca plan", "deployment", "Continue an interrupted plan or verify submitted approvals."},
+	{"rollback", "state ca plan", "deployment group", "Restore a plan, a staged --deployment or a failed --group. Choose at most one selector."},
+	{"verifier-keygen", "out", "", "Create a verifier key and report its public key."},
+	{"challenge", "state ca plan project check out", "", "Create a challenge for an external TLS check."},
+	{"attest", "challenge key out", "timeout", "Observe a TLS server and sign a proof offline."},
+	{"submit", "state ca plan proof", "", "Validate and record a signed TLS proof."},
+	{"status", "state ca", "plan", "Show authority state and optionally a saved plan."},
+	{"prepare-ca", "state ca", "ecdsa", "Prepare a new root for CA rotation."},
+	{"activate-ca", "state ca", "", "Activate the prepared root after verifying trust."},
+	{"rollback-ca", "state ca", "", "Return to the previous root when safe."},
+	{"trust", "state ca stores", "generation", "Register a CA generation in selected trust stores."},
+	{"export-ca", "state ca out", "overlap", "Export public root certificates."},
+}
+
+func lookupManaged(name string) (managedSpec, bool) {
+	for _, s := range managedCommands {
+		if s.name == name {
+			return s, true
+		}
+	}
+	return managedSpec{}, false
+}
+
+func (s managedSpec) options() []string { return strings.Fields(s.required + " " + s.optional) }
+func (s managedSpec) synopsis() string {
+	var line strings.Builder
+	line.WriteString("mkcert managed " + s.name)
+	optional := strings.Fields(s.optional)
+	for _, option := range s.options() {
+		label := "--" + option
+		switch option {
+		case "state", "from-caroot":
+			label += " DIR"
+		case "ca", "project", "plan", "group", "deployment":
+			label += " ID"
+		case "out":
+			if s.name == "upgrade" {
+				label += " DIR"
+			} else {
+				label += " FILE"
+			}
+		case "config", "legacy", "challenge", "key", "proof":
+			label += " FILE"
+		case "parallel":
+			label += " N"
+		case "timeout":
+			label += " DURATION"
+		case "generation":
+			label += " current|next"
+		case "operation":
+			label += " deploy|retire"
+		case "stores":
+			label += " system[,nss,java]"
+		case "check":
+			if s.name == "challenge" {
+				label += " ID"
+			}
+		}
+		if slices.Contains(optional, option) {
+			label = "[" + label + "]"
+		}
+		line.WriteString(" " + label)
+	}
+	return line.String()
+}
+
+func managedUsage() string {
+	var b strings.Builder
+	b.WriteString("Managed projects (v3):\n")
+	for _, s := range managedCommands {
+		fmt.Fprintln(&b, "  "+s.synopsis())
+	}
+	b.WriteString("  mkcert managed COMMAND --help\n")
+	return b.String()
+}
+
+func (s managedSpec) help(flags *flag.FlagSet) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Usage: %s\n\n%s\n\nOptions:\n", s.synopsis(), s.description)
+	for _, name := range s.options() {
+		f := flags.Lookup(name)
+		usage := f.Usage
+		if name == "check" && s.name == "upgrade" {
+			usage = "check whether v2 state can be migrated"
+		}
+		if name == "out" && s.name == "upgrade" {
+			usage = "new state directory"
+		}
+		if name == "parallel" {
+			usage = "maximum concurrency (1-4)"
+		}
+		if f.DefValue != "" && f.DefValue != "false" {
+			usage += " (default " + f.DefValue + ")"
+		}
+		fmt.Fprintf(&b, "  --%-23s %s\n", name, usage)
+	}
+	return b.String()
+}
+
+func managedHelp(name string) string {
+	if spec, ok := lookupManaged(name); ok {
+		c := managedCommand{action: name}
+		return spec.help(c.flags(io.Discard))
+	}
+	return managedUsage()
+}

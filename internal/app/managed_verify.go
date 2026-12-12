@@ -47,9 +47,7 @@ func prepareManagedVerification(project managed.Project) (managedVerification, e
 			prepared.tlsIndices[check.ID] = len(tls.checks)
 			tls.checks = append(tls.checks, check)
 			prepared.tls[check.Certificate] = tls
-			endpoints[check.Certificate] = append(endpoints[check.Certificate], projectEndpoint{
-				Address: check.Address, ServerName: check.ServerName, ClientEntry: check.ClientCertificate, HealthPath: check.HealthPath,
-			})
+			endpoints[check.Certificate] = append(endpoints[check.Certificate], checkEndpoint(check))
 			if check.ClientTarget != "" {
 				target := targets[check.ClientTarget]
 				path, err := verification.HealthPath(check.ClientProbe.Path)

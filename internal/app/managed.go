@@ -10,38 +10,17 @@ import (
 	"os/signal"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"filippo.io/mkcert/internal/managed"
 )
 
-const managedUsage = `Managed projects (v3):
-  mkcert managed upgrade --state DIR --ca ID (--check | --out DIR | --verify | --revert)
-  mkcert managed init --state DIR --ca ID [--from-caroot DIR] [--compat-v2]
-  mkcert managed migrate-project --ca ID --project ID --config LEGACY --out FILE
-  mkcert managed validate --config FILE [--ca ID] [--compose [--timeout DURATION]]
-  mkcert managed register --state DIR --ca ID --config FILE [--legacy FILE]
-  mkcert managed unregister --state DIR --ca ID --project ID [--confirm-inactive] [--timeout DURATION]
-  mkcert managed prune --state DIR --ca ID [--apply] [--timeout DURATION]
-  mkcert managed renew --state DIR --ca ID [--project ID | --all [--independent [--rotation]]] (--check | --apply | --resume-ready) [--timeout DURATION] [--parallel N] [--require-external-tls]
-  mkcert managed plan --state DIR --ca ID [--project ID] [--operation deploy|retire] [--parallel N] [--require-external-tls]
-  mkcert managed apply|resume|rollback --state DIR --ca ID --plan ID [--deployment ID]
-  mkcert managed rollback --state DIR --ca ID --plan ID --group ID
-  mkcert managed verifier-keygen --out FILE
-  mkcert managed challenge --state DIR --ca ID --plan ID --project ID --check ID --out FILE
-  mkcert managed attest --challenge FILE --key FILE --out FILE
-  mkcert managed submit --state DIR --ca ID --plan ID --proof FILE
-  mkcert managed status --state DIR --ca ID [--plan ID]
-  mkcert managed prepare-ca|activate-ca|rollback-ca --state DIR --ca ID
-  mkcert managed trust --state DIR --ca ID --stores system[,nss,java] [--generation current|next]
-  mkcert managed export-ca --state DIR --ca ID --out FILE [--overlap]
-  mkcert managed --help
-`
-
 var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	helpFor                                                       string
 	deployment                                                    string
 	rotation                                                      bool
 	compat, verifyUpgrade, revert                                 bool
@@ -57,13 +36,31 @@ type managedCommand struct {
 }
 
 func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, error) {
-	if len(args) == 0 || slices.Contains([]string{"-help", "--help", "help", "-h"}, args[0]) {
+	if len(args) == 0 || args[0] == "help" || isHelpFlag(args[0]) {
 		return &managedCommand{action: "help"}, nil
 	}
 	c := &managedCommand{action: args[0]}
+	if _, ok := lookupManaged(c.action); !ok {
+		return c, fmt.Errorf("unknown managed command %q\n%s", c.action, managedUsage())
+	}
+	flags := c.flags(stderr)
+	if err := flags.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return &managedCommand{action: "help", helpFor: c.action}, nil
+		}
+		fmt.Fprint(stderr, managedHelp(c.action))
+		return nil, err
+	}
+	if err := c.validate(flags); err != nil {
+		return c, fmt.Errorf("%w\n%s", err, managedHelp(c.action))
+	}
+	return c, nil
+}
+
+func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert managed "+c.action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	flags.Usage = func() { _, _ = fmt.Fprint(stderr, managedUsage) }
+	flags.Usage = func() {}
 	flags.StringVar(&c.root, "state", "", "managed state directory")
 	flags.StringVar(&c.authority, "ca", "", "CA ID")
 	flags.StringVar(&c.project, "project", "", "project ID")
@@ -100,50 +97,37 @@ func parseManagedCommand(args []string, stderr io.Writer) (*managedCommand, erro
 	flags.StringVar(&c.challenge, "challenge", "", "external challenge file")
 	flags.StringVar(&c.key, "key", "", "external verifier private key file")
 	flags.StringVar(&c.proof, "proof", "", "signed external proof file")
-	if err := flags.Parse(args[1:]); err != nil {
-		return nil, err
-	}
-	return c, c.validate(flags)
+	return flags
 }
 
 func (c managedCommand) validate(flags *flag.FlagSet) error {
-	allowed := map[string][]string{
-		"init":            {"from-caroot", "ecdsa", "compat-v2"},
-		"upgrade":         {"check", "out", "verify", "revert"},
-		"migrate-project": {"project", "config", "out"},
-		"validate":        {"config", "compose", "timeout"},
-		"register":        {"config", "legacy"},
-		"unregister":      {"project", "confirm-inactive", "timeout"},
-		"prune":           {"apply", "timeout"},
-		"renew":           {"project", "all", "independent", "rotation", "resume-ready", "check", "apply", "timeout", "parallel", "require-external-tls"},
-		"plan":            {"project", "operation", "timeout", "parallel", "require-external-tls"},
-		"apply":           {"plan", "deployment"}, "resume": {"plan", "deployment"}, "rollback": {"plan", "group", "deployment"},
-		"verifier-keygen": {"out"}, "attest": {"challenge", "key", "out", "timeout"},
-		"challenge": {"plan", "project", "check", "out"}, "submit": {"plan", "proof"},
-		"status": {"plan"}, "prepare-ca": {"ecdsa"}, "activate-ca": {}, "rollback-ca": {},
-		"trust": {"stores", "generation"}, "export-ca": {"out", "overlap"},
-	}
-	options, valid := allowed[c.action]
+	spec, valid := lookupManaged(c.action)
 	if !valid || flags.NArg() != 0 {
-		return fmt.Errorf("invalid managed command or positional arguments")
+		return fmt.Errorf("invalid managed command or positional arguments; run mkcert managed --help")
 	}
-	offline := c.action == "verifier-keygen" || c.action == "attest"
-	if c.action != "migrate-project" && c.action != "validate" && !offline {
-		options = append(options, "state")
-		if c.root == "" {
-			return fmt.Errorf("--state is required")
+	options := spec.options()
+	for _, name := range strings.Fields(spec.required) {
+		if flags.Lookup(name).Value.String() == "" {
+			return fmt.Errorf("--%s is required for managed %s", name, c.action)
 		}
-	}
-	if !offline && c.action != "validate" && !managedID.MatchString(c.authority) {
-		return fmt.Errorf("--ca must be a lowercase identifier")
 	}
 	var err error
 	flags.Visit(func(f *flag.Flag) {
 		switch {
-		case (f.Name != "ca" || offline) && !slices.Contains(options, f.Name):
+		case !slices.Contains(options, f.Name):
 			err = fmt.Errorf("--%s is unavailable for managed %s", f.Name, c.action)
 		case f.Name == "ca" && !managedID.MatchString(c.authority):
 			err = fmt.Errorf("--ca must be a lowercase identifier")
+		case f.Name == "timeout" && c.timeout <= 0:
+			err = fmt.Errorf("--timeout must be positive")
+		case f.Name == "parallel" && (c.parallel < 1 || c.parallel > 4):
+			err = fmt.Errorf("--parallel must be between 1 and 4")
+		case f.Name == "plan" && c.planID != "" && !operationID.MatchString(c.planID):
+			err = fmt.Errorf("invalid --plan ID")
+		case f.Name == "project" && c.project != "" && !managedID.MatchString(c.project):
+			err = fmt.Errorf("--project must be a lowercase identifier")
+		case f.Name == "check" && c.action == "challenge" && !managedID.MatchString(c.check):
+			err = fmt.Errorf("invalid --check ID")
 		case f.Name == "timeout" && c.resumeReady:
 			err = fmt.Errorf("--resume-ready uses the timeout saved in each plan")
 		case f.Name == "timeout" && c.action == "validate" && !c.checkCompose:
@@ -170,26 +154,6 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		if modes != 1 {
 			return fmt.Errorf("upgrade requires exactly one of --check, --out DIR, --verify or --revert")
 		}
-	case "validate":
-		if c.config == "" || c.timeout <= 0 {
-			return fmt.Errorf("validate requires --config FILE and a positive timeout")
-		}
-	case "migrate-project":
-		if !managedID.MatchString(c.project) || c.config == "" || c.out == "" {
-			return fmt.Errorf("migrate-project requires --project ID, --config FILE and --out FILE")
-		}
-	case "register":
-		if c.config == "" {
-			return fmt.Errorf("register requires --config FILE")
-		}
-	case "unregister":
-		if !managedID.MatchString(c.project) || c.timeout <= 0 {
-			return fmt.Errorf("unregister requires --project ID and a positive timeout")
-		}
-	case "prune":
-		if c.timeout <= 0 {
-			return fmt.Errorf("prune requires a positive timeout")
-		}
 	case "renew":
 		if c.rotation && !c.independent {
 			return fmt.Errorf("--rotation requires renew --all --independent")
@@ -207,57 +171,21 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		if c.requireExternalTLS && !c.apply {
 			return fmt.Errorf("renew --require-external-tls requires --apply")
 		}
-		if c.project != "" && !managedID.MatchString(c.project) {
-			return fmt.Errorf("--project must be a lowercase identifier")
-		}
-		if c.timeout <= 0 || c.parallel < 1 || c.parallel > 4 {
-			return fmt.Errorf("renew requires a positive timeout and --parallel between 1 and 4")
-		}
 	case "plan":
-		if (c.operation != "deploy" && c.operation != "retire") || c.timeout <= 0 {
-			return fmt.Errorf("plan requires deploy or retire and a positive timeout")
+		if c.operation != "deploy" && c.operation != "retire" {
+			return fmt.Errorf("plan requires deploy or retire")
 		}
-		if c.project != "" && (!managedID.MatchString(c.project) || c.operation == "retire") {
+		if c.project != "" && c.operation == "retire" {
 			return fmt.Errorf("--project selects a deploy project; retirement always covers the entire CA")
-		}
-		if c.parallel < 1 || c.parallel > 4 {
-			return fmt.Errorf("--parallel must be between 1 and 4")
 		}
 		if c.requireExternalTLS && c.operation != "deploy" {
 			return fmt.Errorf("--require-external-tls is available only for deployment plans")
-		}
-	case "apply", "resume", "rollback":
-		if !operationID.MatchString(c.planID) {
-			return fmt.Errorf("a valid --plan ID is required")
-		}
-	case "verifier-keygen":
-		if c.out == "" {
-			return fmt.Errorf("verifier-keygen requires --out FILE")
-		}
-	case "attest":
-		if c.challenge == "" || c.key == "" || c.out == "" || c.timeout <= 0 {
-			return fmt.Errorf("attest requires --challenge FILE, --key FILE, --out FILE and a positive timeout")
-		}
-	case "challenge":
-		if !operationID.MatchString(c.planID) || !managedID.MatchString(c.project) || !managedID.MatchString(c.check) || c.out == "" {
-			return fmt.Errorf("challenge requires --plan ID, --project ID, --check ID and --out FILE")
-		}
-	case "submit":
-		if !operationID.MatchString(c.planID) || c.proof == "" {
-			return fmt.Errorf("submit requires --plan ID and --proof FILE")
-		}
-	case "status":
-		if c.planID != "" && !operationID.MatchString(c.planID) {
-			return fmt.Errorf("invalid --plan ID")
 		}
 	case "trust":
 		if c.stores == "" || c.stores == "none" || (c.generation != "current" && c.generation != "next") {
 			return fmt.Errorf("trust requires --stores and a current or next generation")
 		}
-	case "export-ca":
-		if c.out == "" {
-			return fmt.Errorf("export-ca requires --out FILE")
-		}
+
 	}
 	return nil
 }
@@ -286,7 +214,7 @@ type managedReport struct {
 
 func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error {
 	if c.action == "help" {
-		_, err := fmt.Fprint(out, managedUsage)
+		_, err := fmt.Fprint(out, managedHelp(c.helpFor))
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

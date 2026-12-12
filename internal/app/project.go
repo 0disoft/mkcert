@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 
 	"filippo.io/mkcert/internal/certificate"
 	"filippo.io/mkcert/internal/fileio"
+	"filippo.io/mkcert/internal/managed"
 	"filippo.io/mkcert/internal/truststore"
 )
 
@@ -342,22 +344,43 @@ func inspectProjectFile(validator *outputPathValidator, dir, path string) (strin
 	return resolved, info, nil
 }
 
-func prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex, publicOnly, included bool) (projectPair, error) {
-	if len(entry.Names) == 0 {
-		return projectPair{}, fmt.Errorf("names must include at least one certificate name")
+func (entry projectEntry) certificateSpec() managed.Certificate {
+	return managed.Certificate{ID: entry.ID, Names: entry.Names, Days: entry.Days, Client: entry.Client, ECDSA: entry.ECDSA}
+}
+
+func validateCertificateSpec(spec managed.Certificate) error {
+	if len(spec.Names) == 0 {
+		return fmt.Errorf("names must include at least one certificate name")
 	}
-	if entry.Days < 0 || entry.Days > certificate.MaxLeafDays {
-		return projectPair{}, fmt.Errorf("days must be between 0 and %d (0 uses the default)", certificate.MaxLeafDays)
+	if spec.Days < 0 || spec.Days > certificate.MaxLeafDays {
+		return fmt.Errorf("days must be between 0 and %d (0 uses the default)", certificate.MaxLeafDays)
+	}
+	return nil
+}
+
+func projectTemplate(spec managed.Certificate) (*x509.Certificate, error) {
+	if err := validateCertificateSpec(spec); err != nil {
+		return nil, err
+	}
+	tpl, _, err := leafTemplate(spec.Names, spec.Client)
+	return tpl, err
+}
+
+func checkEndpoint(check managed.Check) projectEndpoint {
+	return projectEndpoint{Address: check.Address, ServerName: check.ServerName, ClientEntry: check.ClientCertificate, HealthPath: check.HealthPath}
+}
+
+func prepareProjectPair(entry projectEntry, dir string, validator *outputPathValidator, paths *projectPathIndex, publicOnly, included bool) (projectPair, error) {
+	cert := entry.certificateSpec()
+	tpl, err := projectTemplate(cert)
+	if err != nil {
+		return projectPair{}, err
 	}
 	certFile, err := projectOutputPath(dir, entry.CertFile)
 	if err != nil {
 		return projectPair{}, err
 	}
 	keyFile, err := projectOutputPath(dir, entry.KeyFile)
-	if err != nil {
-		return projectPair{}, err
-	}
-	tpl, _, err := leafTemplate(entry.Names, entry.Client)
 	if err != nil {
 		return projectPair{}, err
 	}
@@ -392,7 +415,7 @@ func prepareProjectPair(entry projectEntry, dir string, validator *outputPathVal
 			return projectPair{}, err
 		}
 	}
-	spec := issuanceSpec{template: *tpl, days: entry.Days, ecdsa: entry.ECDSA}
+	spec := issuanceSpec{template: *tpl, days: cert.Days, ecdsa: cert.ECDSA}
 	pair := projectPair{id: entry.ID, spec: spec, output: out, endpoints: endpoints}
 	if entry.ComposeService != nil {
 		if !composeServiceName.MatchString(*entry.ComposeService) {

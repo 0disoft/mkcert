@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"filippo.io/mkcert/internal/certificate"
 	"filippo.io/mkcert/internal/managed"
 )
 
@@ -250,21 +249,8 @@ func (s managedStore) renewProject(ctx context.Context, run composeCommand, stat
 }
 
 func describeManagedRenewal(decision managedIssuanceDecision) managedRenewalCertificate {
-	item := managedRenewalCertificate{
-		ID: decision.spec.ID, Action: "renew", Reason: decision.reason, NotAfter: decision.certificate.NotAfter,
+	return managedRenewalCertificate{
+		ID: decision.spec.ID, Action: decision.action, Reason: decision.reason, NotAfter: decision.certificate.NotAfter,
+		CurrentNotAfter: decision.currentExpiry, RenewalWindowStart: decision.renewalWindow,
 	}
-	switch decision.reason {
-	case "valid_pair":
-		item.Action = "reuse"
-	case "missing_pair":
-		item.Action = "create"
-	}
-	if leaf := decision.priorLeaf; leaf != nil {
-		item.CurrentNotAfter = &leaf.NotAfter
-		if leaf.NotBefore.Before(leaf.NotAfter) {
-			start := certificate.RenewalWindowStart(leaf)
-			item.RenewalWindowStart = &start
-		}
-	}
-	return item
 }

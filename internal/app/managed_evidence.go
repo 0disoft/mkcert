@@ -78,7 +78,7 @@ func decodeManagedVerifier(value string) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(key), nil
 }
 
-func validateExternalCheck(check managed.Check, cert managed.Certificate) error {
+func validateExternalCheck(check managed.Check, cert managed.Certificate, template *x509.Certificate) error {
 	if cert.Client || check.Target != "" || check.ClientTarget != "" || check.ClientProbe != nil ||
 		check.ClientCertificate != nil || check.HealthPath != nil || check.Service != "" || check.Port != 0 || check.Path != "" {
 		return fmt.Errorf("external_tls checks a public server certificate and accepts no local runtime fields")
@@ -87,10 +87,6 @@ func validateExternalCheck(check managed.Check, cert managed.Certificate) error 
 		return err
 	}
 	parsed, err := prepareProjectTLSEndpoints(projectEndpointList{{Address: check.Address, ServerName: check.ServerName}})
-	if err != nil {
-		return err
-	}
-	template, _, err := leafTemplate(cert.Names, false)
 	if err != nil {
 		return err
 	}

@@ -50,6 +50,20 @@ func reportPair(out certificateOutput, decision pairDecision, err error) issuanc
 }
 
 func (s *issuanceSession) assessPair(pair existingPair, spec *issuanceSpec, createCA bool) (pairDecision, error) {
+	ca, err := s.publicCA(createCA)
+	var roots *x509.CertPool
+	if err == nil && ca != nil && pair.leaf != nil {
+		roots = s.verificationRoots()
+	}
+	if err != nil {
+		decision := pairHistory(pair)
+		decision.reason, decision.caState = "ca_unavailable", "unavailable"
+		return decision, err
+	}
+	return assessIssuance(pair, spec, ca, roots, time.Now())
+}
+
+func pairHistory(pair existingPair) pairDecision {
 	decision := pairDecision{action: "renew", reason: pair.reason}
 	if pair.reason == "pair_missing" {
 		decision.action = "create"
@@ -61,11 +75,13 @@ func (s *issuanceSession) assessPair(pair existingPair, spec *issuanceSpec, crea
 			decision.renewalWindow = &start
 		}
 	}
-	ca, err := s.publicCA(createCA)
-	if err != nil {
-		decision.reason, decision.caState = "ca_unavailable", "unavailable"
-		return decision, err
-	}
+	return decision
+}
+
+// assessIssuance is shared by normal and managed plans. The caller owns
+// the template and supplies the observed pair and issuer, without any I/O here.
+func assessIssuance(pair existingPair, spec *issuanceSpec, ca *x509.Certificate, roots *x509.CertPool, now time.Time) (pairDecision, error) {
+	decision := pairHistory(pair)
 	if ca == nil {
 		decision.caState = "missing"
 		if pair.leaf != nil {
@@ -74,13 +90,13 @@ func (s *issuanceSession) assessPair(pair existingPair, spec *issuanceSpec, crea
 		return decision, nil
 	}
 	tpl := &spec.template
-	if err := certificate.SetLeafValidity(tpl, ca, time.Now(), spec.days); err != nil {
+	if err := certificate.SetLeafValidity(tpl, ca, now, spec.days); err != nil {
 		decision.reason, decision.caState = "ca_not_valid", "invalid"
 		return decision, err
 	}
 	decision.caState, decision.notAfter = "present", &tpl.NotAfter
 	if pair.leaf != nil {
-		decision.reason = certificate.ReuseReason(pair.leaf, tpl, ca, s.verificationRoots(), spec.days, spec.ecdsa)
+		decision.reason = certificate.ReuseReason(pair.leaf, tpl, ca, roots, spec.days, spec.ecdsa)
 		if decision.reason == "valid_pair" {
 			decision.action, decision.notAfter = "reuse", &pair.leaf.NotAfter
 		}

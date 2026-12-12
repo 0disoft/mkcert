@@ -84,6 +84,26 @@ go build -mod=readonly -ldflags "-X main.Version=$tag" .
 - **NSS (`certutil`)**: `brew install nss` (macOS), `libnss3-tools` (Debian/Ubuntu), `nss-tools` (Fedora/RHEL), `nss` (Arch), or `mozilla-nss-tools` (openSUSE).
 - **Upstream `FiloSottile/mkcert`**: See the [upstream installation guide](https://github.com/FiloSottile/mkcert#installation).
 
+### Command help and shell completion (v3.4)
+
+Use `mkcert -help` for an overview or request help for one managed command. Help works without an initialized CA.
+
+```sh
+mkcert managed renew --help
+mkcert managed rollback --help
+```
+
+Run the matching line in your current shell. The generated scripts complete top-level flags, managed commands and their options for both `mkcert` and `mkcert-0disoft`. If installed under the latter name, replace the executable in the command.
+
+| Shell | Enable for this session |
+| --- | --- |
+| Bash | `source <(mkcert completion bash)` |
+| Zsh | `autoload -Uz compinit && compinit && source <(mkcert completion zsh)` |
+| Fish | `mkcert completion fish \| source` |
+| PowerShell | `mkcert completion powershell \| Out-String \| Invoke-Expression` |
+
+To review a script first, redirect the output to a file, for example `mkcert completion bash > mkcert.bash`. To issue a certificate for a hostname literally named `completion`, use `mkcert -- completion`.
+
 ## What this fork adds
 
 | Capability | Commands |

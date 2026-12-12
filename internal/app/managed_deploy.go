@@ -31,11 +31,7 @@ func (s managedStore) certificateOutput(artifact, certificate string) certificat
 }
 
 func (s managedStore) saveArtifactManifest(artifact string, config managed.Project) error {
-	if config.Version == 7 {
-		config.Compose = ""
-		config.Targets = nil
-	}
-	return writeCAState(filepath.Join(s.artifact(artifact), "project.json"), &config)
+	return writeCAState(filepath.Join(s.artifact(artifact), "project.json"), config.Manifest())
 }
 
 func copyManagedPEM(source []string, dest certificateOutput) error {
@@ -80,7 +76,7 @@ func (s managedStore) stageDeployment(p *managedPlan, input managedProjectInput,
 	for _, decision := range decisions {
 		spec := decision.spec
 		output := s.certificateOutput(artifact, spec.ID)
-		if decision.reason == "valid_pair" {
+		if decision.action == "reuse" {
 			previous := p.Previous
 			_, bundleErr := os.Lstat(filepath.Join(filepath.Dir(decision.prior.file), "ca.pem"))
 			reuseDir := errors.Is(bundleErr, os.ErrNotExist)

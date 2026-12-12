@@ -37,12 +37,18 @@ func prepareNodeProbes(configured []nodeProbe, entries []projectEntry, composeFi
 	if configured == nil {
 		return nil, nil
 	}
-	if len(configured) == 0 || composeFile == "" {
-		return nil, fmt.Errorf("node_probes requires compose_file and at least one probe")
-	}
 	endpoints := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		endpoints[entry.ID] = len(entry.Endpoints) != 0
+	}
+	return validateNodeProbes(configured, endpoints, composeFile)
+}
+func validateNodeProbes(configured []nodeProbe, endpoints map[string]bool, composeFile string) ([]nodeProbe, error) {
+	if configured == nil {
+		return nil, nil
+	}
+	if len(configured) == 0 || composeFile == "" {
+		return nil, fmt.Errorf("node_probes requires compose_file and at least one probe")
 	}
 	ids := make(map[string]bool, len(configured))
 	probes := make([]nodeProbe, 0, len(configured))

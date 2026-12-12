@@ -70,6 +70,16 @@ type FileOutput struct {
 	Certificates []string `json:"certificates"`
 }
 
+// Manifest returns the source schema for hashing and storage. In v7 the
+// top-level Compose path and service targets are derived from deployments.
+func (p Project) Manifest() Project {
+	if p.Version == 7 {
+		p.Compose = ""
+		p.Targets = nil
+	}
+	return p
+}
+
 func (c Check) DeploymentID() string {
 	if c.Deployment != "" {
 		return c.Deployment

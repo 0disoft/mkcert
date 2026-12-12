@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"time"
 
 	"filippo.io/mkcert/internal/certificate"
@@ -47,6 +48,7 @@ const (
 )
 
 type cliCommand struct {
+	completion   string
 	buildVersion string
 	mkcert
 	managed *managedCommand
@@ -62,6 +64,17 @@ type cliCommand struct {
 
 func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	command := &cliCommand{}
+	if len(args) > 0 && args[0] == "completion" {
+		if len(args) == 1 {
+			command.completion = "--help"
+			return command, nil
+		}
+		if len(args) != 2 || !slices.Contains(shells, args[1]) && !isHelpFlag(args[1]) {
+			return command, fmt.Errorf("expected one shell: %s", strings.Join(shells, ", "))
+		}
+		command.completion = args[1]
+		return command, nil
+	}
 	if len(args) != 0 && args[0] == "managed" {
 		managed, err := parseManagedCommand(args[1:], stderr)
 		if managed == nil {
@@ -70,6 +83,17 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 		command.managed = managed
 		return command, err
 	}
+	flags := command.flags(stderr)
+	if err := flags.Parse(args); err != nil {
+		return nil, err
+	}
+	command.args = flags.Args()
+	supplied := make(map[string]bool, flags.NFlag())
+	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
+	return command, command.validate(supplied)
+}
+
+func (command *cliCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { writeUsage(stderr) }
@@ -117,13 +141,7 @@ func parseCommand(args []string, stderr io.Writer) (*cliCommand, error) {
 	flags.BoolVar(&command.checkRotationTrust, "check-trust", false, "")
 	flags.StringVar(&command.nextCAROOT, "next-caroot", "", "")
 	flags.IntVar(&command.days, "days", 0, "")
-	if err := flags.Parse(args); err != nil {
-		return nil, err
-	}
-	command.args = flags.Args()
-	supplied := make(map[string]bool, flags.NFlag())
-	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
-	return command, command.validate(supplied)
+	return flags
 }
 
 func (c *cliCommand) validate(supplied map[string]bool) error {
@@ -512,12 +530,15 @@ func (c *cliCommand) validateCACommand(supplied map[string]bool) error {
 }
 
 func (c *cliCommand) run(stdout, stderr io.Writer) error {
+	if c.completion != "" {
+		return writeCompletion(stdout, c.completion)
+	}
 	if c.managed != nil {
 		return c.managed.run(stdout, runDockerCompose, runDocker)
 	}
 	switch c.action {
 	case commandHelp:
-		_, err := fmt.Fprint(stdout, shortUsage, advancedUsage, managedUsage)
+		_, err := fmt.Fprint(stdout, shortUsage, advancedUsage, managedUsage(), completionUsage)
 		return err
 	case commandVersion:
 		version := c.buildVersion
