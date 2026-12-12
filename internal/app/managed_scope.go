@@ -71,6 +71,8 @@ func (s managedStore) commandLock(ctx context.Context, c managedCommand) (func()
 	path := filepath.Join(s.dir, "lock")
 	exclusive := func() (func(), error) { return lockCAStateContext(ctx, path) }
 	switch c.action {
+	case "watch":
+		return lockStateMode(ctx, path, true)
 	case "plan", "apply", "resume", "rollback", "challenge", "submit", "renew", "status":
 	default:
 		return exclusive()

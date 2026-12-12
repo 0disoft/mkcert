@@ -393,6 +393,21 @@ mkcert managed renew --state STATE --ca dev --all --apply
 
 Add `--require-external-tls` to renewal apply to require approval on each deployment created by that run. A project that needs renewal must have an `external_tls` check for this mode. Exit code `4` identifies the waiting plan.
 
+### Watch renewal windows and deployments (v3.7)
+
+```sh
+mkcert managed watch --state STATE --ca dev --all --live --once
+mkcert managed watch --state STATE --ca dev --project app --events jsonl
+mkcert managed watch --state STATE --ca dev --all --parallel 2 --apply
+```
+
+`watch` runs in the foreground on v3 state. Start with the first command to inspect once. Only `--apply` enables issuance and deployment, including first issuance. `--all` includes newly registered projects. To limit scope, select `--project ID` or omit both selectors for a single-project authority. Stop with Ctrl+C. Restart the command after a reboot to reassess immediately.
+
+- Projects run independently with up to `--parallel` workers (default 2, range 1–4). Watch wakes at the earliest renewal window or the next poll (`--interval 5m`, minimum 1s). Failures retry with exponential backoff from 1s up to the shorter of 5 minutes and the interval. CA rotation blocks renewal.
+- `--live` also checks committed file generations, Compose configuration and container readiness, and configured local TLS/mTLS checks against saved leaf fingerprints. Drift alone never triggers redeployment. Resolve interrupted plans separately. Pending deployments skip active-generation checks.
+- Add `--require-external-tls` to `--apply` to require external proof for new deployments. Watch never approves or resumes pending plans. `approval.overdue` flags unresolved checks after `--approval-timeout` (default 24h since the last plan file update). Inspect with `managed doctor` and use the normal challenge, submit and resume workflow.
+- Standard output follows the [JSON Lines event schema](schema/mkcert-managed-watch-v1.schema.json). Unchanged observations are suppressed within each process. Use `--once` for CI. Exit precedence is failure or drift (1), pending approval including ready to resume (4), issuance needed or expiring (3), then success (0).
+
 ### Renew independent projects in parallel (v3.1)
 
 Use `--all --independent` on v3 state to continue past individual failures and approval waits. Each project commits separately. `--parallel` limits concurrent projects (default 2, range 1–4). CA rotation still blocks renewal.

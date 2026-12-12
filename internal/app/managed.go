@@ -20,6 +20,9 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	live, once                                                    bool
+	interval, approvalTimeout                                     time.Duration
+	events                                                        string
 	format                                                        string
 	history                                                       bool
 	keepGenerations                                               int
@@ -65,6 +68,11 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("mkcert managed "+c.action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() {}
+	flags.BoolVar(&c.live, "live", false, "check active TLS endpoints, file generations and Compose state")
+	flags.BoolVar(&c.once, "once", false, "run one watch pass and exit")
+	flags.DurationVar(&c.interval, "interval", 5*time.Minute, "maximum interval between project checks (at least 1s)")
+	flags.DurationVar(&c.approvalTimeout, "approval-timeout", 24*time.Hour, "flag external approvals inactive for this long")
+	flags.StringVar(&c.events, "events", "jsonl", "watch event format")
 	flags.StringVar(&c.format, "format", "json", "output format: json, table or summary")
 	flags.StringVar(&c.root, "state", "", "managed state directory")
 	flags.StringVar(&c.authority, "ca", "", "CA ID")
@@ -102,7 +110,7 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags.BoolVar(&c.compat, "compat-v2", false, "create legacy v2 state")
 	flags.BoolVar(&c.verifyUpgrade, "verify", false, "verify migrated state")
 	flags.BoolVar(&c.revert, "revert", false, "restore the frozen v2 state before new writes")
-	if c.action == "renew" || c.action == "upgrade" || c.action == "doctor" {
+	if c.action == "renew" || c.action == "upgrade" || c.action == "doctor" || c.action == "watch" {
 		flags.BoolVar(&c.renewCheck, "check", false, "report renewal decisions without applying them")
 		flags.BoolVar(&c.allProjects, "all", false, "select every registered project")
 	} else {
@@ -162,6 +170,14 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 		return err
 	}
 	switch c.action {
+	case "watch":
+		if c.events != "jsonl" || c.interval < time.Second || c.approvalTimeout <= 0 {
+			return fmt.Errorf("watch requires --events jsonl, --interval at least 1s and a positive --approval-timeout")
+		}
+		if c.requireExternalTLS && !c.apply {
+			return fmt.Errorf("--require-external-tls requires --apply")
+		}
+		fallthrough
 	case "doctor":
 		if c.allProjects && c.project != "" {
 			return fmt.Errorf("choose --all or --project")
@@ -249,6 +265,9 @@ func (c managedCommand) run(out io.Writer, compose, docker composeCommand) error
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	if c.action == "watch" {
+		return c.watch(ctx, out, compose, docker)
+	}
 	report := managedReport{Version: 2, Action: c.action, CA: c.authority, Phase: "failed", Reason: "operation_failed"}
 	err := c.execute(ctx, compose, docker, &report)
 	if errors.Is(err, errProjectNeedsIssuance) {

@@ -379,6 +379,21 @@ mkcert managed renew --state STATE --ca dev --all --apply
 
 갱신 적용에 `--require-external-tls`를 추가하면 실행 중 생성되는 각 배포에 외부 승인이 필요합니다. 이 모드에서 갱신이 필요한 프로젝트에는 `external_tls` 검사가 있어야 합니다. 승인 대기 시 종료 코드 `4`와 계획 ID를 반환합니다.
 
+### 갱신 시점과 배포 상태 감시 (v3.7)
+
+```sh
+mkcert managed watch --state STATE --ca dev --all --live --once
+mkcert managed watch --state STATE --ca dev --project app --events jsonl
+mkcert managed watch --state STATE --ca dev --all --parallel 2 --apply
+```
+
+`watch`는 v3 상태에서 포그라운드로 실행됩니다. 첫 번째 명령으로 한 번 점검해 보세요. 최초 발급을 포함한 인증서 발급과 배포는 `--apply`를 지정할 때만 실행합니다. `--all`은 이후 등록되는 프로젝트도 포함합니다. 범위를 제한하려면 `--project ID`를 지정하세요. 프로젝트가 하나면 두 옵션 모두 생략할 수 있습니다. Ctrl+C로 종료하고 재부팅 후 명령을 다시 시작하면 즉시 재평가합니다.
+
+- 프로젝트별로 독립 실행하며 동시 작업 수는 `--parallel`로 지정합니다(기본 2, 범위 1~4). 가장 이른 갱신 시각과 다음 점검 시각 중 먼저 도래하는 시점에 확인합니다. `--interval` 기본값은 5분, 최솟값은 1초입니다. 실패 시 1초부터 대기 시간을 두 배씩 늘리며 5분과 점검 간격 중 짧은 쪽을 상한으로 삼습니다. CA 교체 중에는 갱신을 보류합니다.
+- `--live`는 활성 파일 세대, Compose 설정과 컨테이너 준비 상태, 설정된 로컬 TLS·mTLS 서버의 인증서 지문도 확인합니다. 불일치만으로 재배포하지 않습니다. 대기 중인 배포는 활성 세대 검사를 건너뛰며 중단된 계획은 별도로 복구해야 합니다.
+- 새 배포에 외부 승인 증거를 요구하려면 `--apply`와 `--require-external-tls`를 함께 사용하세요. 대기 계획은 자동 승인하거나 재개하지 않습니다. 마지막 계획 파일 갱신 이후 `--approval-timeout`(기본 24시간)이 지나도 미해결 상태면 `approval.overdue`를 출력합니다. `managed doctor`로 확인하고 기존 외부 승인 및 재개 절차를 진행하세요.
+- 표준 출력은 [JSON Lines 이벤트 스키마](../../schema/mkcert-managed-watch-v1.schema.json)를 따릅니다. 같은 프로세스에서 관찰한 상태가 유지되면 중복 출력을 억제합니다. CI에서는 `--once`로 한 번 실행하세요. 종료 코드는 실패·불일치(1), 재개 준비를 포함한 승인 대기(4), 발급 필요·만료 임박(3), 정상(0) 순으로 우선합니다.
+
 ### 독립 프로젝트 병렬 갱신 (v3.1)
 
 v3 상태에서 `--all --independent`를 지정하면 개별 프로젝트가 실패하거나 승인 대기 중이어도 나머지 갱신을 계속합니다. 프로젝트별로 적용을 확정하며 `--parallel`은 동시에 처리할 프로젝트 수를 제한합니다(기본 2, 범위 1~4). CA 교체 중에는 갱신할 수 없습니다.

@@ -261,6 +261,8 @@ func (s managedStore) inspectPublishedFile(id string, out managed.FileOutput, d 
 	return nil
 }
 
+var errComposeChanged = errors.New("Compose configuration changed")
+
 func (s managedStore) inspectCompose(ctx context.Context, run composeCommand, d managed.Deployment, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -269,7 +271,7 @@ func (s managedStore) inspectCompose(ctx context.Context, run composeCommand, d 
 		return err
 	}
 	if compose.revision != d.ComposeDigest {
-		return fmt.Errorf("Compose configuration changed")
+		return errComposeChanged
 	}
 	containers, err := compose.containerStatuses(ctx, d.Services)
 	if err != nil {

@@ -120,6 +120,15 @@ func (s managedStore) verifyManagedDeployment(ctx context.Context, compose proje
 }
 
 func (s managedStore) verifyManagedChecks(ctx context.Context, compose projectCompose, cfg managed.ComposeConfiguration, d managed.Deployment, checks managedVerification, ca *x509.Certificate, timeout time.Duration, report *managedReport) error {
+	tls, err := s.verifyManagedTLS(ctx, d, checks, ca, timeout, true)
+	report.TLS = tls
+	if err != nil {
+		return err
+	}
+	return s.verifyManagedProbes(ctx, compose, cfg, d, checks, timeout, report)
+}
+
+func (s managedStore) verifyManagedTLS(ctx context.Context, d managed.Deployment, checks managedVerification, ca *x509.Certificate, timeout time.Duration, wait bool) (*projectTLSReport, error) {
 	plan := projectPlan{dir: filepath.Dir(s.artifact(d.Artifact)), clients: make(map[string]certificateOutput)}
 	for _, spec := range checks.certificates {
 		output := s.certificateOutput(d.CertificateArtifact(spec.ID), spec.ID)
@@ -130,7 +139,7 @@ func (s managedStore) verifyManagedChecks(ctx context.Context, compose projectCo
 	}
 	mtls := plan.hasMTLSEndpoints()
 	m := &mkcert{verifyTLSTimeout: timeout, verifyMTLS: mtls, requireClientCert: mtls}
-	tls, err := m.verifyDeployment(ctx, plan, projectPathPolicy{}, ca, d.Leaves, true)
+	tls, err := m.verifyDeployment(ctx, plan, projectPathPolicy{}, ca, d.Leaves, wait)
 	indices := make(map[string]int)
 	for i := range tls.Results {
 		row := &tls.Results[i]
@@ -141,10 +150,10 @@ func (s managedStore) verifyManagedChecks(ctx context.Context, compose projectCo
 			row.DeploymentID = check.Deployment
 		}
 	}
-	report.TLS = tls
-	if err != nil {
-		return err
-	}
+	return tls, err
+}
+
+func (s managedStore) verifyManagedProbes(ctx context.Context, compose projectCompose, cfg managed.ComposeConfiguration, d managed.Deployment, checks managedVerification, timeout time.Duration, report *managedReport) error {
 	var nodeErr, hostErr error
 	if len(checks.nodes) > 0 {
 		probeCtx, cancel := context.WithTimeout(ctx, timeout)

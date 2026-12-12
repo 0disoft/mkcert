@@ -88,6 +88,11 @@ func (s managedStore) renewIndependentProject(ctx context.Context, run composeCo
 	if err != nil {
 		return err
 	}
+	return s.renewLockedProject(ctx, run, c, row, initialPending, &current)
+}
+
+// Caller holds the project lock from snapshot selection through publication.
+func (s managedStore) renewLockedProject(ctx context.Context, run composeCommand, c managedCommand, row *managedRenewalProject, initialPending string, current *managed.Authority) error {
 	slot := current.LookupProject(row.Project)
 	if slot.Pending != "" {
 		row.PlanID = slot.Pending
@@ -96,10 +101,10 @@ func (s managedStore) renewIndependentProject(ctx context.Context, run composeCo
 			return err
 		}
 		row.Phase = p.Phase
-		if p.Project != row.Project || p.Kind != "deploy" || p.Phase != managedAwaitingExternal || !p.requiresDeploymentEvidence() || !p.currentFor(current) {
+		if p.Project != row.Project || p.Kind != "deploy" || p.Phase != managedAwaitingExternal || !p.requiresDeploymentEvidence() || !p.currentFor(*current) {
 			return fmt.Errorf("resolve pending plan %s with managed resume or rollback", p.ID)
 		}
-		input, err := s.checkedPlanProject(current, p)
+		input, err := s.checkedPlanProject(*current, p)
 		if err != nil {
 			return err
 		}
@@ -118,7 +123,7 @@ func (s managedStore) renewIndependentProject(ctx context.Context, run composeCo
 			return fmt.Errorf("pending plan changed during batch")
 		}
 		var item managedReport
-		err = s.runPlan(ctx, run, &current, p.ID, "resume", "", &item)
+		err = s.runPlan(ctx, run, current, p.ID, "resume", "", &item)
 		row.Phase = item.Phase
 		if err == nil {
 			row.Status = "resumed"
@@ -133,11 +138,11 @@ func (s managedStore) renewIndependentProject(ctx context.Context, run composeCo
 		return nil
 	}
 	item := managedReport{Phase: "failed", Renewal: &managedRenewalReport{Status: "failed"}}
-	err = s.renewProject(ctx, run, &current, c, row.Project, &item)
+	err := s.renewProject(ctx, run, current, c, row.Project, &item)
 	row.Status, row.PlanID, row.Phase = item.Renewal.Status, item.PlanID, item.Phase
 	row.Certificates = item.Renewal.Certificates
 	if errors.Is(err, errManagedExternalVerificationRequired) && item.Plan != nil {
-		input, checkErr := s.checkedPlanProject(current, *item.Plan)
+		input, checkErr := s.checkedPlanProject(*current, *item.Plan)
 		if checkErr != nil {
 			return checkErr
 		}

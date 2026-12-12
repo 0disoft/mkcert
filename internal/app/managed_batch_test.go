@@ -57,6 +57,22 @@ func TestManagedIndependentApprovals(t *testing.T) {
 	if initial.Summary.Awaiting != 2 {
 		t.Fatalf("missing plans: %+v", initial.Renewal)
 	}
+	past := time.Now().Add(-48 * time.Hour)
+	for _, slot := range initial.Authority.Projects {
+		path := filepath.Join(root, "authorities", "dev", "plans", slot.Pending+".json")
+		if err := os.Chtimes(path, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events := watchOnce(t, root, nil, wait, "--apply", "--all", "--approval-timeout", "24h")
+	if len(events) != 4 {
+		t.Fatal(events)
+	}
+	for _, event := range events {
+		if event.Event != "approval.overdue" || event.Plan != initial.Authority.Projects[event.Project].Pending {
+			t.Fatal(event)
+		}
+	}
 	v3OK(t, root, "prune", "--history", "--apply")
 	again := batch(wait, "--apply")
 	for i, id := range []string{"alpha", "beta"} {
