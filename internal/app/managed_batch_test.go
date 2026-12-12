@@ -53,6 +53,7 @@ func TestManagedIndependentApprovals(t *testing.T) {
 	if initial.Summary.Awaiting != 2 {
 		t.Fatalf("missing plans: %+v", initial.Renewal)
 	}
+	v3OK(t, root, "prune", "--history", "--apply")
 	again := batch(wait, "--apply")
 	for i, id := range []string{"alpha", "beta"} {
 		row := again.Renewal.Projects[i]

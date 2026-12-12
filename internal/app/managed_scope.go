@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"filippo.io/mkcert/internal/fileio"
 	"filippo.io/mkcert/internal/managed"
@@ -84,7 +85,7 @@ func (s managedStore) commandLock(ctx context.Context, c managedCommand) (func()
 	if err != nil {
 		return nil, err
 	}
-	a, err := s.load()
+	a, err := s.loadIndex()
 	if err != nil || a.Version != 3 {
 		release()
 		return exclusive()
@@ -104,8 +105,10 @@ func (s managedStore) commandLock(ctx context.Context, c managedCommand) (func()
 	} else if c.action == "status" {
 		return release, nil
 	}
-	if project == "" && len(a.Projects) == 1 {
-		project = a.ProjectIDs()[0]
+	if project == "" && len(a.ProjectRefs) == 1 {
+		for id := range a.ProjectRefs {
+			project = id
+		}
 	}
 	if !managedID.MatchString(project) {
 		release()
@@ -173,9 +176,26 @@ func (s managedStore) updateReservation(state *managed.Authority, p *managedPlan
 		return err
 	}
 	defer unlock()
-	latest, err := s.load()
+
+	latest, err := s.loadProjects(p.Project)
 	if err != nil {
 		return err
+	}
+	if s.batch == nil {
+		// Preserve the complete command report without rereading unchanged siblings.
+		for id, hash := range latest.ProjectRefs {
+			if id == p.Project {
+				continue
+			}
+			other, ok := state.Projects[id]
+			if !ok || state.ProjectRefs[id] != hash {
+				other, err = s.readSlot(id, hash)
+				if err != nil {
+					return err
+				}
+			}
+			latest.Projects[id] = other
+		}
 	}
 	slot := latest.LookupProject(p.Project)
 	if latest.Epoch != state.Epoch || latest.Pending != "" || slot.Revision != state.LookupProject(p.Project).Revision || slot.Registration.ID == "" {
@@ -200,30 +220,108 @@ func (s managedStore) updateReservation(state *managed.Authority, p *managedPlan
 		if p.Version == 3 && !slices.Equal(resources, p.Resources) {
 			return fmt.Errorf("deployment resources changed")
 		}
-		for id, other := range latest.Projects {
-			if id == p.Project {
-				continue
-			}
-			claimed := slices.Clone(other.Resources)
-			if d := other.Deployment; d != nil {
-				claimed = append(claimed, managedResources(managedPlan{Project: id, Previous: d})...)
-			}
-			for _, resource := range resources {
-				if slices.ContainsFunc(claimed, func(other string) bool {
-					a, isFile := strings.CutPrefix(resource, "file/")
-					b, otherFile := strings.CutPrefix(other, "file/")
-					return resource == other || (isFile && otherFile && (fileio.PathInside(a, b) || fileio.PathInside(b, a)))
-				}) {
-					return fmt.Errorf("resource %q belongs to managed project %q", resource, id)
-				}
-			}
+		if err := s.checkClaims(latest, p.Project, resources); err != nil {
+			return err
 		}
 		slot.Pending, slot.Resources = p.ID, resources
 	}
+
 	latest.SetProject(slot)
-	if err := s.save(&latest); err != nil {
+	if err := s.saveChanges(&latest, p.Project); err != nil {
 		return err
 	}
 	*state = latest
+	return nil
+}
+
+func (s managedStore) checkClaims(latest managed.Authority, project string, resources []string) error {
+	idx := s.batch
+	if idx == nil {
+		idx = newResourceIndex(latest)
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if err := idx.refresh(s, latest); err != nil {
+		return err
+	}
+	for id, claim := range idx.entries {
+		if id == project {
+			continue
+		}
+		claimed := claim.resources
+		for _, resource := range resources {
+			if slices.ContainsFunc(claimed, func(other string) bool {
+				a, isFile := strings.CutPrefix(resource, "file/")
+				b, otherFile := strings.CutPrefix(other, "file/")
+				return resource == other || (isFile && otherFile && (fileio.PathInside(a, b) || fileio.PathInside(b, a)))
+			}) {
+				return fmt.Errorf("resource %q belongs to managed project %q", resource, id)
+			}
+		}
+	}
+	return nil
+}
+
+// Entries contain only claims, never mutable deployment objects. The shared
+// authority lock fixes registry membership throughout an independent batch.
+type resourceIndex struct {
+	mu      sync.Mutex
+	entries map[string]resourceClaim
+}
+type resourceClaim struct {
+	hash      string
+	resources []string
+}
+
+func newResourceIndex(a managed.Authority) *resourceIndex {
+	idx := &resourceIndex{entries: make(map[string]resourceClaim, len(a.Projects))}
+	for id, slot := range a.Projects {
+		idx.set(id, a.ProjectRefs[id], slot)
+	}
+	return idx
+}
+func (idx *resourceIndex) set(id, hash string, slot managed.ProjectState) {
+	claims := slices.Clone(slot.Resources)
+	if d := slot.Deployment; d != nil {
+		claims = append(claims, managedResources(managedPlan{Project: id, Previous: d})...)
+	}
+	idx.entries[id] = resourceClaim{hash, claims}
+}
+func (idx *resourceIndex) refresh(s managedStore, a managed.Authority) error {
+	for id, hash := range a.ProjectRefs {
+		if idx.entries[id].hash == hash {
+			continue
+		}
+		slot, ok := a.Projects[id]
+		if !ok {
+			var err error
+			slot, err = s.readSlot(id, hash)
+			if err != nil {
+				return err
+			}
+		}
+		idx.set(id, hash, slot)
+	}
+	return nil
+}
+func (s managedStore) checkComposeName(a managed.Authority, project, name string) error {
+	if s.batch == nil {
+		return a.CheckComposeProjectName(project, name)
+	}
+	idx := s.batch
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	latest, err := s.loadIndex()
+	if err != nil {
+		return err
+	}
+	if err := idx.refresh(s, latest); err != nil {
+		return err
+	}
+	for id, claim := range idx.entries {
+		if id != project && slices.Contains(claim.resources, "compose/"+name) {
+			return fmt.Errorf("Compose project name %q already belongs to managed project %q", name, id)
+		}
+	}
 	return nil
 }

@@ -21,7 +21,7 @@ var managedCommands = []managedSpec{
 	{"validate", "config", "ca compose timeout", "Check a manifest without registration. --timeout requires --compose."},
 	{"register", "state ca config", "legacy", "Register the current project configuration."},
 	{"unregister", "state ca project", "confirm-inactive timeout", "Remove a project after retiring its consumers."},
-	{"prune", "state ca", "apply timeout", "Preview removable artifacts. Use --apply to delete them."},
+	{"prune", "state ca", "apply timeout history keep-generations older-than", "Preview removable artifacts. History options select snapshots and plans only. Use --apply to delete eligible entries."},
 	{"renew", "state ca", "project all independent rotation check apply resume-ready timeout parallel require-external-tls", "Choose --check, --apply or --resume-ready. Select --project ID or --all.\nUse --all --independent for --rotation or --resume-ready.\n--require-external-tls requires --apply."},
 	{"plan", "state ca", "project operation timeout parallel require-external-tls", "Plan a deployment or retirement. --project and --require-external-tls apply only to deploy."},
 	{"apply", "state ca plan", "deployment", "Apply a plan. For progressive rollout, select a v7 deployment."},
@@ -68,9 +68,9 @@ func (s managedSpec) synopsis() string {
 			}
 		case "config", "legacy", "challenge", "key", "proof":
 			label += " FILE"
-		case "parallel":
+		case "parallel", "keep-generations":
 			label += " N"
-		case "timeout":
+		case "timeout", "older-than":
 			label += " DURATION"
 		case "generation":
 			label += " current|next"

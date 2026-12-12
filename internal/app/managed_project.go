@@ -351,7 +351,7 @@ func (s managedStore) register(ctx context.Context, run composeCommand, state *m
 		state.RegistryRevision++
 	}
 	state.Revision++
-	if err := s.save(state); err != nil {
+	if err := s.saveChanges(state, input.config.ID); err != nil {
 		return err
 	}
 	report.Project = input.config.ID

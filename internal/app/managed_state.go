@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,6 +26,7 @@ type managedStore struct {
 	ownerDir string
 	dir      string
 	docker   *managedDocker
+	batch    *resourceIndex
 }
 
 func newOperationID() string {
@@ -61,7 +63,7 @@ func openManagedStore(path, id string, create bool) (managedStore, error) {
 	return store, nil
 }
 
-func (s managedStore) load() (managed.Authority, error) {
+func (s managedStore) loadIndex() (managed.Authority, error) {
 	var state managed.Authority
 	if err := readCAState(filepath.Join(s.dir, "authority.json"), &state); err != nil {
 		return state, err
@@ -70,20 +72,10 @@ func (s managedStore) load() (managed.Authority, error) {
 		if state.Projects != nil {
 			return state, fmt.Errorf("unexpected inline v3 registry")
 		}
-		state.Projects = make(map[string]managed.ProjectState, len(state.ProjectRefs))
 		for id, hash := range state.ProjectRefs {
 			if !managedID.MatchString(id) || !managedFingerprint(hash) {
 				return state, fmt.Errorf("invalid project snapshot reference")
 			}
-			var slot managed.ProjectState
-			if err := readCAState(s.projectSnapshot(id, hash), &slot); err != nil {
-				return state, fmt.Errorf("project snapshot %q unavailable: %v", id, err)
-			}
-			data, err := json.Marshal(slot)
-			if err != nil || certificate.Fingerprint(data) != hash {
-				return state, fmt.Errorf("project snapshot %q differs from its revision", id)
-			}
-			state.Projects[id] = slot
 		}
 	}
 	if state.Migration != nil && (state.Version != 3 || !filepath.IsAbs(state.Migration.Source) || !fileio.SamePath(state.Migration.Destination, s.dir)) {
@@ -108,14 +100,70 @@ func (s managedStore) load() (managed.Authority, error) {
 		return state, fmt.Errorf("invalid managed project registry")
 	}
 	for id, project := range state.Projects {
-		if state.Version == 3 && (project.Revision == 0 || (project.Pending != "" && !operationID.MatchString(project.Pending)) || (project.Last != "" && !operationID.MatchString(project.Last))) {
-			return state, fmt.Errorf("invalid state for project %q", id)
+		if err := validateSlot(state.Version, id, project); err != nil {
+			return state, err
 		}
-		entry := project.Registration
-		if !managedID.MatchString(id) || id != entry.ID || !filepath.IsAbs(entry.Config) || !managedFingerprint(entry.Digest) ||
-			(project.Deployment != nil && !validManagedDeployment(project.Deployment)) {
-			return state, fmt.Errorf("invalid managed project registration %q", id)
+	}
+	return state, nil
+}
+
+func validateSlot(version int, id string, project managed.ProjectState) error {
+	if version == 3 && (project.Revision == 0 || (project.Pending != "" && !operationID.MatchString(project.Pending)) || (project.Last != "" && !operationID.MatchString(project.Last))) {
+		return fmt.Errorf("invalid state for project %q", id)
+	}
+	entry := project.Registration
+	if !managedID.MatchString(id) || id != entry.ID || !filepath.IsAbs(entry.Config) || !managedFingerprint(entry.Digest) ||
+		(project.Deployment != nil && !validManagedDeployment(project.Deployment)) {
+		return fmt.Errorf("invalid managed project registration %q", id)
+	}
+	return nil
+}
+
+func (s managedStore) readSlot(id, hash string) (managed.ProjectState, error) {
+	var slot managed.ProjectState
+	if err := readCAState(s.projectSnapshot(id, hash), &slot); err != nil {
+		return slot, fmt.Errorf("project snapshot %q unavailable: %v", id, err)
+	}
+	data, err := json.Marshal(slot)
+	if err != nil || certificate.Fingerprint(data) != hash {
+		return slot, fmt.Errorf("project snapshot %q differs from its revision", id)
+	}
+	return slot, validateSlot(3, id, slot)
+}
+
+func (s managedStore) load() (managed.Authority, error) { return s.loadProjects("") }
+
+// An empty selection materializes the full registry for public reports and CA operations.
+func (s managedStore) loadProjects(project string) (managed.Authority, error) {
+	state, err := s.loadIndex()
+	if err != nil {
+		return state, err
+	}
+	if state.Version != 3 {
+		if project != "" {
+			return state, fmt.Errorf("project snapshots require v3 state")
 		}
+		return state, nil
+	}
+	state.Projects = make(map[string]managed.ProjectState)
+	if project != "" {
+		hash, ok := state.ProjectRefs[project]
+		if !ok {
+			return state, fmt.Errorf("project %q unavailable", project)
+		}
+		slot, err := s.readSlot(project, hash)
+		if err != nil {
+			return state, err
+		}
+		state.Projects[project] = slot
+		return state, nil
+	}
+	for id, hash := range state.ProjectRefs {
+		slot, err := s.readSlot(id, hash)
+		if err != nil {
+			return state, err
+		}
+		state.Projects[id] = slot
 	}
 	return state, nil
 }
@@ -160,11 +208,31 @@ func (s managedStore) projectSnapshot(id, hash string) string {
 // Publish an immutable project snapshot before swapping the authority index.
 // Readers holding the prior index can finish without taking the publication lock.
 func (s managedStore) save(state *managed.Authority) error {
+	changed := slices.Collect(maps.Keys(state.Projects))
+	for id := range state.ProjectRefs {
+		if _, ok := state.Projects[id]; !ok {
+			changed = append(changed, id)
+		}
+	}
+	return s.saveChanges(state, changed...)
+}
+
+// Only explicitly changed slots are serialized. Unloaded slots retain their
+// references. A removed slot must be explicitly listed too.
+func (s managedStore) saveChanges(state *managed.Authority, changed ...string) error {
 	index := *state
 	if state.Version == 3 {
 		index.Projects = nil
-		index.ProjectRefs = make(map[string]string, len(state.Projects))
-		for id, slot := range state.Projects {
+		index.ProjectRefs = maps.Clone(state.ProjectRefs)
+		if index.ProjectRefs == nil {
+			index.ProjectRefs = make(map[string]string)
+		}
+		for _, id := range changed {
+			slot, ok := state.Projects[id]
+			if !ok {
+				delete(index.ProjectRefs, id)
+				continue
+			}
 			if !managedID.MatchString(id) {
 				return fmt.Errorf("invalid project ID")
 			}
@@ -481,7 +549,7 @@ func (s managedStore) prepareCA(state *managed.Authority, ecdsa bool) error {
 	if state.Version == 3 {
 		state.Epoch++
 	}
-	return s.save(state)
+	return s.saveChanges(state)
 }
 
 func (s managedStore) activateCA(state *managed.Authority) error {
@@ -496,7 +564,7 @@ func (s managedStore) activateCA(state *managed.Authority) error {
 	if state.Version == 3 {
 		state.Epoch++
 	}
-	return s.save(state)
+	return s.saveChanges(state)
 }
 
 func (s managedStore) rollbackCA(state *managed.Authority) error {
@@ -517,7 +585,7 @@ func (s managedStore) rollbackCA(state *managed.Authority) error {
 	if state.Version == 3 {
 		state.Epoch++
 	}
-	return s.save(state)
+	return s.saveChanges(state)
 }
 
 func (s managedStore) verifyNextTrust(sha string, required []truststore.Location) (*x509.Certificate, error) {
@@ -569,7 +637,7 @@ func (s managedStore) trustCA(state *managed.Authority, generation, stores strin
 	if state.Version == 3 {
 		state.Epoch++
 	}
-	return errors.Join(err, s.save(state))
+	return errors.Join(err, s.saveChanges(state))
 }
 
 func (s managedStore) exportRoots(state managed.Authority, out string, overlap bool) error {

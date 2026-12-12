@@ -20,6 +20,9 @@ var managedID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var operationID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type managedCommand struct {
+	history                                                       bool
+	keepGenerations                                               int
+	olderThan                                                     time.Duration
 	helpFor                                                       string
 	deployment                                                    string
 	rotation                                                      bool
@@ -80,6 +83,15 @@ func (c *managedCommand) flags(stderr io.Writer) *flag.FlagSet {
 	flags.BoolVar(&c.confirmInactive, "confirm-inactive", false, "confirm consumers outside the observed Docker engine have been retired")
 	flags.BoolVar(&c.independent, "independent", false, "process independent v3 projects concurrently with renew --all")
 	flags.BoolVar(&c.resumeReady, "resume-ready", false, "resume only pending deployments with complete external proofs")
+	flags.BoolVar(&c.history, "history", false, "select only v3 snapshot and plan history")
+	flags.IntVar(&c.keepGenerations, "keep-generations", 0, "select history and keep the newest N records per project and kind")
+	flags.Func("older-than", "select history older than a positive duration, e.g. 90d or 24h", func(value string) error {
+		d, err := historyAge(value)
+		if err == nil {
+			c.olderThan = d
+		}
+		return err
+	})
 	flags.BoolVar(&c.apply, "apply", false, "apply the requested changes")
 	flags.DurationVar(&c.timeout, "timeout", 30*time.Second, "deadline per verification phase")
 	flags.IntVar(&c.parallel, "parallel", 2, "maximum concurrent independent checks or deployment groups")
@@ -120,6 +132,8 @@ func (c managedCommand) validate(flags *flag.FlagSet) error {
 			err = fmt.Errorf("--ca must be a lowercase identifier")
 		case f.Name == "timeout" && c.timeout <= 0:
 			err = fmt.Errorf("--timeout must be positive")
+		case f.Name == "keep-generations" && c.keepGenerations < 1:
+			err = fmt.Errorf("--keep-generations must be positive")
 		case f.Name == "parallel" && (c.parallel < 1 || c.parallel > 4):
 			err = fmt.Errorf("--parallel must be between 1 and 4")
 		case f.Name == "plan" && c.planID != "" && !operationID.MatchString(c.planID):
@@ -326,6 +340,9 @@ func (c managedCommand) execute(ctx context.Context, compose, docker composeComm
 	case "unregister":
 		return store.unregister(ctx, &state, c, report)
 	case "prune":
+		if c.history || c.keepGenerations > 0 || c.olderThan > 0 {
+			return store.pruneHistory(ctx, state, c, report)
+		}
 		return store.prune(ctx, state, c.apply, c.timeout, report)
 	case "renew":
 		return store.renew(ctx, compose, &state, c, report)

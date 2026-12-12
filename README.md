@@ -421,6 +421,20 @@ mkcert managed prune --state STATE --ca dev --apply
 
 `prune` previews each artifact's disposition. `--apply` removes eligible Compose artifacts after refreshing the mount inventory. Active deployments, reused PEM directories, resumable plans and rollback artifacts stay available. File-only deployments and artifacts without a matching recorded Docker engine stay in place. Keep managed Compose files within the recorded engine's lifecycle and finish any manual container changes before cleanup. Historical plans remain available through `status --plan`.
 
+### Managed state and history (v3.5)
+
+Independent renewal reads each project's snapshot under its project lock. Publication rechecks the latest index, writes only changed snapshots and atomically replaces the index. Existing v3 state works without migration. Full reports still include every project.
+
+```sh
+mkcert managed prune --state STATE --ca dev --history
+mkcert managed prune --state STATE --ca dev --keep-generations 10 --older-than 90d
+mkcert managed prune --state STATE --ca dev --keep-generations 10 --older-than 90d --apply
+```
+
+Any history option selects v3 snapshots and saved plans only. Preview first. Check `prune.history` for IDs, sizes and reasons, and `prune.reclaimable_bytes` for the estimated total file size when eligible entries exist. With `--apply`, removed plans can no longer be queried with `status --plan`. Deployment artifacts are managed separately by plain `prune`.
+
+`--history` alone selects all unprotected records. `--keep-generations N` keeps the newest N files per project separately for plans and snapshots, including protected records. Multi-project plans form a separate group. `--older-than` uses file modification time and accepts whole days (24 hours each) or Go durations such as `12h`. When combined, both filters must allow deletion. Active snapshots, pending and current plans, rollback chains and plans needed to check Compose mounts remain protected. Cleanup takes the exclusive authority lock.
+
 ### Migrating a legacy project
 
 Stop legacy writers, back up your old state, and import into a managed state directory:

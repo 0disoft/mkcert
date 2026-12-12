@@ -407,6 +407,20 @@ mkcert managed prune --state STATE --ca dev --apply
 
 `prune`은 산출물별 정리 여부와 사유를 미리 보여줍니다. `--apply`는 Docker 마운트를 다시 확인한 뒤 정리 가능한 Compose 산출물을 제거합니다. 활성 배포, 재사용 중인 PEM 경로, 재개와 롤백에 필요한 파일은 보존합니다. 파일로만 배포했거나 현재 Docker 엔진과 일치하는 기록이 없는 산출물도 보존합니다. 수동 컨테이너 작업은 정리 전에 마치고, 관리형 Compose 파일은 기록된 Docker 엔진에서 사용하세요. 과거 계획은 `status --plan`으로 조회할 수 있습니다.
 
+### 관리형 상태와 이력 정리 (v3.5)
+
+독립 갱신은 프로젝트 잠금을 획득한 뒤 해당 프로젝트의 스냅샷을 읽습니다. 저장할 때 최신 인덱스를 다시 확인하고 변경된 스냅샷만 쓴 뒤 인덱스를 원자적으로 교체합니다. 기존 v3 상태를 그대로 사용하며 전체 보고서에는 모든 프로젝트가 표시됩니다.
+
+```sh
+mkcert managed prune --state STATE --ca dev --history
+mkcert managed prune --state STATE --ca dev --keep-generations 10 --older-than 90d
+mkcert managed prune --state STATE --ca dev --keep-generations 10 --older-than 90d --apply
+```
+
+이력 옵션을 하나라도 지정하면 v3 스냅샷과 저장된 계획만 정리합니다. 먼저 `prune.history`에서 대상 ID, 크기, 사유를 확인하세요. 정리 대상이 있으면 `prune.reclaimable_bytes`에 예상 파일 크기 합계가 표시됩니다. `--apply`로 삭제한 계획은 `status --plan`으로 조회할 수 없습니다. 배포 산출물은 이력 옵션 없이 `prune`으로 별도 정리합니다.
+
+`--history`만 지정하면 보호되지 않은 모든 이력이 대상입니다. `--keep-generations N`은 프로젝트별로 스냅샷과 계획을 구분해 보호 항목을 포함한 최신 파일 N개씩을 보존합니다. 여러 프로젝트에 걸친 계획은 별도로 집계합니다. `--older-than`은 파일 수정 시각 기준이며 정수 일수(하루 24시간) 또는 `12h` 같은 Go 기간 표기를 받습니다. 두 조건을 함께 쓰면 모두 충족해야 삭제합니다. 현재 스냅샷, 대기 중이거나 유효한 계획, 연속 롤백과 Compose 마운트 확인에 필요한 계획은 보존합니다. 정리 중에는 CA를 단독으로 잠급니다.
+
 ### 레거시 프로젝트 마이그레이션
 
 기존 쓰기 작업을 중지하고 이전 상태를 백업한 뒤 관리형 상태 디렉터리로 가져오세요:

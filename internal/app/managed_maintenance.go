@@ -77,7 +77,7 @@ func (s managedStore) unregister(ctx context.Context, state *managed.Authority, 
 	if state.Version == 3 {
 		next.RegistryRevision++
 	}
-	if err := s.save(&next); err != nil {
+	if err := s.saveChanges(&next, c.project); err != nil {
 		return err
 	}
 	*state = next
@@ -143,6 +143,9 @@ func (s managedStore) checkUnregisterConsumers(ctx context.Context, project mana
 }
 
 type managedPruneReport struct {
+	History     []historyRow      `json:"history,omitempty"`
+	Reclaimable int64             `json:"reclaimable_bytes,omitempty"`
+	Removed     int64             `json:"removed_bytes,omitempty"`
 	Mode        string            `json:"mode"`
 	DockerError string            `json:"docker_error,omitempty"`
 	Artifacts   []managedPruneRow `json:"artifacts"`
@@ -155,6 +158,14 @@ type managedPruneRow struct {
 }
 
 func (s managedStore) protectedArtifacts(state managed.Authority) (map[string]string, error) {
+	plans, err := s.maintenancePlans()
+	if err != nil {
+		return nil, err
+	}
+	return protectedRecords(state, plans, make(map[string]bool))
+}
+
+func protectedRecords(state managed.Authority, plans []managedPlan, keepPlan map[string]bool) (map[string]string, error) {
 	protected := make(map[string]string)
 	type deploymentRef struct{ project, artifact string }
 	var reachable []deploymentRef
@@ -171,13 +182,11 @@ func (s managedStore) protectedArtifacts(state managed.Authority) (map[string]st
 	for id, project := range state.ProjectRegistry() {
 		keep(id, project.Deployment, "active_deployment")
 	}
-	plans, err := s.maintenancePlans()
-	if err != nil {
-		return nil, err
-	}
+	keepPlan[state.Last] = true
 	pendingFound := false
 	pendingProjects := make(map[string]string)
 	for id, slot := range state.Projects {
+		keepPlan[slot.Last] = true
 		if slot.Pending != "" {
 			pendingProjects[slot.Pending] = id
 		}
@@ -198,6 +207,7 @@ func (s managedStore) protectedArtifacts(state managed.Authority) (map[string]st
 		if !p.protectsArtifacts(state) {
 			continue
 		}
+		keepPlan[p.ID] = true
 		keep(p.Project, p.Previous, "recoverable_plan")
 		keep(p.Project, p.Deployment, "recoverable_plan")
 		keep(p.Project, p.Overlap, "recoverable_plan")
@@ -218,6 +228,7 @@ func (s managedStore) protectedArtifacts(state managed.Authority) (map[string]st
 	for i := 0; i < len(reachable); i++ {
 		ref := reachable[i]
 		for _, p := range rollbacks[ref] {
+			keepPlan[p.ID] = true
 			keep(p.Project, p.Previous, "recoverable_plan")
 			keep(p.Project, p.Deployment, "recoverable_plan")
 			keep(p.Project, p.Overlap, "recoverable_plan")

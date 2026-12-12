@@ -252,7 +252,7 @@ func (s managedStore) bindPlanToProject(ctx context.Context, run composeCommand,
 		if err := validateManagedServices(input, config); err != nil {
 			return input, err
 		}
-		if err := state.CheckComposeProjectName(project, compose.name); err != nil {
+		if err := s.checkComposeName(state, project, compose.name); err != nil {
 			return input, err
 		}
 		p.ComposeFile, p.ComposeName, p.ComposeDigest = input.composeFile, compose.name, compose.revision
@@ -477,7 +477,7 @@ func (s managedStore) reservePlan(state *managed.Authority, p *managedPlan) erro
 		return nil
 	}
 	state.Pending = id
-	return s.save(state)
+	return s.saveChanges(state)
 }
 
 func (s managedStore) commitPlan(state *managed.Authority, p *managedPlan) error {
@@ -538,7 +538,7 @@ func (s managedStore) commitPlan(state *managed.Authority, p *managedPlan) error
 	}
 	state.Pending, state.Last = "", p.ID
 	state.Revision++
-	if err := s.save(state); err != nil {
+	if err := s.saveChanges(state); err != nil {
 		return err
 	}
 	return s.finalizePlan(p)

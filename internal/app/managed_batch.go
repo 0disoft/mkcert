@@ -17,6 +17,7 @@ func (s managedStore) renewIndependent(ctx context.Context, run composeCommand, 
 	if len(rows) == 0 {
 		return fmt.Errorf("register a managed project first")
 	}
+	s.batch = newResourceIndex(*state)
 	results := make([]error, len(rows))
 	workers := min(c.parallel, len(rows))
 	// Split the concurrency budget between projects and new Compose plans.
@@ -83,7 +84,7 @@ func (s managedStore) renewIndependentProject(ctx context.Context, run composeCo
 		return err
 	}
 	defer release()
-	current, err := s.load()
+	current, err := s.loadProjects(row.Project)
 	if err != nil {
 		return err
 	}
