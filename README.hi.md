@@ -324,5 +324,5 @@ go test -mod=readonly ./...
 go test -race -mod=readonly ./...
 ```
 
-- रिलीज़ आर्टिफैक्ट Go 1.27.4 का उपयोग करके `bash scripts/build-release.sh <tag> /tmp/mkcert-release` से बनाए जाते हैं ([release.yml](.github/workflows/release.yml))।
+- रिलीज़ आर्टिफैक्ट Go 1.27.5 का उपयोग करके `bash scripts/build-release.sh <tag> /tmp/mkcert-release` से बनाए जाते हैं ([release.yml](.github/workflows/release.yml))।
 - वर्ज़न टैग पुश करने पर Linux, macOS और Windows पर **Prepare release** चलता है और GitHub ड्राफ्ट रिलीज़ बनती है; इसे प्रकाशित करने पर [packages.yml](.github/workflows/packages.yml) ट्रिगर होता है जो चेकसम सत्यापित करके Homebrew फ़ॉर्मूला और Scoop मैनिफ़ेस्ट अपडेट करता है।

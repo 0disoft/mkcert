@@ -324,5 +324,5 @@ go test -mod=readonly ./...
 go test -race -mod=readonly ./...
 ```
 
-- Les artefacts de publication sont compilés avec `bash scripts/build-release.sh <tag> /tmp/mkcert-release` à l'aide de Go 1.27.4 ([release.yml](.github/workflows/release.yml)).
+- Les artefacts de publication sont compilés avec `bash scripts/build-release.sh <tag> /tmp/mkcert-release` à l'aide de Go 1.27.5 ([release.yml](.github/workflows/release.yml)).
 - Le push d'un tag de version exécute **Prepare release** sur Linux, macOS et Windows et crée un brouillon de release GitHub ; sa publication déclenche [packages.yml](.github/workflows/packages.yml) pour vérifier les sommes de contrôle et mettre à jour la formule Homebrew ainsi que le manifeste Scoop.

@@ -398,6 +398,6 @@ go test -mod=readonly ./...
 go test -race -mod=readonly ./...
 ```
 
-- 릴리스 아티팩트는 Go 1.27.4를 사용해 `bash scripts/build-release.sh <tag> /tmp/mkcert-release`로 빌드합니다 ([release.yml](.github/workflows/release.yml)).
+- 릴리스 아티팩트는 Go 1.27.5를 사용해 `bash scripts/build-release.sh <tag> /tmp/mkcert-release`로 빌드합니다 ([release.yml](.github/workflows/release.yml)).
 - Linux 릴리스 검증은 빌드한 바이너리로 Compose 데모를 배포합니다. 두 번째 배포에서 프런트엔드를 중지해 검증 실패를 유도한 뒤, 프런트엔드를 복구하고 `resume`이 준비된 인증서를 그대로 검증하는지 확인합니다.
 - 버전 태그를 푸시하면 Linux, macOS, Windows에서 **Prepare release**가 실행되어 GitHub 드래프트 릴리스가 생성되며, 이를 게시하면 [packages.yml](.github/workflows/packages.yml)이 실행되어 체크섬을 검증하고 Homebrew 포뮬러와 Scoop 매니페스트를 업데이트합니다.

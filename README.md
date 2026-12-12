@@ -412,6 +412,6 @@ go test -mod=readonly ./...
 go test -race -mod=readonly ./...
 ```
 
-- Release artifacts are built with `bash scripts/build-release.sh <tag> /tmp/mkcert-release` using Go 1.27.4 ([release.yml](.github/workflows/release.yml)).
+- Release artifacts are built with `bash scripts/build-release.sh <tag> /tmp/mkcert-release` using Go 1.27.5 ([release.yml](.github/workflows/release.yml)).
 - The Linux release smoke test uses the built binary with the Compose demo. It verifies the initial rollout, interrupts a second rollout by stopping the frontend, and checks that `resume` activates the same staged certificate after the frontend returns.
 - Pushing a version tag runs **Prepare release** across Linux, macOS, and Windows and creates a GitHub draft release; publishing it triggers [packages.yml](.github/workflows/packages.yml) to verify checksums and update the Homebrew formula and Scoop manifest.

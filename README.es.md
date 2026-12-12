@@ -324,5 +324,5 @@ go test -mod=readonly ./...
 go test -race -mod=readonly ./...
 ```
 
-- Los artefactos de lanzamiento se compilan con `bash scripts/build-release.sh <tag> /tmp/mkcert-release` usando Go 1.27.4 ([release.yml](.github/workflows/release.yml)).
+- Los artefactos de lanzamiento se compilan con `bash scripts/build-release.sh <tag> /tmp/mkcert-release` usando Go 1.27.5 ([release.yml](.github/workflows/release.yml)).
 - Al hacer push de una etiqueta de versión se ejecuta **Prepare release** en Linux, macOS y Windows y se crea un borrador de lanzamiento en GitHub; al publicarlo se activa [packages.yml](.github/workflows/packages.yml) para verificar las sumas de comprobación y actualizar la fórmula de Homebrew y el manifiesto de Scoop.

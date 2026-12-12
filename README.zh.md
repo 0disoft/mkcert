@@ -324,5 +324,5 @@ go test -mod=readonly ./...
 go test -race -mod=readonly ./...
 ```
 
-- 发布产物通过 Go 1.27.4 运行 `bash scripts/build-release.sh <tag> /tmp/mkcert-release` 构建（[release.yml](.github/workflows/release.yml)）。
+- 发布产物通过 Go 1.27.5 运行 `bash scripts/build-release.sh <tag> /tmp/mkcert-release` 构建（[release.yml](.github/workflows/release.yml)）。
 - 推送版本标签会在 Linux、macOS 和 Windows 上触发 **Prepare release** 并创建 GitHub 草稿版本；正式发布后会触发 [packages.yml](.github/workflows/packages.yml) 校验摘要并更新 Homebrew formula 与 Scoop manifest。
