@@ -131,3 +131,37 @@ func TestServicePreview(t *testing.T) {
 	onboardingCLI(t, false, append(args, "--project", "app")...)
 	onboardingCLI(t, false, "service", "status", "--apply", "--state", root, "--ca", "dev")
 }
+
+func TestServiceUninstallResumesLocalCleanup(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "receipt.json")
+	s := serviceSpec{Platform: "linux", Name: "test", Path: filepath.Join(dir, "test.service"), Arguments: []string{"mkcert", "managed", "watch"}}
+	run := func(context.Context, string, ...string) (string, error) { return "", nil }
+	if err := s.manage(t.Context(), "install", false, marker, run); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	unregister := func(context.Context, string, ...string) (string, error) {
+		calls++
+		return "", os.WriteFile(s.Path, []byte("changed during removal"), 0600)
+	}
+	if err := s.manage(t.Context(), "uninstall", false, marker, unregister); err == nil || !strings.Contains(err.Error(), "configuration changed") {
+		t.Fatalf("expected interrupted cleanup: %v", err)
+	}
+	var receipt serviceReceipt
+	if err := readCAState(marker, &receipt); err != nil || !receipt.Unregistered {
+		t.Fatal(receipt, err)
+	}
+	if err := os.Remove(s.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.manage(t.Context(), "uninstall", false, marker, unregister); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) || calls != 1 || s.Status != "removed" {
+		t.Fatal(err, calls, s.Status)
+	}
+	if err := s.manage(t.Context(), "install", false, marker, run); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -87,9 +87,10 @@ func (c managedCommand) service(ctx context.Context, out io.Writer) error {
 }
 
 type serviceReceipt struct {
-	Digest    string   `json:"sha256"`
-	Arguments []string `json:"arguments"`
-	Apply     bool     `json:"apply"`
+	Unregistered bool     `json:"unregistered,omitempty"`
+	Digest       string   `json:"sha256"`
+	Arguments    []string `json:"arguments"`
+	Apply        bool     `json:"apply"`
 }
 
 func (s *serviceSpec) manage(ctx context.Context, verb string, preview bool, marker string, run serviceRunner) error {
@@ -134,7 +135,7 @@ func (s *serviceSpec) manage(ctx context.Context, verb string, preview bool, mar
 		if err := writeNewManagedFile(fileio.Output{Path: s.Path, Data: data, Mode: 0600}); err != nil {
 			return err
 		}
-		receipt = serviceReceipt{certificate.Fingerprint(data), s.Arguments, s.Apply}
+		receipt = serviceReceipt{Digest: certificate.Fingerprint(data), Arguments: s.Arguments, Apply: s.Apply}
 		if err := writeCAState(marker, receipt); err != nil {
 			return errors.Join(err, os.Remove(s.Path))
 		}
@@ -154,18 +155,40 @@ func (s *serviceSpec) manage(ctx context.Context, verb string, preview bool, mar
 		return nil
 	}
 	s.Arguments, s.Apply = receipt.Arguments, receipt.Apply
-	data, err := readBoundedRegularFile(s.Path, maxCAStateSize)
-	if err != nil {
-		return err
+	verify := func() error {
+		data, err := readBoundedRegularFile(s.Path, maxCAStateSize)
+		if err != nil {
+			return err
+		}
+		if certificate.Fingerprint(data) != receipt.Digest {
+			return fmt.Errorf("service configuration changed outside mkcert: %s", s.Path)
+		}
+		return nil
 	}
-	if certificate.Fingerprint(data) != receipt.Digest {
-		return fmt.Errorf("service configuration changed outside mkcert: %s", s.Path)
-	}
-	if err := s.control(ctx, verb, run); err != nil {
-		return err
+	if receipt.Unregistered {
+		if verb != "uninstall" {
+			return fmt.Errorf("service cleanup pending; run service uninstall")
+		}
+	} else {
+		if err := verify(); err != nil {
+			return err
+		}
+		if err := s.control(ctx, verb, run); err != nil {
+			return err
+		}
+		if verb == "uninstall" {
+			receipt.Unregistered = true
+			if err := writeCAState(marker, receipt); err != nil {
+				return fmt.Errorf("service unregistered but could not checkpoint cleanup: %w", err)
+			}
+		}
 	}
 	if verb == "uninstall" {
-		if err := os.Remove(s.Path); err != nil {
+		if err := verify(); err == nil {
+			if err := os.Remove(s.Path); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if err := os.Remove(marker); err != nil {
