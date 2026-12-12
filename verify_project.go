@@ -285,6 +285,7 @@ func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending [
 						// The deadline expired before this retry could start.
 						continue
 					}
+					previous := *result
 					result.ReasonCode, result.Detail, result.ServerSHA256 = "", "", ""
 					result.NotBefore, result.NotAfter, result.HTTPStatus = nil, nil, 0
 					result.WithoutClientCertificate = nil
@@ -297,6 +298,13 @@ func verifyProjectTLSChecks(ctx context.Context, roots *x509.CertPool, pending [
 					attemptExpired := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
 					cancel()
 					if err != nil {
+						// A final retry can run out of time during the handshake.
+						// Keep the last observed mismatch until we see another leaf.
+						if wait && previous.ReasonCode == "certificate_mismatch" && result.ReasonCode == "timeout" && result.ServerSHA256 == "" {
+							*result = previous
+							retry[i] = true
+							continue
+						}
 						result.Detail = err.Error()
 						if wait {
 							retry[i] = (attemptExpired && result.ReasonCode == "timeout") || result.ReasonCode == "certificate_mismatch" ||

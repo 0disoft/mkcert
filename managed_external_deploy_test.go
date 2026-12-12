@@ -196,7 +196,8 @@ func TestManagedExternalDeploymentRequiresEveryProofAndCanRollback(t *testing.T)
 	regressed, err := call("resume", "--plan", plan.PlanID)
 	if err == nil || errors.Is(err, errManagedExternalVerificationRequired) ||
 		regressed.Phase != managedAwaitingExternal || regressed.TLS == nil ||
-		regressed.TLS.Results[0].ReasonCode != "certificate_mismatch" {
+		len(regressed.TLS.Results) != 1 || regressed.TLS.Results[0].ReasonCode != "certificate_mismatch" ||
+		regressed.TLS.Results[0].ServerSHA256 != original.Leaves["web"] {
 		t.Fatalf("resume approved a regressed local service: %+v, %v", regressed, err)
 	}
 	forced.Store(nil)

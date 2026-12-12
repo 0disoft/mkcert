@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"net"
@@ -10,7 +11,30 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestVerifyProjectRetryKeepsLastMismatch(t *testing.T) {
+	// Leave the TCP listener open without completing the next TLS handshake.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	checks := []pendingProjectTLSCheck{{endpoint: tlsEndpoint{address: ln.Addr().String(), name: "localhost"}}}
+	results := []tlsVerificationResult{{
+		Attempts: 1, Status: "failed", ReasonCode: "certificate_mismatch",
+		ServerSHA256: "previous", ProjectSHA256: "expected", Detail: "wrong leaf",
+	}}
+	verifyProjectTLSChecks(ctx, nil, checks, results, true)
+	got := results[0]
+	if got.Attempts != 2 || got.ReasonCode != "certificate_mismatch" || got.ServerSHA256 != "previous" ||
+		got.Status != "failed" || got.Detail != "wrong leaf" {
+		t.Fatalf("lost mismatch after timeout: %+v", got)
+	}
+}
 
 func TestVerifyProjectTLS(t *testing.T) {
 	dir, ca := setupIssuance(t)
