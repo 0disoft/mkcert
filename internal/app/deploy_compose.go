@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,9 +30,15 @@ func runDockerCompose(ctx context.Context, dir string, args ...string) ([]byte, 
 func runDocker(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = dir
+	// Compose plugins can retain the output pipes after the CLI exits.
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.Output()
 	if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) != 0 {
-		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+		out = nil
+	}
+	if err != nil && ctx.Err() != nil {
+		err = errors.Join(ctx.Err(), err)
 	}
 	return out, err
 }
