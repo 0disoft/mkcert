@@ -73,7 +73,7 @@ mkcert-0disoft -version
 **Go 1.26.0 이상**이 필요합니다 ([go.mod](../../go.mod)):
 
 ```sh
-tag=v2.2.1
+tag=v3.13.1
 git clone --branch "$tag" --single-branch https://github.com/0disoft/mkcert
 cd mkcert
 go build -mod=readonly -ldflags "-X main.Version=$tag" .
@@ -452,6 +452,20 @@ curl --fail http://127.0.0.1:8080/certificates/ready
 ### 로컬 앱에 파일로 배포하기
 
 같은 호스트에서 직접 실행하는 앱은 프로젝트 매니페스트에 전용 디렉터리를 `"file_target": "local-tls"`처럼 지정할 수 있습니다. 매니페스트 기준 상대 경로를 사용하며, 첫 배포 때 대상 디렉터리가 비어 있어야 합니다. 이 경로는 버전 관리에서 제외하고 앱에 읽기 권한을 부여합니다.
+
+```json
+{
+  "schema_version": 6,
+  "project_id": "local-api",
+  "ca_id": "dev",
+  "file_target": "local-tls",
+  "certificates": [{ "id": "api", "names": ["localhost"] }],
+  "checks": [
+    { "id": "api-tls", "kind": "tls", "certificate": "api", "address": "localhost:8443" },
+    { "id": "app-ready", "kind": "host", "certificate": "api", "port": 8080, "path": "/ready" }
+  ]
+}
+```
 
 기존 `register`, `plan`, `apply` 명령을 사용합니다. 앱은 `local-tls/deployment.json`을 한 번 읽고 같은 세대에서 인증서와 키 경로를 가져옵니다. `staged`나 `reverting` 단계에서는 `staged` 값을, `active` 단계에서는 `active` 값을 사용합니다. 선택한 값이 `null`이면 읽을 관리형 PEM 쌍이 없습니다. `deployment_id`가 바뀌면 다시 읽고, `certificates.<인증서 ID>.cert_file`, `key_file`, `ca_file`은 `local-tls` 기준으로 해석합니다. `ca_file`에는 발급 CA의 공개 인증서가 들어 있습니다.
 

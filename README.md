@@ -73,7 +73,7 @@ Verify checksums with `sha256sum` / `shasum -a 256` (or `Get-FileHash -Algorithm
 Requires **Go 1.26.0 or newer** ([go.mod](go.mod)):
 
 ```sh
-tag=v2.2.1
+tag=v3.13.1
 git clone --branch "$tag" --single-branch https://github.com/0disoft/mkcert
 cd mkcert
 go build -mod=readonly -ldflags "-X main.Version=$tag" .
