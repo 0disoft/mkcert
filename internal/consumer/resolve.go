@@ -76,11 +76,18 @@ func (m Manifest) selected() (*Generation, error) {
 	return nil, fmt.Errorf("invalid deployment phase or generation %q", m.Phase)
 }
 
+func validateCertificateID(id string) error {
+	if !certificateID.MatchString(id) {
+		return fmt.Errorf("invalid certificate ID")
+	}
+	return nil
+}
+
 // Resolve reads exactly one manifest snapshot, even while the publisher switches generations.
 func Resolve(directory, id string) (Result, error) {
 	var result Result
-	if !certificateID.MatchString(id) {
-		return result, fmt.Errorf("invalid certificate ID")
+	if err := validateCertificateID(id); err != nil {
+		return result, err
 	}
 	dir, err := filepath.Abs(directory)
 	if err != nil {
@@ -156,6 +163,9 @@ func Resolve(directory, id string) (Result, error) {
 
 // Stream emits a snapshot immediately. A zero interval selects one-shot mode.
 func Stream(ctx context.Context, out io.Writer, dir, id string, interval time.Duration) error {
+	if err := validateCertificateID(id); err != nil {
+		return err
+	}
 	enc := json.NewEncoder(out)
 	var previous Result
 	for {

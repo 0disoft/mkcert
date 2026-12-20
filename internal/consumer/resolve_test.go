@@ -47,6 +47,17 @@ type eventWriter func([]byte) (int, error)
 
 func (w eventWriter) Write(b []byte) (int, error) { return w(b) }
 
+func TestStreamRejectsInvalidIDBeforeFirstManifest(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	err := Stream(ctx, &out, dir, "Bad-ID", time.Hour)
+	if err == nil || !strings.Contains(err.Error(), "invalid certificate ID") || out.Len() != 0 {
+		t.Fatalf("expected certificate ID error before polling, got %v, output %q", err, out.String())
+	}
+}
+
 func TestStreamSwitchAndStop(t *testing.T) {
 	dir := t.TempDir()
 	publish := func(phase string) {
