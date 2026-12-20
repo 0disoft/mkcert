@@ -146,6 +146,13 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 			id = input.composeID
 		}
 		destinations = append(destinations, destinationChange{ID: id, Kind: "compose"})
+	} else if step == transition.Rollback && p.Phase != "reverted" && p.Rollout == nil && p.Deployment != nil && old != nil && old.ComposeFile != "" {
+		// A full rollback also restarts the previous Compose services after detach.
+		id := old.ComposeID
+		if id == "" {
+			id = "default"
+		}
+		destinations = append(destinations, destinationChange{ID: id, Kind: "compose"})
 	}
 	if p.Policy != nil {
 		// Compare full rollback with the policy's automatic stage compensation.

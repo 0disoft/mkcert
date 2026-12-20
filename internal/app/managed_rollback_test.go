@@ -61,6 +61,52 @@ func rollbackComposeFixture(t *testing.T, composeFile string) (*managedTLSTestSe
 	return runtime, run
 }
 
+func TestManagedRollbackPreviewAfterRemovingCompose(t *testing.T) {
+	dir := canonicalManagedTestDir(t, t.TempDir())
+	root, path := filepath.Join(dir, "state"), filepath.Join(dir, "project.json")
+	service, run := rollbackComposeFixture(t, filepath.Join(dir, "compose.yaml"))
+	cfg := managed.Project{Version: 7, ID: "app", CA: "dev",
+		Certificates: []managed.Certificate{{ID: "web", Names: []string{"localhost", "127.0.0.1"}, ECDSA: true}},
+		Deployments:  []managed.Destination{{ID: "gateway", Kind: "compose", File: "compose.yaml", Bindings: []managed.Target{{ID: "proxy", Service: "web", Certificate: "web"}}}},
+		Checks:       []managed.Check{{ID: "live", Kind: "tls", Deployment: "gateway", Certificate: "web", Target: "proxy", Address: service.address}},
+	}
+	cmd := func(action string, args ...string) managedResponse {
+		t.Helper()
+		r, err := v3Command(t, root, run, action, args...)
+		if err != nil {
+			t.Fatal(action, err)
+		}
+		return r
+	}
+	deploy := func() managedResponse {
+		t.Helper()
+		if err := writeCAState(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		cmd("register", "--config", path)
+		return cmd("apply", "--plan", cmd("plan").PlanID)
+	}
+	cmd("init", "--ecdsa")
+	first := deploy()
+	cfg.Deployments = []managed.Destination{{ID: "local", Kind: "file", Directory: "local-tls", Certificates: []string{"web"}}}
+	cfg.Checks = nil
+	id := deploy().PlanID
+	before := service.updates.Load()
+	diff := cmd("diff", "--plan", id, "--operation", "rollback").Diff
+	if diff.Affected != 2 || diff.Recovery.ArtifactStatus != "available" || !slices.ContainsFunc(diff.Deployments, func(row destinationChange) bool {
+		return row.Kind == "compose" && row.ID == "gateway" && row.Action == "restore_previous"
+	}) {
+		t.Errorf("rollback preview: %+v, recovery: %+v", diff, diff.Recovery)
+	}
+	if service.updates.Load() != before {
+		t.Fatal("preview changed Compose")
+	}
+	restored := cmd("rollback", "--plan", id)
+	if service.updates.Load() != before+1 || restored.Authority.Projects["app"].Deployment.Artifact != first.Authority.Projects["app"].Deployment.Artifact {
+		t.Fatal("previous Compose deployment not restored")
+	}
+}
+
 func TestManagedInterruptedGroupResumePreview(t *testing.T) {
 	dir := canonicalManagedTestDir(t, t.TempDir())
 	root, path := filepath.Join(dir, "state"), filepath.Join(dir, "project.json")
