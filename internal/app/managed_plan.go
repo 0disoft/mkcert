@@ -231,7 +231,7 @@ func (s managedStore) plan(ctx context.Context, run composeCommand, state manage
 		return err
 	}
 	if p.Version == 3 {
-		s.cacheExecution(p, nil)
+		s.cacheExecution(p, nil, historyStamp{})
 	}
 	report.Project = p.Project
 	report.Plan, report.PlanID, report.Phase = &p, p.ID, p.Phase

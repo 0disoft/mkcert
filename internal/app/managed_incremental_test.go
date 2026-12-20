@@ -76,6 +76,51 @@ func TestAuditFailureAfterCommit(t *testing.T) {
 	}
 }
 
+func TestHistoryAfterClockMovesBack(t *testing.T) {
+	root, s := auditFixture(t)
+	id := v3OK(t, root, "plan").PlanID
+	p, err := s.loadPlan(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a failed resume logged before the system clock was corrected.
+	later := time.Now().UTC().Add(time.Hour)
+	var report managedReport
+	if err := s.recordRun(p, "resume", later, os.ErrInvalid, &report); err != os.ErrInvalid || report.AuditStatus != "recorded" {
+		t.Fatalf("record resume: %v, %s", err, report.AuditStatus)
+	}
+	v3OK(t, root, "apply", "--plan", id)
+	runs := v3OK(t, root, "inspect", "--plan", id).Audit.Plans[0].Runs
+	if len(runs) != 2 || runs[1].ID != report.ExecutionID {
+		t.Fatalf("unexpected chronological order: %+v", runs)
+	}
+	for _, mode := range []string{"cached", "legacy", "rebuilt"} {
+		if mode == "legacy" {
+			path := filepath.Join(s.historyCache(), id[:2]+".json")
+			rows := readShard(path)
+			entry := rows[id]
+			entry.Chronological = false
+			entry.Action, entry.Status, entry.At = "apply", "success", runs[0].Started
+			rows[id] = entry
+			if err := writeCAState(path, rows); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if mode == "rebuilt" {
+			if err := os.Rename(s.historyCache(), s.historyCache()+".backup"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rows := v3OK(t, root, "history", "--operation", "resume", "--status", "failed").Audit.Plans
+		if len(rows) != 1 || rows[0].ID != id || rows[0].Phase != "complete" {
+			t.Errorf("%s history disagrees with inspect: %+v", mode, rows)
+		}
+		if rows := v3OK(t, root, "history", "--operation", "apply").Audit.Plans; len(rows) != 0 {
+			t.Errorf("%s history selected the earlier apply", mode)
+		}
+	}
+}
+
 func TestHistoryPagesAndRebuild(t *testing.T) {
 	root, s := auditFixture(t)
 	for i := 0; i < 3; i++ {

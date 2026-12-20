@@ -101,6 +101,7 @@ func (s managedStore) recordRun(p managedPlan, action string, start time.Time, r
 		run.Reason = "operator_requested"
 	}
 	r.DeploymentStatus = saved.Phase
+	before := s.executionStamp(p.ID)
 	if err := s.appendRun(p.ID, run); err != nil {
 		if result == nil {
 			r.Reason = "audit_write_failed"
@@ -108,7 +109,7 @@ func (s managedStore) recordRun(p managedPlan, action string, start time.Time, r
 		return errors.Join(result, fmt.Errorf("record %s audit (plan phase %s): %w", p.ID, saved.Phase, err))
 	}
 	r.AuditStatus = "recorded"
-	s.cacheExecution(saved, []planRun{run})
+	s.cacheExecution(saved, &run, before)
 	return result
 }
 

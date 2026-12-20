@@ -36,11 +36,12 @@ type historyEntry struct {
 	Kind, Phase, Action, Status string
 	At                          time.Time
 	Executed                    bool
+	Chronological               bool
 }
 type historyShard map[string]historyEntry
 
 func historySummary(p managedPlan, runs []planRun, stamp historyStamp) historyEntry {
-	e := historyEntry{Stamp: stamp, Kind: p.Kind, Phase: p.Phase}
+	e := historyEntry{Stamp: stamp, Kind: p.Kind, Phase: p.Phase, Chronological: true}
 	if p.Project != "" {
 		e.Projects = []string{p.Project}
 	}
@@ -74,12 +75,18 @@ func readShard(path string) historyShard {
 	if readCAState(path, &rows) != nil || rows == nil {
 		return historyShard{}
 	}
+	// Older summaries used append order, which can disagree with readRuns.
+	for id, entry := range rows {
+		if !entry.Chronological {
+			delete(rows, id)
+		}
+	}
 	return rows
 }
 
 // Cache failures cannot change deployment results. Under the exclusive history
 // lock any missing or outdated entries are regenerated from the journal.
-func (s managedStore) cacheExecution(p managedPlan, runs []planRun) {
+func (s managedStore) cacheExecution(p managedPlan, run *planRun, before historyStamp) {
 	dir := s.historyCache()
 	if checkFileDirectory(dir) != nil {
 		return
@@ -90,18 +97,38 @@ func (s managedStore) cacheExecution(p managedPlan, runs []planRun) {
 		return
 	}
 	defer unlock()
+	stamp := s.executionStamp(p.ID)
+	if !stamp.HasPlan {
+		return
+	}
+	rows := readShard(path)
+	if run == nil {
+		rows[p.ID] = historySummary(p, nil, stamp)
+	} else {
+		prior, ok := rows[p.ID]
+		// Plan publication can change the plan timestamp independently of the runs.
+		before.Plan = prior.Stamp.Plan
+		if !ok || before != prior.Stamp || prior.Executed && !run.Started.After(prior.At) {
+			// Let historyPage use readRuns' chronological ordering, including ties.
+			delete(rows, p.ID)
+		} else {
+			rows[p.ID] = historySummary(p, []planRun{*run}, stamp)
+		}
+	}
+	_ = writeCAState(path, rows)
+}
+
+func (s managedStore) executionStamp(id string) historyStamp {
 	var stamp historyStamp
 	for _, suffix := range []string{"", ".events", ".runs"} {
-		info, err := os.Lstat(s.planPath(p.ID) + suffix)
+		info, err := os.Lstat(s.planPath(id) + suffix)
 		if err == nil {
 			stamp.record(".json"+suffix, info)
 		} else if !os.IsNotExist(err) || suffix == "" {
-			return
+			return historyStamp{}
 		}
 	}
-	rows := readShard(path)
-	rows[p.ID] = historySummary(p, runs, stamp)
-	_ = writeCAState(path, rows)
+	return stamp
 }
 
 type historyKey struct {
