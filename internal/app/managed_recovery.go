@@ -258,7 +258,12 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 	}
 	if !undo && step != transition.Done && p.Deployment != nil {
 		rec.ArtifactStatus = "available"
-		if err := s.recoveryArtifact(p.Deployment); err != nil {
+		candidate := *p.Deployment
+		if step == transition.Rollout && decision.Targeted && c.deployment != candidate.ComposeID {
+			// advanceRollout applies only the selected file destination.
+			candidate.ComposeFile = ""
+		}
+		if err := s.recoveryArtifact(&candidate); err != nil {
 			rec.ArtifactStatus = "unavailable"
 			rec.Blockers = append(rec.Blockers, "candidate artifact: "+err.Error())
 		}

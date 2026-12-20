@@ -230,6 +230,28 @@ func TestManagedV3MixedDeployment(t *testing.T) {
 	if runtime.updates.Load() != before {
 		t.Fatal("file rollback touched Compose")
 	}
+	candidate := filepath.Join(store.artifact(fileOnly.Plan.Staged.Artifact), "compose.json")
+	if err := os.Rename(candidate, candidate+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	resumePreview := func(target string) *recoveryPreview {
+		t.Helper()
+		return cmd("diff", "--plan", plan, "--operation", "resume", "--deployment", target).Diff.Recovery
+	}
+	if local := resumePreview("local"); local.ArtifactStatus != "available" || len(local.Blockers) != 0 {
+		t.Errorf("file resume should not require the candidate override: %+v", local)
+	}
+	if gateway := resumePreview("gateway"); gateway.ArtifactStatus != "unavailable" || len(gateway.Blockers) == 0 {
+		t.Fatal("Compose resume missing its override was not blocked")
+	}
+	resumed := cmd("resume", "--plan", plan, "--deployment", "local")
+	if resumed.Plan.Rollout["local"] != "verified" || resumed.Plan.Rollout["gateway"] != "pending" || runtime.updates.Load() != before {
+		t.Fatal("file resume did not stay within its target")
+	}
+	if err := os.Rename(candidate+".offline", candidate); err != nil {
+		t.Fatal(err)
+	}
+	cmd("rollback", "--plan", plan, "--deployment", "local")
 	cmd("resume", "--plan", plan, "--deployment", "gateway")
 	if err := os.Rename(override, override+".offline"); err != nil {
 		t.Fatal(err)
