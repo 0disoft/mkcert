@@ -134,10 +134,15 @@ func rotationCompose(t *testing.T, change func(*rotationPeer) error) (string, co
 
 func TestProgressiveMTLSRotation(t *testing.T) {
 	for _, mode := range []string{"rollback_stage", "rollback_all"} {
-		t.Run(mode, func(t *testing.T) { testProgressiveRotation(t, mode) })
+		t.Run(mode, func(t *testing.T) { testProgressiveRotation(t, mode, false) })
 	}
 }
-func testProgressiveRotation(t *testing.T, mode string) {
+
+func TestOverlapRollbackPreview(t *testing.T) {
+	testProgressiveRotation(t, "rollback_stage", true)
+}
+
+func testProgressiveRotation(t *testing.T, mode string, manualRollback bool) {
 	dir := canonicalManagedTestDir(t, t.TempDir())
 	root, path := filepath.Join(dir, "state"), filepath.Join(dir, "project.json")
 	var peers []*rotationPeer
@@ -190,6 +195,29 @@ func testProgressiveRotation(t *testing.T, mode string) {
 	interrupted, err := v3Command(t, root, run, "rotate", "--apply", "--ecdsa", "--timeout", "3s")
 	if err == nil || interrupted.Plan == nil || !interrupted.Plan.OverlapReady || interrupted.Plan.Rollout["edge"] != "restored" {
 		t.Fatal(err, interrupted.Plan)
+	}
+	if manualRollback {
+		before := len(peers)
+		if before == 0 || len(peers[before-1].roots.Subjects()) != 2 {
+			t.Fatal("expected overlapping roots after stage rollback")
+		}
+		preview := ok("diff", "--plan", interrupted.PlanID, "--operation", "rollback").Diff
+		if len(peers) != before {
+			t.Fatal("preview changed Compose")
+		}
+		rolled := ok("rollback", "--plan", interrupted.PlanID)
+		if rolled.Phase != "rolled_back" || len(peers) != before+1 || !peers[before].roots.Equal(peers[0].roots) {
+			t.Fatal("full rollback did not restore original Compose trust")
+		}
+		if preview.Affected != 1 || preview.Recovery.ArtifactStatus != "available" || len(preview.Deployments) != 2 {
+			t.Fatalf("wrong rollback impact: %d, %s, %+v", preview.Affected, preview.Recovery.ArtifactStatus, preview.Deployments)
+		}
+		for _, row := range preview.Deployments {
+			if row.ID == "edge" && row.Action != "restore_previous" || row.ID == "local" && row.Action != "unchanged" {
+				t.Fatal(row)
+			}
+		}
+		return
 	}
 	if mode == "rollback_all" {
 		if interrupted.Plan.Phase != "rolled_back" || len(peers) != 4 || !peers[3].roots.Equal(peers[0].roots) {

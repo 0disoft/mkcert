@@ -177,6 +177,11 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 			if row.Kind == "file" && (p.Phase != "reverted" || p.Rollout == nil) {
 				row.Action = "finalize"
 			}
+		case step == transition.Rollback && p.Rollout != nil && p.Overlap != nil && row.Kind == "compose":
+			// restoreRollout switches Compose back to the original trust bundle
+			// even when the leaf stage is still pending or already restored.
+			row.Action = "restore_previous"
+			needsPrevious = true
 		case undo:
 			if p.Deployment == nil || phase == "pending" || phase == "restored" {
 				break
