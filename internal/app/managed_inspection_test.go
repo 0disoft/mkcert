@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -98,6 +99,18 @@ func TestManagedInspection(t *testing.T) {
 	r, err = v3Command(t, root, nil, "doctor", "--all")
 	if !errors.Is(err, errDoctorAttention) || r.Doctor.Healthy != 1 || r.Doctor.Projects[0].Issues[0].Code != "registration_invalid" {
 		t.Fatal(r, err)
+	}
+	next := r.Doctor.Projects[0].Issues[0].Next
+	if len(next) < 3 || !reflect.DeepEqual(next[:3], []string{"mkcert", "managed", "validate"}) {
+		t.Fatalf("unexpected diagnostic command: %v", next)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Run(next[1:], nil, &stdout, &stderr, ""); code != 0 {
+		t.Fatalf("doctor command %v exited %d: %s", next, code, stderr.String())
+	}
+	var validation managedResponse
+	if err := json.Unmarshal(stdout.Bytes(), &validation); err != nil || validation.Validation == nil || validation.CA != "dev" || validation.Project != "alpha" {
+		t.Fatalf("unexpected validation result: %s (%v)", stdout.String(), err)
 	}
 	v3OK(t, root, "register", "--config", path)
 	if d := v3OK(t, root, "diff", "--project", "alpha").Diff; d.Renew != 1 {

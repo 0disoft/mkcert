@@ -42,7 +42,13 @@ type doctorIssue struct {
 }
 
 func (c managedCommand) issue(reason, detail, action string, args ...string) doctorIssue {
-	return doctorIssue{reason, detail, append([]string{"mkcert", "managed", action, "--state", c.root, "--ca", c.authority}, args...)}
+	next := []string{"mkcert", "managed", action}
+	spec, _ := lookupManaged(action)
+	if slices.Contains(spec.options(), "state") {
+		next = append(next, "--state", c.root)
+	}
+	next = append(next, "--ca", c.authority)
+	return doctorIssue{reason, detail, append(next, args...)}
 }
 
 func (s managedStore) doctor(ctx context.Context, run composeCommand, a managed.Authority, c managedCommand, r *managedReport) error {
