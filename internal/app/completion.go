@@ -54,7 +54,7 @@ func writeCompletion(w io.Writer, shell string) error {
 		if shell == "bash" {
 			b.WriteString(`_mkcert_complete() {
     local key=root choices
-    if (( COMP_CWORD == 2 )); then
+    if (( COMP_CWORD == 2 )) && [[ ${COMP_WORDS[1]} != -* || ${COMP_WORDS[1]} == -- ]]; then
         key=${COMP_WORDS[1]}
     elif (( COMP_CWORD > 2 )) && [[ ${COMP_WORDS[1]} == managed ]]; then
         key=${COMP_WORDS[2]}
@@ -64,7 +64,7 @@ func writeCompletion(w io.Writer, shell string) error {
 			b.WriteString(`#compdef mkcert mkcert-0disoft
 _mkcert_complete() {
     local key=root choices
-    if (( CURRENT == 3 )); then
+    if (( CURRENT == 3 )) && [[ $words[2] != -* || $words[2] == -- ]]; then
         key=$words[2]
     elif (( CURRENT > 3 )) && [[ $words[2] == managed ]]; then
         key=$words[3]
@@ -92,7 +92,9 @@ compdef _mkcert_complete mkcert mkcert-0disoft
     set -l words (commandline -opc)
     set -l key root
     if test (count $words) -eq 2
-        set key $words[2]
+        if not string match -q -- '-*' "$words[2]"; or test "$words[2]" = --
+            set key $words[2]
+        end
     else if test (count $words) -gt 2; and test "$words[2]" = managed
         set key $words[3]
     end
@@ -111,7 +113,7 @@ complete -c mkcert-0disoft -a '(__mkcert_choices)'
     param($wordToComplete, $commandAst, $cursorPosition)
     $parts = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -le ($cursorPosition - $wordToComplete.Length) })
     $key = 'root'
-    if ($parts.Count -eq 2) { $key = $parts[1].Extent.Text }
+    if ($parts.Count -eq 2 -and ($parts[1].Extent.Text -notlike '-*' -or $parts[1].Extent.Text -eq '--')) { $key = $parts[1].Extent.Text }
     elseif ($parts.Count -gt 2 -and $parts[1].Extent.Text -eq 'managed') { $key = $parts[2].Extent.Text }
     $choices = switch ($key) {
 `)
