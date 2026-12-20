@@ -220,14 +220,19 @@ func validateProjectModel(config managed.Project, compose string) error {
 				if cert.Client || targets[check.Target].Certificate != check.Certificate {
 					return managedManifestIssue("checks.target", check.ID, fmt.Errorf("TLS check %q does not match its Compose target certificate", check.ID))
 				}
-				ip, _ := netip.ParseAddrPort(parsed[0].Address)
-				if !ip.Addr().IsLoopback() && !strings.HasPrefix(parsed[0].Address, "localhost:") {
+				address := parsed[0].Address
+				if port, ok := strings.CutPrefix(address, "localhost:"); ok {
+					// ParseEndpoint has already validated the nonzero decimal port.
+					address = "localhost:" + strings.TrimLeft(port, "0")
+				} else if ip, err := netip.ParseAddrPort(address); err == nil && ip.Addr().IsLoopback() {
+					address = netip.AddrPortFrom(ip.Addr().Unmap(), ip.Port()).String()
+				} else {
 					return managedManifestIssue("checks.address", check.ID, fmt.Errorf("Compose target check %q must use a loopback address", check.ID))
 				}
-				if prior := managedAddresses[parsed[0].Address]; prior != "" && prior != check.Target {
+				if prior := managedAddresses[address]; prior != "" && prior != check.Target {
 					return managedManifestIssue("checks.address", check.ID, fmt.Errorf("Compose targets %q and %q must have distinct TLS addresses", prior, check.Target))
 				}
-				managedAddresses[parsed[0].Address] = check.Target
+				managedAddresses[address] = check.Target
 				targetChecks[check.Target] = true
 			}
 			template := templates[cert.ID]

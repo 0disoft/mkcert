@@ -319,4 +319,22 @@ func TestManagedProjectRequiresIndependentVerificationForEachTarget(t *testing.T
 	if _, err := prepareManagedProject(config, path, "dev"); err != nil {
 		t.Fatal(err)
 	}
+
+	name := "localhost"
+	config.Checks[0].ServerName, config.Checks[1].ServerName = &name, &name
+	for _, pair := range [][2]string{
+		{"localhost:8443", "localhost:08443"},
+		{"127.0.0.1:8443", "127.0.0.1:08443"},
+		{"[::1]:8443", "[0:0:0:0:0:0:0:1]:8443"},
+		{"127.0.0.1:8443", "[::ffff:127.0.0.1]:8443"},
+	} {
+		config.Checks[0].Address, config.Checks[1].Address = pair[0], pair[1]
+		if _, err := prepareManagedProject(config, path, "dev"); err == nil || !strings.Contains(err.Error(), "distinct TLS addresses") {
+			t.Errorf("equivalent endpoints %v: %v", pair, err)
+		}
+	}
+	config.Checks[0].Address, config.Checks[1].Address = "127.0.0.1:8443", "[::1]:8443"
+	if _, err := prepareManagedProject(config, path, "dev"); err != nil {
+		t.Fatalf("distinct loopback addresses: %v", err)
+	}
 }
