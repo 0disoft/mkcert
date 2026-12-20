@@ -176,7 +176,7 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 		}
 		slices.SortStableFunc(destinations, func(x, y destinationChange) int { return slices.Index(order, x.ID) - slices.Index(order, y.ID) })
 	}
-	needsPrevious := false
+	needsPrevious, restoreCompose := false, false
 	for _, row := range destinations {
 		if c.deployment != "" && c.deployment != row.ID {
 			continue
@@ -197,7 +197,7 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 			// restoreRollout switches Compose back to the original trust bundle
 			// even when the leaf stage is still pending or already restored.
 			row.Action = "restore_previous"
-			needsPrevious = true
+			needsPrevious, restoreCompose = true, true
 		case undo:
 			if p.Deployment == nil || phase == "pending" || phase == "restored" {
 				break
@@ -216,6 +216,7 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 			if restore {
 				row.Action = "restore_previous"
 				needsPrevious = true
+				restoreCompose = restoreCompose || row.Kind == "compose"
 			}
 		case step == transition.Rollout && decision.Targeted && phase == "verified":
 			// A repeated target is skipped. Only the final project-wide
@@ -245,7 +246,12 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 	rec.InvalidatesEvidence = undo && step != transition.Done && len(p.Evidence) > 0
 	if needsPrevious {
 		rec.ArtifactStatus = "available"
-		if err := s.recoveryArtifact(old); err != nil {
+		previous := *old
+		if p.Rollout != nil && !restoreCompose {
+			// Match restoreDestination's file-only scope.
+			previous.ComposeFile = ""
+		}
+		if err := s.recoveryArtifact(&previous); err != nil {
 			rec.ArtifactStatus = "unavailable"
 			rec.Blockers = append(rec.Blockers, "previous artifact: "+err.Error())
 		}

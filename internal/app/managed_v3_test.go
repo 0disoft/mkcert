@@ -208,11 +208,39 @@ func TestManagedV3MixedDeployment(t *testing.T) {
 	if runtime.updates.Load() != before || fileOnly.Plan.Rollout["gateway"] != "pending" {
 		t.Fatal("file stage touched Compose")
 	}
+	store, err := openManagedStore(root, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	override := filepath.Join(store.artifact(first.Authority.Projects["app"].Deployment.Artifact), "compose.json")
+	if err := os.Rename(override, override+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range [][]string{nil, {"--deployment", "local"}} {
+		args := append([]string{"--plan", plan, "--operation", "rollback"}, scope...)
+		preview := cmd("diff", args...).Diff
+		if preview.Affected != 1 || preview.Recovery.ArtifactStatus != "available" || len(preview.Recovery.Blockers) != 0 {
+			t.Errorf("file rollback %v should not need Compose: %+v", scope, preview.Recovery)
+		}
+	}
 	cmd("rollback", "--plan", plan, "--deployment", "local")
+	if err := os.Rename(override+".offline", override); err != nil {
+		t.Fatal(err)
+	}
 	if runtime.updates.Load() != before {
 		t.Fatal("file rollback touched Compose")
 	}
 	cmd("resume", "--plan", plan, "--deployment", "gateway")
+	if err := os.Rename(override, override+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	composePreview := cmd("diff", "--plan", plan, "--operation", "rollback", "--deployment", "gateway").Diff.Recovery
+	if composePreview.ArtifactStatus != "unavailable" || len(composePreview.Blockers) == 0 {
+		t.Fatalf("Compose rollback must require its override: %+v", composePreview)
+	}
+	if err := os.Rename(override+".offline", override); err != nil {
+		t.Fatal(err)
+	}
 	cmd("rollback", "--plan", plan, "--deployment", "gateway")
 	if runtime.updates.Load() != before+2 {
 		t.Fatal("Compose target not applied and restored")
