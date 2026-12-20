@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"filippo.io/mkcert/internal/managed"
@@ -58,6 +59,67 @@ func rollbackComposeFixture(t *testing.T, composeFile string) (*managedTLSTestSe
 		return nil, fmt.Errorf("unexpected Compose command: %v", args)
 	}
 	return runtime, run
+}
+
+func TestManagedInterruptedGroupResumePreview(t *testing.T) {
+	dir := canonicalManagedTestDir(t, t.TempDir())
+	root, path := filepath.Join(dir, "state"), filepath.Join(dir, "project.json")
+	service, run := rollbackComposeFixture(t, filepath.Join(dir, "compose.yaml"))
+	cfg := managed.Project{Version: 7, ID: "app", CA: "dev",
+		Certificates: []managed.Certificate{{ID: "web", Names: []string{"localhost", "127.0.0.1"}, ECDSA: true}},
+		Deployments:  []managed.Destination{{ID: "gateway", Kind: "compose", File: "compose.yaml", Bindings: []managed.Target{{ID: "proxy", Service: "web", Certificate: "web"}}}},
+		Checks:       []managed.Check{{ID: "live", Kind: "tls", Deployment: "gateway", Certificate: "web", Target: "proxy", Address: service.address}},
+	}
+	cmd := func(action string, args ...string) managedResponse {
+		t.Helper()
+		r, err := v3Command(t, root, run, action, args...)
+		if err != nil {
+			t.Fatal(action, err)
+		}
+		return r
+	}
+	plan := func() string {
+		t.Helper()
+		if err := writeCAState(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		cmd("register", "--config", path)
+		return cmd("plan").PlanID
+	}
+	cmd("init", "--ecdsa")
+	cmd("apply", "--plan", plan())
+	cfg.Certificates[0].Names = append(cfg.Certificates[0].Names, "app.localhost")
+	id := plan()
+	interrupt := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if slices.Contains(args, "up") {
+			return nil, fmt.Errorf("interrupted Compose update")
+		}
+		return run(ctx, name, args...)
+	}
+	failed, err := v3Command(t, root, interrupt, "apply", "--plan", id)
+	if err == nil || failed.Plan == nil || len(failed.Plan.Groups) != 1 || failed.Plan.Groups[0].Phase != "failed" {
+		t.Fatalf("expected failed group: %+v %v", failed.Plan, err)
+	}
+	group := failed.Plan.Groups[0].ID
+	interrupted, err := v3Command(t, root, interrupt, "rollback", "--plan", id, "--group", group)
+	if err == nil || interrupted.Plan.Groups[0].Phase != "restoring" {
+		t.Fatalf("expected interrupted rollback: %+v %v", interrupted.Plan, err)
+	}
+	if _, err := v3Command(t, root, run, "resume", "--plan", id); err == nil || !strings.Contains(err.Error(), "rollback --group "+group) {
+		t.Fatalf("expected blocked resume: %v", err)
+	}
+	preview := cmd("diff", "--plan", id, "--operation", "resume").Diff
+	if len(preview.Recovery.Blockers) != 1 || !strings.Contains(preview.Recovery.Blockers[0], "rollback --group "+group) || preview.Deployments[0].Action != "finish_restore" {
+		t.Fatalf("resume: %+v %+v", preview.Recovery, preview.Deployments)
+	}
+	if undo := cmd("diff", "--plan", id, "--operation", "rollback").Diff; len(undo.Recovery.Blockers) != 0 || undo.Deployments[0].Action != "restore_previous" {
+		t.Fatalf("rollback: %+v %+v", undo.Recovery, undo.Deployments)
+	}
+	cmd("rollback", "--plan", id, "--group", group)
+	if next := cmd("diff", "--plan", id, "--operation", "resume").Diff; len(next.Recovery.Blockers) != 0 || next.Deployments[0].Action != "apply" {
+		t.Fatalf("after restore: %+v %+v", next.Recovery, next.Deployments)
+	}
+	cmd("resume", "--plan", id)
 }
 
 func verifyRollbackCompose(t *testing.T, state, path, composeFile string, runtime *managedTLSTestService, run composeCommand) {

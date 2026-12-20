@@ -105,6 +105,15 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 	}
 	d := &deploymentDiff{Recovery: rec, Rollout: p.Policy, Approval: p.Approval, Required: p.requiresDeploymentEvidence(), Certificates: []managedRenewalCertificate{}, Deployments: []destinationChange{}}
 	r.Project, r.PlanID, r.Phase, r.Diff = p.Project, p.ID, p.Phase, d
+	restoringGroup := false
+	if step == transition.Apply && p.Phase == "staged" && p.Grouped {
+		for _, group := range p.Groups {
+			if group.Phase == "restoring" {
+				rec.Blockers = append(rec.Blockers, "finish rollback --group "+group.ID)
+				restoringGroup = true
+			}
+		}
+	}
 	if step == transition.Apply || step == transition.Rollout && !undo {
 		rec.NextStage = p.nextStage()
 		input, err := s.checkedPlanProject(a, p)
@@ -213,7 +222,7 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 			}
 		case p.Phase == managedAwaitingExternal || phase == "verified":
 			row.Action = "verify"
-		case phase == "restoring":
+		case phase == "restoring" || row.Kind == "compose" && restoringGroup:
 			row.Action = "finish_restore"
 		default:
 			row.Action = "apply"
