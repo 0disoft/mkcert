@@ -73,7 +73,7 @@ mkcert-0disoft -version
 **Go 1.26.0 या नया संस्करण** आवश्यक है ([go.mod](../../go.mod)):
 
 ```sh
-tag=v3.13.2
+tag=v3.13.3
 git clone --branch "$tag" --single-branch https://github.com/0disoft/mkcert
 cd mkcert
 go build -mod=readonly -ldflags "-X main.Version=$tag" .
