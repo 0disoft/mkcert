@@ -48,6 +48,17 @@ func TestRecoveryDiffReadOnly(t *testing.T) {
 	if !reflect.DeepEqual(before, inspectionFiles(t, dir)) {
 		t.Fatal("preview changed state")
 	}
+	targeted := preview("resume", "--deployment", "first")
+	repeated := v3OK(t, root, "resume", "--plan", id, "--deployment", "first")
+	if repeated.TLS != nil || repeated.Phase != "staged" || repeated.Plan.Rollout["first"] != "verified" || repeated.Plan.Rollout["second"] != "pending" {
+		t.Fatalf("unexpected targeted resume: %+v", repeated)
+	}
+	if targeted.Affected != 0 || len(targeted.Deployments) != 1 || targeted.Deployments[0].Action != "unchanged" || targeted.Recovery.ArtifactStatus != "available" {
+		t.Fatalf("preview disagrees with targeted resume: %+v", targeted)
+	}
+	if full := preview("resume"); full.Affected != 2 {
+		t.Fatalf("whole-plan resume must include final verification: %+v", full)
+	}
 	manifest := filepath.Join(root, "authorities", "dev", "deployments", deployed.Artifact, "project.json")
 	if err := os.Rename(manifest, manifest+".bak"); err != nil {
 		t.Fatal(err)

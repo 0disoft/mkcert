@@ -201,6 +201,16 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 				row.Action = "restore_previous"
 				needsPrevious = true
 			}
+		case step == transition.Rollout && decision.Targeted && phase == "verified":
+			// A repeated target is skipped. Only the final project-wide
+			// checks can still verify it once all destinations are ready.
+			row.Action = "verify"
+			for _, other := range p.Rollout {
+				if other != "verified" {
+					row.Action = "unchanged"
+					break
+				}
+			}
 		case p.Phase == managedAwaitingExternal || phase == "verified":
 			row.Action = "verify"
 		case phase == "restoring":
