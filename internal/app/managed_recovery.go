@@ -259,9 +259,11 @@ func (s managedStore) recoveryDiff(a managed.Authority, c managedCommand, r *man
 	if !undo && step != transition.Done && p.Deployment != nil {
 		rec.ArtifactStatus = "available"
 		candidate := *p.Deployment
-		if step == transition.Rollout && decision.Targeted && c.deployment != candidate.ComposeID {
-			// advanceRollout applies only the selected file destination.
-			candidate.ComposeFile = ""
+		if step == transition.Rollout && p.Policy == nil {
+			// Manual rollouts skip verified destinations and unselected targets.
+			if p.Rollout[candidate.ComposeID] == "verified" || decision.Targeted && c.deployment != candidate.ComposeID {
+				candidate.ComposeFile = ""
+			}
 		}
 		if err := s.recoveryArtifact(&candidate); err != nil {
 			rec.ArtifactStatus = "unavailable"

@@ -272,6 +272,33 @@ func TestManagedV3MixedDeployment(t *testing.T) {
 	if rollback.Authority.Projects["app"].Deployment.Artifact != first.Authority.Projects["app"].Deployment.Artifact {
 		t.Fatal("wrong rollout baseline")
 	}
+
+	next := cmd("plan").PlanID
+	gateway := cmd("apply", "--plan", next, "--deployment", "gateway")
+	stagedOverride := filepath.Join(store.artifact(gateway.Plan.Staged.Artifact), "compose.json")
+	if err := os.Rename(stagedOverride, stagedOverride+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	updatesBeforeResume := runtime.updates.Load()
+	for _, scope := range [][]string{{"--deployment", "gateway"}, nil} {
+		args := append([]string{"--plan", next, "--operation", "resume"}, scope...)
+		recovery := cmd("diff", args...).Diff.Recovery
+		if recovery.ArtifactStatus != "available" || len(recovery.Blockers) != 0 {
+			t.Errorf("verified gateway should not require another Compose update %v: %+v", scope, recovery)
+		}
+		result := cmd("resume", append([]string{"--plan", next}, scope...)...)
+		if len(scope) == 0 {
+			verify(result)
+		} else if result.Plan.Rollout["local"] != "pending" {
+			t.Fatal("repeating the gateway advanced the file target")
+		}
+		if runtime.updates.Load() != updatesBeforeResume {
+			t.Fatal("resume reapplied the verified gateway")
+		}
+	}
+	if err := os.Rename(stagedOverride+".offline", stagedOverride); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestManagedV3ConcurrentPublish(t *testing.T) {
