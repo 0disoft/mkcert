@@ -13,7 +13,23 @@ import (
 
 // The inventory comes from plans/, never from the cache. The first ID byte
 // bounds rewrite costs, even when one project owns most of the plans.
-type historyStamp struct{ Plan, Legacy, Events int64 }
+type historyStamp struct {
+	Plan, Legacy, Events          int64
+	HasPlan, HasLegacy, HasEvents bool
+}
+
+func (stamp *historyStamp) record(suffix string, info os.FileInfo) {
+	t := info.ModTime().UnixNano()
+	switch suffix {
+	case ".json":
+		stamp.Plan, stamp.HasPlan = t, true
+	case ".json.runs":
+		stamp.Legacy, stamp.HasLegacy = t, true
+	case ".json.events":
+		stamp.Events, stamp.HasEvents = t, true
+	}
+}
+
 type historyEntry struct {
 	Stamp                       historyStamp
 	Projects                    []string
@@ -75,10 +91,10 @@ func (s managedStore) cacheExecution(p managedPlan, runs []planRun) {
 	}
 	defer unlock()
 	var stamp historyStamp
-	for suffix, value := range map[string]*int64{"": &stamp.Plan, ".events": &stamp.Events, ".runs": &stamp.Legacy} {
+	for _, suffix := range []string{"", ".events", ".runs"} {
 		info, err := os.Lstat(s.planPath(p.ID) + suffix)
 		if err == nil {
-			*value = info.ModTime().UnixNano()
+			stamp.record(".json"+suffix, info)
 		} else if !os.IsNotExist(err) || suffix == "" {
 			return
 		}
@@ -156,15 +172,7 @@ func (s managedStore) historyPage(c managedCommand) ([]managedPlan, string, erro
 			inventory[id[:2]] = bucket
 		}
 		stamp := bucket[id]
-		t := info.ModTime().UnixNano()
-		switch suffix {
-		case ".json":
-			stamp.Plan = t
-		case ".json.runs":
-			stamp.Legacy = t
-		case ".json.events":
-			stamp.Events = t
-		}
+		stamp.record(suffix, info)
 		bucket[id] = stamp
 	}
 	dir := s.historyCache()
@@ -178,7 +186,7 @@ func (s managedStore) historyPage(c managedCommand) ([]managedPlan, string, erro
 		}
 		dirty := false
 		for id, stamp := range bucket {
-			if stamp.Plan == 0 {
+			if !stamp.HasPlan {
 				continue
 			}
 			e, ok := rows[id]

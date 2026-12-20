@@ -146,3 +146,49 @@ func BenchmarkHistoryPage10000(b *testing.B) {
 	}
 	b.ReportMetric(float64(cold.Milliseconds()), "rebuild-ms")
 }
+
+func TestHistoryEpochModificationTime(t *testing.T) {
+	for _, suffix := range []string{".json", ".runs", ".events"} {
+		t.Run(suffix, func(t *testing.T) {
+			root, s := auditFixture(t)
+			id := v3OK(t, root, "plan").PlanID
+			path := s.planPath(id)
+			if len(v3OK(t, root, "history").Audit.Plans) != 1 {
+				t.Fatal("expected the initial plan")
+			}
+			args := []string{"--status", "planned"}
+			if suffix != ".json" {
+				run := planRun{ID: newOperationID(), Started: time.Now().UTC(), Operation: "apply", Phase: "planned", Status: "failed"}
+				if suffix == ".runs" {
+					if err := writeCAState(path+suffix, []planRun{run}); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := s.appendRun(id, run); err != nil {
+					t.Fatal(err)
+				}
+				path += suffix
+				args = []string{"--status", "failed"}
+			}
+			epoch := time.Unix(0, 0)
+			if err := os.Chtimes(path, epoch, epoch); err != nil {
+				t.Fatal(err)
+			}
+			inspect := v3OK(t, root, "inspect", "--plan", id).Audit.Plans
+			if len(inspect) != 1 || inspect[0].ID != id || (suffix != ".json" && len(inspect[0].Runs) != 1) {
+				t.Fatalf("unexpected inspect result: %+v", inspect)
+			}
+			for i := 0; i < 2; i++ {
+				rows := v3OK(t, root, "history", args...).Audit.Plans
+				if len(rows) != 1 || rows[0].ID != id || len(rows[0].Runs) != len(inspect[0].Runs) {
+					t.Fatalf("history disagrees with inspect on query %d: %+v", i+1, rows)
+				}
+			}
+			if err := os.Remove(s.planPath(id)); err != nil {
+				t.Fatal(err)
+			}
+			if rows := v3OK(t, root, "history").Audit.Plans; len(rows) != 0 {
+				t.Fatalf("listed absent plan: %+v", rows)
+			}
+		})
+	}
+}
