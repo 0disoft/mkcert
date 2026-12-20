@@ -1,16 +1,16 @@
 {
-  "version": "3.13.1",
+  "version": "3.13.2",
   "description": "Local development TLS certificates with project and CA lifecycle tools.",
   "homepage": "https://github.com/0disoft/mkcert",
   "license": "BSD-3-Clause",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/0disoft/mkcert/releases/download/v3.13.1/mkcert-v3.13.1-windows-amd64.exe#/mkcert-0disoft.exe",
-      "hash": "988b79e4fddd7683af6ca00952e9daf34b828ce7b9ca6557b76e30df7841244e"
+      "url": "https://github.com/0disoft/mkcert/releases/download/v3.13.2/mkcert-v3.13.2-windows-amd64.exe#/mkcert-0disoft.exe",
+      "hash": "0f69bd7550d3205314f76646a7dd1481c6412f1538d7536f96971faac182d573"
     },
     "arm64": {
-      "url": "https://github.com/0disoft/mkcert/releases/download/v3.13.1/mkcert-v3.13.1-windows-arm64.exe#/mkcert-0disoft.exe",
-      "hash": "273badd63f1f2cf5e503cb6426ae1a6da2c3ab01d0101cef103b1bd189bc9c5b"
+      "url": "https://github.com/0disoft/mkcert/releases/download/v3.13.2/mkcert-v3.13.2-windows-arm64.exe#/mkcert-0disoft.exe",
+      "hash": "8f0f8eafd9871fe03c4c4e561bc4a07d4f04acbcee02599896975d35da9cbe2f"
     }
   },
   "bin": "mkcert-0disoft.exe"
