@@ -222,8 +222,17 @@ func (i *managedDockerInventory) readContainers(ctx context.Context, data []byte
 
 func dockerBindPath(ctx context.Context, path string) (string, error) {
 	if runtime.GOOS == "windows" {
-		if mounted, ok := strings.CutPrefix(path, "/run/desktop/mnt/host/"); ok && len(mounted) >= 2 && mounted[1] == '/' {
-			path = filepath.FromSlash(mounted[:1] + ":" + mounted[1:])
+		// Docker Desktop can report drive binds in either its own or WSL's namespace.
+		for _, prefix := range []string{"/run/desktop/mnt/host/", "/mnt/"} {
+			mounted, ok := strings.CutPrefix(path, prefix)
+			if !ok {
+				continue
+			}
+			drive, rest, _ := strings.Cut(mounted, "/")
+			if len(drive) == 1 && strings.Contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", drive) {
+				path = filepath.FromSlash(drive + ":/" + rest)
+			}
+			break
 		}
 	}
 	if runtime.GOOS == "linux" && (strings.HasPrefix(path, `\\`) || (len(path) >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))) {
