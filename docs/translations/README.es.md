@@ -73,7 +73,7 @@ Verifica las sumas de comprobación con `sha256sum` / `shasum -a 256` (o `Get-Fi
 Requiere **Go 1.26.0 o superior** ([go.mod](../../go.mod)):
 
 ```sh
-tag=v3.13.1
+tag=v3.13.2
 git clone --branch "$tag" --single-branch https://github.com/0disoft/mkcert
 cd mkcert
 go build -mod=readonly -ldflags "-X main.Version=$tag" .
